@@ -307,7 +307,7 @@
 | 177 | `received_broadcast` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2144`<br>`src/engine.rs:2951` | T10, T52 | 有路径；完整语义未验证 |
 | 178 | `recognize_body_part` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2014`<br>`src/engine.rs:2854` | T33 | 仅无检测结果时 false；检测后端未实现 |
 | 179 | `recognize_gesture` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2014`<br>`src/engine.rs:2854` | T33 | 仅无检测结果时 false；检测后端未实现 |
-| 180 | `repeat_forever` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4925` | T10, T16, T23, T42, T49, T52, T64, T67, T69 | 有路径；完整语义未验证 |
+| 180 | `repeat_forever` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4925` | T10, T16, T23, T42, T43, T49, T52, T64, T67, T69 | 有路径；完整语义未验证 |
 | 181 | `repeat_forever_until` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4925` | T10, T48, T49, T52 | 有路径；完整语义未验证 |
 | 182 | `repeat_n_times` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4925` | T1, T6, T9, T10, T12, T13, T16, T17, T18, T21, T22, T23, T24, T25, T26, T27, T29, T30, T32, T33, T36, T46, T47, T48, T49, T52, T64, T66, T67, T68, T69 | 有路径；完整语义未验证 |
 | 183 | `replace_list_item` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4735` | T10, T16, T52, T57, T58, T66, T71 | 有路径；完整语义未验证 |
@@ -344,7 +344,7 @@
 | 214 | `self_move_specify` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4216` | T52 | 有路径；完整语义未验证 |
 | 215 | `self_move_specify_sprite` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4216` | T52 | 有路径；完整语义未验证 |
 | 216 | `self_move_to` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4095` | T10, T11, T16, T17, T41, T43, T52, T56, T62 | 有路径；完整语义未验证 |
-| 217 | `self_pen_down` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4707` | T9, T10, T13, T16, T17, T52, T62, T64 | 有路径；完整语义未验证 |
+| 217 | `self_pen_down` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4707` | T9, T10, T13, T16, T17, T43, T52, T62, T64 | 有路径；完整语义未验证 |
 | 218 | `self_pen_up` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4708` | T10, T13, T17, T52, T62 | 有路径；完整语义未验证 |
 | 219 | `self_point_towards` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4113` | T10, T20, T52 | 有路径；完整语义未验证 |
 | 220 | `self_prev_next_style` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4142` | T10, T52 | 有路径；完整语义未验证 |
@@ -355,7 +355,7 @@
 | 225 | `self_set_pen_color` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4813` | T10, T52, T62 | 有路径；完整语义未验证 |
 | 226 | `self_set_pen_color_property` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4755` | T10, T17, T52, T62 | 有路径；完整语义未验证 |
 | 227 | `self_set_pen_size` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4787`<br>`src/engine.rs:4812` | T10, T41, T52, T62 | 有路径；完整语义未验证 |
-| 228 | `self_set_position_x` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4096` | T9, T10, T14, T16, T52, T70 | 有路径；完整语义未验证 |
+| 228 | `self_set_position_x` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4096` | T9, T10, T14, T16, T43, T52, T70 | 有路径；完整语义未验证 |
 | 229 | `self_set_position_y` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4097` | T10, T52 | 有路径；完整语义未验证 |
 | 230 | `self_set_role_camp` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4365` | T10, T52 | 有路径；完整语义未验证 |
 | 231 | `self_set_rotation_type` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4207` | T10, T52 | 有路径；完整语义未验证 |
