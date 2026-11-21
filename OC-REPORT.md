@@ -524,3 +524,30 @@ build、全量 Rust，以及经 `_remote.sh` 执行的远端完整 Node。
 
 提交前 fetch 又发现 #111 import-health（`3ed4bde`）。先提交已验证的
 时序修复与报告，再按要求 rebase 并验证新基线，不推送。
+
+### #111 后的提交与复验
+
+已提交时序修复、说明文档及本报告，随后变基至
+`3ed4bdefa8dc22111956624dca0f3e285d63f9dc`（#111）。当前修复提交为
+`0fb7f69fd2ab80e27a29df65b236d067a113ff4b`，前置三提交为
+`34577c7`、`916a30c`、`b53e535`；作者/提交者均为指定身份。
+仅覆盖表有冲突，三次都经生成器重建；无源码冲突或行为回退。
+
+新基线 17 组定向 **240 passed、0 failed**，包括新增的 health 21 项，
+原七项仍覆盖解释器与默认 JIT 配置（r2_blocks 23 项全过）。
+两次连接在 clippy 启动前中断，恢复查询确认远端尚无 clippy pid/exit，
+不计作测试失败或成功；改由指定 `_cargo.sh` 直接串行接续 clippy、
+bins build、全量 Rust，日志前缀 `pr100-health-*-direct.log`。
+全量 Node 仍仅在远端经 `_remote.sh` 执行。
+
+#111 固定基线完整结果已恢复确认：严格 clippy、bins build、typecheck
+均通过；全量 Rust **172 个目标、1246 passed、0 failed、2 ignored**。
+远端 Node **2521 tests、2425 pass、2 fail、94 skipped、0 cancelled**；
+失败仍仅为上述 `kn-partial-frequency` 两项任务语料缺失，未出现新增失败。
+实际成功续跑通过带最终命令有限重试的 `_cargo.sh`/`_remote.sh` 包装执行，
+完整日志为 `pr100-reboot-{clippy,build,all-tests,node}.log`，
+顶层 `pr100-health-retry2-transport.log`，远端 `target/pr100-health-*`。
+
+本次恢复无未完成 rebase，仅报告待提交。fetch 后 main 前进至
+`d3a96e0`（包含 #108 async、#112 memory、#113 templates2）。
+先保存已完成检查记录，再变基并验证新增变更；不推送。
