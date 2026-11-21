@@ -150,8 +150,13 @@ fn motion_registration_order_is_not_interpreter_creation_order() {
         tick(&mut vm, 0.0);
         tick(&mut vm, 0.125);
         assert_eq!(position(&vm, ACTOR), (35.0, 20.0));
+        // wait expires at frame end; only the next entry registers glide.
+        tick(&mut vm, 0.0);
+        assert_eq!(position(&vm, ACTOR), (35.0, 20.0));
         tick(&mut vm, 0.125);
-        assert_eq!(position(&vm, ACTOR), (32.5, 15.0));
+        // Glide captures x=35 at registration and writes after the older kids
+        // motion, despite belonging to the older interpreter.
+        assert_eq!(position(&vm, ACTOR), (51.25, 15.0));
     }
 }
 
@@ -178,7 +183,13 @@ fn stopped_motion_gets_one_final_tick_then_is_disposed_without_snap() {
             ]);
             let mut vm = engine(&p, jit);
             tick(&mut vm, 0.0);
-            let frame = vm.advance(0.125, 100_000, Duration::from_secs(2)).unwrap();
+            tick(&mut vm, 0.1); // Observe wait expiry, but do not run stop yet.
+            assert_eq!(vm.variable_value("other").number(), 0.0);
+            assert_eq!(
+                position(&vm, ACTOR),
+                if slide { (28.0, 16.0) } else { (30.0, 20.0) }
+            );
+            let frame = vm.advance(0.025, 100_000, Duration::from_secs(2)).unwrap();
             let expected = if slide { (32.5, 15.0) } else { (35.0, 20.0) };
             assert_eq!(position(&vm, ACTOR), expected);
             assert_eq!(frame.lines.len(), 9);
@@ -215,11 +226,13 @@ fn stop_current_does_not_cancel_sibling_motion_and_stop_all_does() {
             ]);
             let mut vm = engine(&p, jit);
             tick(&mut vm, 0.0);
-            tick(&mut vm, 0.125);
+            tick(&mut vm, 0.1);
+            assert_eq!(position(&vm, ACTOR), (30.0, 20.0));
+            tick(&mut vm, 0.025); // Dispose wait before executing stop.
             assert_eq!(
                 position(&vm, ACTOR),
                 if scope == "0" {
-                    (10.0, 20.0)
+                    (30.0, 20.0)
                 } else {
                     (35.0, 20.0)
                 }
@@ -229,7 +242,7 @@ fn stop_current_does_not_cancel_sibling_motion_and_stop_all_does() {
             assert_eq!(
                 position(&vm, ACTOR),
                 if scope == "0" {
-                    (10.0, 20.0)
+                    (30.0, 20.0)
                 } else {
                     (60.0, 20.0)
                 }
@@ -255,14 +268,16 @@ fn deleting_a_moving_clone_updates_last_frame_then_removes_motion() {
         ]);
         let mut vm = engine(&p, jit);
         tick(&mut vm, 0.0);
-        let frame = vm.advance(0.125, 100_000, Duration::from_secs(2)).unwrap();
+        tick(&mut vm, 0.1);
+        assert!(vm.debug_snapshot()["actors"].as_object().unwrap().len() > 1);
+        let frame = vm.advance(0.025, 100_000, Duration::from_secs(2)).unwrap();
         assert!(
             frame
                 .lines
                 .as_chunks::<9>()
                 .0
                 .iter()
-                .any(|line| line[..4] == [10.0, 20.0, 35.0, 20.0])
+                .any(|line| line[..4] == [30.0, 20.0, 35.0, 20.0])
         );
         assert!(
             frame
@@ -314,7 +329,10 @@ fn stopping_other_entities_preserves_own_motion_registration() {
         }
         let mut vm = engine(&p, jit);
         tick(&mut vm, 0.0);
-        tick(&mut vm, 0.125);
+        tick(&mut vm, 0.1);
+        assert_eq!(position(&vm, ACTOR), (30.0, 20.0));
+        assert_eq!(position(&vm, "other-actor"), (30.0, 20.0));
+        tick(&mut vm, 0.025);
         assert_eq!(position(&vm, ACTOR), (35.0, 20.0));
         assert_eq!(position(&vm, "other-actor"), (35.0, 20.0));
         tick(&mut vm, 0.125);
@@ -417,23 +435,27 @@ fn kids_numeric_text_is_coerced_after_warning_and_steps_are_evaluated_once() {
 
 #[test]
 fn kids_incremental_motion_preserves_concurrent_changes_until_final_snap() {
-    let mut vm = engine(
-        &project(vec![
-            start(vec![movement("kids_move_right", num(4.0))]),
-            start(vec![
-                json!({"type":"wait","inputs":{"time":num(0.1)}}),
-                json!({"type":"self_move_to","inputs":{"x":num(100.0),"y":num(90.0)}}),
+    for jit in [false, true] {
+        let mut vm = engine(
+            &project(vec![
+                start(vec![movement("kids_move_right", num(4.0))]),
+                start(vec![
+                    json!({"type":"wait","inputs":{"time":num(0.1)}}),
+                    json!({"type":"self_move_to","inputs":{"x":num(100.0),"y":num(90.0)}}),
+                ]),
             ]),
-        ]),
-        false,
-    );
-    tick(&mut vm, 0.0);
-    tick(&mut vm, 0.125);
-    assert_eq!(position(&vm, ACTOR), (125.0, 90.0));
-    tick(&mut vm, 0.125);
-    assert_eq!(position(&vm, ACTOR), (150.0, 90.0));
-    tick(&mut vm, 0.25);
-    assert_eq!(position(&vm, ACTOR), (110.0, 90.0));
+            jit,
+        );
+        tick(&mut vm, 0.0);
+        tick(&mut vm, 0.1);
+        assert_eq!(position(&vm, ACTOR), (30.0, 20.0));
+        tick(&mut vm, 0.125);
+        assert_eq!(position(&vm, ACTOR), (125.0, 90.0));
+        tick(&mut vm, 0.125);
+        assert_eq!(position(&vm, ACTOR), (150.0, 90.0));
+        tick(&mut vm, 0.25);
+        assert_eq!(position(&vm, ACTOR), (110.0, 90.0));
+    }
 }
 
 #[test]
@@ -536,6 +558,8 @@ fn kids_pen_records_immediate_incremental_and_final_snap_segments() {
             jit,
         );
         tick(&mut vm, 0.0);
+        tick(&mut vm, 0.1);
+        assert_eq!(position(&vm, ACTOR), (30.0, 20.0));
         let mid = vm.advance(0.125, 100_000, Duration::from_secs(2)).unwrap();
         assert!(
             mid.lines
