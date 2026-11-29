@@ -1,0 +1,995 @@
+{
+  "measured_at": "2026-11-29",
+  "platform": "Windows x86_64",
+  "processor": "Intel Core i7-14650HX",
+  "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+  "profile": "release; default Cargo.toml opt-level=3, fat LTO, codegen-units=1",
+  "binary_sha256": "c4c3fd7a67f15317bc159633756021abd0c7f986a484e99fdc8ec50e5d56b971",
+  "source_file_sha256": {
+    "src/engine.rs": "58eb45df835bc4bd7bf2028d409d22b62dbc4bd9c3ee67aa530ee560d02533b3",
+    "src/engine/assembly/abi.rs": "7b634a1f08201fae44c83a27ff1941520982fc76e25209b34f9a48f9ec4d6078",
+    "src/engine/assembly/lower.rs": "012442ff774e10fc79b4e90726055fc437c7b178a416be6753b2ee5aecdd17d4",
+    "src/engine/assembly/mod.rs": "949ed6133355c4a8ad9cc2e96fdaa29906701c44f2ffe1b5fa073c680436eb6b",
+    "src/engine/assembly/native.rs": "4d0ad7fbd161e235347cc1dac29367154f0e831d448f92ba30defb594c0279ae",
+    "src/engine/assembly/x86_64.S": "dbe858f930b207f102885e9ce7cb4c7b08031064db00b8dfcb4d61ae1ebd2956",
+    "examples/assembly_bench.rs": "147fca215146c3642c91c44cb69c74c6fd29d231347b70fa16e57749f0fb03fc"
+  },
+  "scope": "Local VM advance timing only. Compilation, setup, warmup, frame recycling, snapshots and hashing excluded. Optional fallback classification disabled. Five alternating-order repeats; no CI timing assertions. Each report verifies final state and accumulated work, not all intermediate pixels.",
+  "results": {
+    "numeric_without_warmup": {
+      "benchmark": "assembly-three-backend-v1",
+      "verified_final_state_and_work": true,
+      "input": null,
+      "fixture": "owned-numeric-branch-loop-v1",
+      "project_sha256": "f66bd972d261410dfa13e640bdeecf295541edad84d9be3c0a0c205c5df3b08a",
+      "arch": "x86_64",
+      "os": "windows",
+      "debug_assertions": false,
+      "profile": "release",
+      "frames": 120,
+      "warmup": 0,
+      "repeats": 5,
+      "seed": 42,
+      "dt": 0.016666666666666666,
+      "instructions_per_frame": 100000,
+      "median_advance_us": {
+        "interpreter": 264139.89999999997,
+        "jit": 29638.899999999998,
+        "assembly": 137709.40000000002
+      },
+      "samples": [
+        {
+          "backend": "interpreter",
+          "advance_us": 262313.89999999997,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 1,
+          "order": 1
+        },
+        {
+          "backend": "jit",
+          "advance_us": 29436.0,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 1,
+          "order": 2
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 132739.2,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 7164893,
+            "direct_ops": 9614907,
+            "expression_ops": 14347826,
+            "slow_ops": 2385093
+          },
+          "repeat": 1,
+          "order": 3
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 132644.4,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 7164893,
+            "direct_ops": 9614907,
+            "expression_ops": 14347826,
+            "slow_ops": 2385093
+          },
+          "repeat": 2,
+          "order": 1
+        },
+        {
+          "backend": "jit",
+          "advance_us": 29831.300000000003,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 2,
+          "order": 2
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 256833.6,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 2,
+          "order": 3
+        },
+        {
+          "backend": "jit",
+          "advance_us": 28750.399999999998,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 3,
+          "order": 1
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 137709.40000000002,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 7164893,
+            "direct_ops": 9614907,
+            "expression_ops": 14347826,
+            "slow_ops": 2385093
+          },
+          "repeat": 3,
+          "order": 2
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 264139.89999999997,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 3,
+          "order": 3
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 266700.1,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 4,
+          "order": 1
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 139377.59999999998,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 7164893,
+            "direct_ops": 9614907,
+            "expression_ops": 14347826,
+            "slow_ops": 2385093
+          },
+          "repeat": 4,
+          "order": 2
+        },
+        {
+          "backend": "jit",
+          "advance_us": 29638.899999999998,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 4,
+          "order": 3
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 139963.1,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 7164893,
+            "direct_ops": 9614907,
+            "expression_ops": 14347826,
+            "slow_ops": 2385093
+          },
+          "repeat": 5,
+          "order": 1
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 269869.7,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 5,
+          "order": 2
+        },
+        {
+          "backend": "jit",
+          "advance_us": 31403.2,
+          "work": {
+            "instructions": 12000000,
+            "ticks": 120,
+            "budget_yields": 120,
+            "active_frames": 120,
+            "line_values": 0
+          },
+          "state_sha256": "7531724851b8a002bcb0228ea3d3ff399b218badbdb4f609156af0256e8e06b7",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 5,
+          "order": 3
+        }
+      ],
+      "scope": "Only advance() wall time; compilation, setup, warmup, frame recycling, snapshots and hashing excluded. Final state/work equality is not per-frame renderer parity. No timed optional fallback profiling."
+    },
+    "numeric_with_warmup": {
+      "benchmark": "assembly-three-backend-v1",
+      "verified_final_state_and_work": true,
+      "input": null,
+      "fixture": "owned-numeric-branch-loop-v1",
+      "project_sha256": "f66bd972d261410dfa13e640bdeecf295541edad84d9be3c0a0c205c5df3b08a",
+      "arch": "x86_64",
+      "os": "windows",
+      "debug_assertions": false,
+      "profile": "release",
+      "frames": 300,
+      "warmup": 60,
+      "repeats": 5,
+      "seed": 42,
+      "dt": 0.016666666666666666,
+      "instructions_per_frame": 100000,
+      "median_advance_us": {
+        "interpreter": 650120.1,
+        "jit": 70827.20000000001,
+        "assembly": 335808.60000000003
+      },
+      "samples": [
+        {
+          "backend": "interpreter",
+          "advance_us": 664383.6,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 1,
+          "order": 1
+        },
+        {
+          "backend": "jit",
+          "advance_us": 73450.0,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 1,
+          "order": 2
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 333545.3,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 17912242,
+            "direct_ops": 24037268,
+            "expression_ops": 35869566,
+            "slow_ops": 5962732
+          },
+          "repeat": 1,
+          "order": 3
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 335808.60000000003,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 17912242,
+            "direct_ops": 24037268,
+            "expression_ops": 35869566,
+            "slow_ops": 5962732
+          },
+          "repeat": 2,
+          "order": 1
+        },
+        {
+          "backend": "jit",
+          "advance_us": 70656.5,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 2,
+          "order": 2
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 650120.1,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 2,
+          "order": 3
+        },
+        {
+          "backend": "jit",
+          "advance_us": 70827.20000000001,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 3,
+          "order": 1
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 333777.4,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 17912242,
+            "direct_ops": 24037268,
+            "expression_ops": 35869566,
+            "slow_ops": 5962732
+          },
+          "repeat": 3,
+          "order": 2
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 639147.1,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 3,
+          "order": 3
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 646590.6,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 4,
+          "order": 1
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 336929.6,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 17912242,
+            "direct_ops": 24037268,
+            "expression_ops": 35869566,
+            "slow_ops": 5962732
+          },
+          "repeat": 4,
+          "order": 2
+        },
+        {
+          "backend": "jit",
+          "advance_us": 71508.7,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 4,
+          "order": 3
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 350414.7,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 17912242,
+            "direct_ops": 24037268,
+            "expression_ops": 35869566,
+            "slow_ops": 5962732
+          },
+          "repeat": 5,
+          "order": 1
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 653877.7999999999,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 5,
+          "order": 2
+        },
+        {
+          "backend": "jit",
+          "advance_us": 69900.3,
+          "work": {
+            "instructions": 30000000,
+            "ticks": 300,
+            "budget_yields": 300,
+            "active_frames": 300,
+            "line_values": 0
+          },
+          "state_sha256": "d683e69b50897cd023cd6b80f24d401e549c7e63935d8872c83b7fee3a424715",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 5,
+          "order": 3
+        }
+      ],
+      "scope": "Only advance() wall time; compilation, setup, warmup, frame recycling, snapshots and hashing excluded. Final state/work equality is not per-frame renderer parity. No timed optional fallback profiling."
+    },
+    "pen_polyhedron": {
+      "benchmark": "assembly-three-backend-v1",
+      "verified_final_state_and_work": true,
+      "input": "samples/pen_polyhedron.bcmkn",
+      "fixture": null,
+      "project_sha256": "eb8b26a77828c3fd68febb9c7586174d9d99e887ac5cf2d3fd0d760a430c7f72",
+      "arch": "x86_64",
+      "os": "windows",
+      "debug_assertions": false,
+      "profile": "release",
+      "frames": 120,
+      "warmup": 30,
+      "repeats": 5,
+      "seed": 42,
+      "dt": 0.016666666666666666,
+      "instructions_per_frame": 100000,
+      "median_advance_us": {
+        "interpreter": 60693.5,
+        "jit": 29304.2,
+        "assembly": 60662.5
+      },
+      "samples": [
+        {
+          "backend": "interpreter",
+          "advance_us": 62445.0,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 1,
+          "order": 1
+        },
+        {
+          "backend": "jit",
+          "advance_us": 28991.1,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 1,
+          "order": 2
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 61895.1,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 293924,
+            "direct_ops": 335158,
+            "expression_ops": 893815,
+            "slow_ops": 1096331
+          },
+          "repeat": 1,
+          "order": 3
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 58248.4,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 293924,
+            "direct_ops": 335158,
+            "expression_ops": 893815,
+            "slow_ops": 1096331
+          },
+          "repeat": 2,
+          "order": 1
+        },
+        {
+          "backend": "jit",
+          "advance_us": 28927.899999999998,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 2,
+          "order": 2
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 58946.8,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 2,
+          "order": 3
+        },
+        {
+          "backend": "jit",
+          "advance_us": 29304.2,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 3,
+          "order": 1
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 60662.5,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 293924,
+            "direct_ops": 335158,
+            "expression_ops": 893815,
+            "slow_ops": 1096331
+          },
+          "repeat": 3,
+          "order": 2
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 60693.5,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 3,
+          "order": 3
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 60581.6,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 4,
+          "order": 1
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 62002.4,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 293924,
+            "direct_ops": 335158,
+            "expression_ops": 893815,
+            "slow_ops": 1096331
+          },
+          "repeat": 4,
+          "order": 2
+        },
+        {
+          "backend": "jit",
+          "advance_us": 29630.1,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 4,
+          "order": 3
+        },
+        {
+          "backend": "assembly",
+          "advance_us": 59666.0,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 293924,
+            "direct_ops": 335158,
+            "expression_ops": 893815,
+            "slow_ops": 1096331
+          },
+          "repeat": 5,
+          "order": 1
+        },
+        {
+          "backend": "interpreter",
+          "advance_us": 63303.200000000004,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 5,
+          "order": 2
+        },
+        {
+          "backend": "jit",
+          "advance_us": 30451.1,
+          "work": {
+            "instructions": 1431489,
+            "ticks": 120,
+            "budget_yields": 0,
+            "active_frames": 120,
+            "line_values": 2296764
+          },
+          "state_sha256": "dbaa023e7b6ca3d664f2756ea96d061368892d52fc33e89e054f2d762ad1add9",
+          "assembly": {
+            "entries": 0,
+            "direct_ops": 0,
+            "expression_ops": 0,
+            "slow_ops": 0
+          },
+          "repeat": 5,
+          "order": 3
+        }
+      ],
+      "scope": "Only advance() wall time; compilation, setup, warmup, frame recycling, snapshots and hashing excluded. Final state/work equality is not per-frame renderer parity. No timed optional fallback profiling."
+    }
+  }
+}

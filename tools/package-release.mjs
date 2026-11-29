@@ -13,7 +13,7 @@ export const docs = [
   "install.md", "compiler-only.md", "syntax.md", "js-support.md", "ts-support-audit.md", "api.md", "self-api.md",
   "operators.md", "web-studio.md", "cli-run.md", "pack.md", "extensions.md",
   "kitten-n-compatibility.md", "kitten4.md", "kitten4-block-coverage.md",
-  "kn-block-coverage.md", "player-sdk.md", "ts-diagnostics.md", "ts-r3-string.md",
+  "kn-block-coverage.md", "player-sdk.md", "assembly-player.md", "assembly-performance.json", "ts-diagnostics.md", "ts-r3-string.md",
   "ts-r4-spread.md",
 
 ];

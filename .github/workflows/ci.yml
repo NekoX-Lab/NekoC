@@ -26,6 +26,10 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: node packages/nekoc/build.mjs
       - run: npm --prefix packages/nekoc test
+      - name: Test the Linux assembly executor
+        run: |
+          cargo test --lib engine::assembly
+          cargo test --test assembly_differential --test assembly_cli
       - name: Smoke test the npm package
         run: bash tools/smoke-npm-package.sh
       - run: node tools/build-pages.mjs dist/pages

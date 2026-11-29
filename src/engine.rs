@@ -4,6 +4,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::Value;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    any(target_os = "windows", target_os = "linux")
+))]
+mod assembly;
 mod calculate;
 mod canvas_pen;
 mod cloud;
@@ -5333,6 +5339,14 @@ pub struct Frame {
     pub execute_us: u128,
     pub budget_yield: bool,
 }
+/// Select the execution implementation without changing the player protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExecutionBackend {
+    Interpreter,
+    Jit,
+    Assembly,
+}
+
 pub struct Engine {
     extensions: extensions::State,
     audio: crate::audio::State,
@@ -5360,6 +5374,12 @@ pub struct Engine {
     physics: Option<Box<physics::Physics>>,
     pub program: Program,
     jit: Option<Box<jit::Jit>>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    assembly: Option<Box<assembly::State>>,
     #[cfg(not(target_arch = "wasm32"))]
     jit_profile: Option<jit::Profile>,
     jit_error: Option<anyhow::Error>,
@@ -5796,6 +5816,91 @@ impl Engine {
     /// Interpreter only: the reference behaviour for differential tests.
     pub fn disable_jit(&mut self) {
         self.jit = None;
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        {
+            self.assembly = None;
+        }
+    }
+    /// Choose a backend explicitly. Unsupported native targets are errors, not
+    /// silent substitutions with a different executor.
+    pub fn set_execution_backend(&mut self, backend: ExecutionBackend) -> Result<()> {
+        match backend {
+            ExecutionBackend::Interpreter => self.disable_jit(),
+            ExecutionBackend::Jit => {
+                let jit = jit::Jit::new(self.program.ops.len()).context(
+                    "JIT execution is unavailable on this target or disabled by NEKOC_JIT",
+                )?;
+                self.disable_jit();
+                self.jit = Some(jit);
+            }
+            ExecutionBackend::Assembly => {
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_pointer_width = "64",
+                    any(target_os = "windows", target_os = "linux")
+                ))]
+                {
+                    let state = assembly::State::new(&self.program);
+                    self.disable_jit();
+                    self.assembly = Some(Box::new(state));
+                }
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_pointer_width = "64",
+                    any(target_os = "windows", target_os = "linux")
+                )))]
+                bail!("assembly execution requires x86-64 Windows or Linux");
+            }
+        }
+        Ok(())
+    }
+    pub fn execution_backend(&self) -> ExecutionBackend {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if self.assembly.is_some() {
+            return ExecutionBackend::Assembly;
+        }
+        if self.jit.is_some() {
+            ExecutionBackend::Jit
+        } else {
+            ExecutionBackend::Interpreter
+        }
+    }
+    pub fn enable_assembly_profile(&mut self) {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(state) = self.assembly.as_mut() {
+            state.enable_profile();
+        }
+    }
+    /// Direct instruction counts come from the actual assembly handlers.
+    /// Host-operation counts describe scheduler instructions, not nested
+    /// synchronous reporter work.
+    pub fn assembly_profile(&self) -> Value {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        {
+            self.assembly_profile_inner()
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_os = "windows", target_os = "linux")
+        )))]
+        serde_json::json!({"available":false,"enabled":false})
     }
     pub fn new(program: Program) -> Self {
         let _timing = crate::import_perf::span("engine_init_jit");
@@ -5904,6 +6009,12 @@ impl Engine {
             restart: false,
             reporter_depth: 0,
             jit,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_pointer_width = "64",
+                any(target_os = "windows", target_os = "linux")
+            ))]
+            assembly: None,
             #[cfg(not(target_arch = "wasm32"))]
             jit_profile: None,
             jit_error: None,
@@ -5944,6 +6055,14 @@ impl Engine {
         }
     }
     pub fn start(&mut self) {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(state) = self.assembly.as_mut() {
+            state.rebuild(&self.program);
+        }
         self.extensions.clear();
         self.kn_local = kn_local::State::default();
         self.k4_property_globals.clear();
@@ -10583,6 +10702,21 @@ impl Engine {
                     break;
                 }
                 let pc = self.tasks[index].pc;
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_pointer_width = "64",
+                    any(target_os = "windows", target_os = "linux")
+                ))]
+                if self.assembly.is_some()
+                    && let Some(used) = self.assembly_try(
+                        index,
+                        pc,
+                        (max_instructions - count).min(256 - count % 256),
+                    )
+                {
+                    count += used;
+                    continue;
+                }
                 if let Some(used) = self.jit_try(index, pc, actor, max_instructions - count) {
                     count += used;
                     if let Some(error) = self.jit_error.take() {
@@ -10604,6 +10738,14 @@ impl Engine {
                     continue;
                 }
                 let op = self.program.ops[pc];
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_pointer_width = "64",
+                    any(target_os = "windows", target_os = "linux")
+                ))]
+                if self.assembly.is_some() {
+                    self.assembly_record_slow(pc);
+                }
                 self.jit_record_interpreted(pc);
                 self.trace_task("block", index, Some(pc));
                 let lengths = self.trace_list_lengths();

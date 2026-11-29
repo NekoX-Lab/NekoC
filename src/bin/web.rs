@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use nekoc::engine::{Engine, Program};
+use nekoc::engine::{Engine, ExecutionBackend, Program};
 use nekoc::json::Json;
 use nekoc::player::{
     Handshake, KITTEN4_METADATA, MAX_FRAME_REQUEST_BYTES, MAX_PROJECT_BYTES, PROTOCOL_VERSION,
@@ -123,6 +123,9 @@ struct Args {
     input: Option<PathBuf>,
     #[arg(long, default_value_t = 4173)]
     port: u16,
+    /// VM executor for ordinary player sessions; deterministic repro uses its interpreter.
+    #[arg(long, value_enum)]
+    executor: Option<ExecutionBackend>,
     /// Package `input` as a standalone executable at this path instead of serving it.
     #[cfg(feature = "desktop")]
     #[arg(long)]
@@ -407,7 +410,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
     #[cfg(feature = "desktop")]
     if let Some(project) = desktop::embedded_project()? {
-        return desktop::run(project, CloudSession::new(args.cloud));
+        return desktop::run(project, CloudSession::new(args.cloud, args.executor));
     }
     let initial = if let Some(path) = args.input {
         nekoc::project::load_project(path)?.value
@@ -422,23 +425,32 @@ fn main() -> Result<()> {
     }
     #[cfg(feature = "desktop")]
     if args.desktop {
-        return desktop::run(initial, CloudSession::new(args.cloud));
+        return desktop::run(initial, CloudSession::new(args.cloud, args.executor));
     }
-    serve_with_cloud(initial, args.port, CloudSession::new(args.cloud))
+    serve_with_cloud(
+        initial,
+        args.port,
+        CloudSession::new(args.cloud, args.executor),
+    )
 }
 #[derive(Clone, Default)]
 struct CloudSession {
     options: nekoc::cloud::CloudOptions,
     backend: Option<std::sync::Arc<dyn nekoc::cloud::CloudBackend>>,
+    executor: Option<ExecutionBackend>,
 }
 impl CloudSession {
-    fn new(options: nekoc::cloud::CloudOptions) -> Self {
+    fn new(options: nekoc::cloud::CloudOptions, executor: Option<ExecutionBackend>) -> Self {
         Self {
             backend: options.backend(),
             options,
+            executor,
         }
     }
     fn attach(&self, engine: &mut Engine) -> Result<()> {
+        if let Some(executor) = self.executor {
+            engine.set_execution_backend(executor)?;
+        }
         if let Some(backend) = &self.backend {
             engine.set_cloud_backend(
                 backend.clone(),
@@ -723,12 +735,15 @@ mod tests {
 
     #[test]
     fn host_cloud_profile_is_shared_by_sessions_but_not_selected_by_payload() {
-        let cloud = CloudSession::new(nekoc::cloud::CloudOptions {
-            cloud_memory: true,
-            cloud_namespace: Some("web-test".into()),
-            cloud_user: "alice".into(),
-            ..Default::default()
-        });
+        let cloud = CloudSession::new(
+            nekoc::cloud::CloudOptions {
+                cloud_memory: true,
+                cloud_namespace: Some("web-test".into()),
+                cloud_user: "alice".into(),
+                ..Default::default()
+            },
+            None,
+        );
         let make = |text: &str, cloud: &CloudSession| {
             let source = nekoc::json::from_str(text).unwrap();
             let program = Program::compile(&nekoc::kitten4::to_neko(&source).unwrap()).unwrap();
@@ -748,6 +763,51 @@ mod tests {
         reader.frame_json(&json!({})).unwrap();
         assert_eq!(reader.engine().variable_text("public"), "room/message");
         assert_eq!(reader.engine().variable_text("private"), "7");
+    }
+
+    #[test]
+    fn host_executor_applies_to_new_players_without_becoming_a_wire_setting() {
+        let args = Args::try_parse_from(["web", "--executor", "interpreter"]).unwrap();
+        assert_eq!(args.executor, Some(ExecutionBackend::Interpreter));
+        assert!(Args::try_parse_from(["web", "--executor", "unknown"]).is_err());
+        let host = CloudSession::new(args.cloud, args.executor);
+        let project = nekoc::bcmkn_compiler::default_template();
+        let program = Program::compile(&project).unwrap();
+        let player = Player::start(program, |vm| host.attach(vm)).unwrap();
+        assert_eq!(
+            player.engine().execution_backend(),
+            ExecutionBackend::Interpreter
+        );
+        let private =
+            Player::load_with(Handshake::new(project), |vm| host.clone().attach(vm)).unwrap();
+        assert_eq!(
+            private.engine().execution_backend(),
+            ExecutionBackend::Interpreter
+        );
+        assert_eq!(private.ready().get("executor"), None);
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[test]
+    fn host_assembly_executor_reaches_both_player_creation_paths() {
+        let host = CloudSession::new(Default::default(), Some(ExecutionBackend::Assembly));
+        let project = nekoc::bcmkn_compiler::default_template();
+        let program = Program::compile(&project).unwrap();
+        let player = Player::start(program, |vm| host.attach(vm)).unwrap();
+        assert_eq!(
+            player.engine().execution_backend(),
+            ExecutionBackend::Assembly
+        );
+        let private =
+            Player::load_with(Handshake::new(project), |vm| host.clone().attach(vm)).unwrap();
+        assert_eq!(
+            private.engine().execution_backend(),
+            ExecutionBackend::Assembly
+        );
     }
 
     #[test]
