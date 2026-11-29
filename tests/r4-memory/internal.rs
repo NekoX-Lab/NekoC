@@ -43,15 +43,15 @@ fn deleted_clone_releases_payload_only_at_the_disposal_boundary() {
                 text: "y".repeat(65536),
                 think: false,
             });
+            // Both KN and Kitten 4 defer the payload release to the disposal
+            // boundary; scripts stop at the request.
             e.request_entity_disposal(slot);
-            if k4 {
-                assert!(e.sprites[slot].alive);
-                assert!(weak.upgrade().is_some());
-                assert_eq!(e.sprites[slot].fill_path.as_ref().unwrap().len(), 8192);
-                assert!(e.sprites[slot].text.is_some());
-                assert!(e.sprites[slot].dialog.is_some());
-                e.dispose_requested_entities();
-            }
+            assert!(e.sprites[slot].alive);
+            assert!(weak.upgrade().is_some());
+            assert_eq!(e.sprites[slot].fill_path.as_ref().unwrap().len(), 8192);
+            assert!(e.sprites[slot].text.is_some());
+            assert!(e.sprites[slot].dialog.is_some());
+            e.dispose_requested_entities();
             let sprite = &e.sprites[slot];
             assert!(!sprite.alive);
             assert!(sprite.fill_path.is_none(), "deleted contour retained");
