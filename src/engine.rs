@@ -8513,10 +8513,10 @@ impl Engine {
                 let a = self.eval_value(a, actor);
                 let b = self.eval_value(b, actor);
                 let valid = |v: &Cell| {
-                    !matches!(v, Cell::Null)
-                        && !(self.program.semantics == RuntimeSemantics::KnCurrent
+                    !(matches!(v, Cell::Null)
+                        || (self.program.semantics == RuntimeSemantics::KnCurrent
                             && matches!(v, Cell::Undefined))
-                        && !matches!(v, Cell::Number(n) if n.is_nan())
+                        || matches!(v, Cell::Number(n) if n.is_nan()))
                 };
                 Cell::Bool(valid(&a) && valid(&b) && a.text().contains(&b.text()))
             }

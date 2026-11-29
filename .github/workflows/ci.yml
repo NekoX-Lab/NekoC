@@ -53,7 +53,21 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo test --all-targets --no-fail-fast
       - run: npm run typecheck
       - run: npm run test:tools
       - run: npm audit --audit-level=moderate
+      - name: Build the real browser smoke backend
+        run: cargo build --locked --bin web
+      - name: Install the pinned Playwright Chromium
+        run: npx playwright install chromium
+      - name: Smoke test the real browser player
+        run: npm run test:browser-smoke
+      - name: Upload browser failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-smoke-failure
+          path: dist/browser-smoke/
+          if-no-files-found: ignore
+          retention-days: 14

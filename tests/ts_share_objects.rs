@@ -1,9 +1,9 @@
 use nekoc::{
     bcmkn_compiler,
-    engine::{Engine, Program},
+    engine::{Cell, Engine, Program},
 };
 use serde_json::Value;
-use std::{fs, time::Duration};
+use std::{cell::RefCell, fs, rc::Rc, time::Duration};
 use tempfile::tempdir;
 
 fn compile(source: &str) -> Value {
@@ -188,5 +188,106 @@ fn review_string_boolean_and_array_method_values_match_in_both_tiers() {
             ["a2", "a3", "a4", "a5", "true", "true", "true", "1"],
             "jit={jit}"
         );
+    }
+}
+
+fn object_heap(engine: &Engine, id: &str) -> Rc<RefCell<Vec<Cell>>> {
+    let Cell::List(heap) = engine.variable_value(id) else {
+        panic!("object heap {id} must be a list");
+    };
+    heap
+}
+
+fn lifetime_engine(project: &Value, jit: bool) -> Engine {
+    let mut engine = Engine::new(Program::compile(project).unwrap());
+    if !jit {
+        engine.disable_jit();
+    }
+    engine.enable_jit_profile();
+    engine.use_virtual_clock();
+    engine
+}
+
+fn lifetime_run(engine: &mut Engine, heap_id: &str, jit: bool) -> Vec<usize> {
+    let native_ops_before = engine.jit_profile()["native_ops"].as_u64().unwrap();
+    let mut logs = Vec::new();
+    let mut heap_lengths = Vec::new();
+    // Four 0.25-second steps per timer delay, plus spare scheduler passes for
+    // wait completion and loop yielding. No wall-clock timeout is asserted.
+    for _ in 0..(4096 * 8 + 32) {
+        let frame = engine
+            .advance(0.25, 100_000, Duration::from_secs(2))
+            .unwrap();
+        if !frame.logs.is_empty() {
+            // Observe the backing list without serializing/copying the whole
+            // growing heap on every frame. These are observations, not a GC ABI.
+            heap_lengths.push(object_heap(engine, heap_id).borrow().len());
+        }
+        logs.extend(frame.logs);
+        if engine.active_tasks() == 0 {
+            break;
+        }
+    }
+    assert_eq!(engine.active_tasks(), 0, "jit={jit}, logs={logs:?}");
+    let mut expected = vec!["ready".to_owned(), "7".to_owned(), "11".to_owned()];
+    for rounds in [1024, 2048, 3072, 4096] {
+        expected.extend([
+            rounds.to_string(),
+            (7 + rounds).to_string(),
+            (11 + 3 * rounds).to_string(),
+            rounds.to_string(),
+            (2 * rounds + 5).to_string(),
+            "true".to_owned(),
+            "false".to_owned(),
+            "true".to_owned(),
+        ]);
+    }
+    assert_eq!(logs, expected, "jit={jit}, heap lengths={heap_lengths:?}");
+    assert!(engine.debug_snapshot()["time"].as_f64().unwrap() >= 4096.0);
+    // A cancelled interval must stay cancelled after the final checkpoint.
+    for _ in 0..4 {
+        let frame = engine
+            .advance(0.25, 100_000, Duration::from_secs(2))
+            .unwrap();
+        assert!(frame.logs.is_empty());
+        assert_eq!(engine.active_tasks(), 0);
+    }
+    if jit {
+        assert!(engine.jit_profile()["native_ops"].as_u64().unwrap() > native_ops_before);
+    }
+    heap_lengths
+}
+
+#[test]
+fn object_references_survive_long_virtual_runs_and_heap_storage_resets() {
+    let project = compile(include_str!("fixtures/ts-share-object-lifetime.ts"));
+    let heap_id = project["variables"]["variablesDict"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, variable)| variable["name"] == "__nekocObjectHeap")
+        .map(|(id, _)| id.as_str())
+        .unwrap();
+
+    for jit in [false, true] {
+        let mut engine = lifetime_engine(&project, jit);
+        engine.start();
+        assert!(object_heap(&engine, heap_id).borrow().is_empty());
+        let first_lengths = lifetime_run(&mut engine, heap_id, jit);
+        let previous_heap = Rc::downgrade(&object_heap(&engine, heap_id));
+
+        // Keep the same VM/JIT regions, but discard all old per-run storage.
+        engine.start();
+        assert!(previous_heap.upgrade().is_none(), "jit={jit}");
+        assert!(object_heap(&engine, heap_id).borrow().is_empty());
+        let restarted_lengths = lifetime_run(&mut engine, heap_id, jit);
+        assert_eq!(restarted_lengths, first_lengths, "jit={jit}");
+
+        // A newly constructed VM must produce the same values and storage
+        // observations; no particular slot width or append-only policy is fixed.
+        let mut fresh = lifetime_engine(&project, jit);
+        fresh.start();
+        assert!(object_heap(&fresh, heap_id).borrow().is_empty());
+        assert_eq!(lifetime_run(&mut fresh, heap_id, jit), first_lengths);
     }
 }

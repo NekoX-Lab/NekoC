@@ -88,10 +88,23 @@ cargo run -- coverage '作品路径.bcm' --frames 60 --seed 1
 
 ## 测试
 
+PR CI 在 Windows 上默认运行独立的 Chromium smoke，不需要环境变量开关：
+
+```powershell
+npm ci --ignore-scripts
+npx playwright install chromium
+cargo build --locked --bin web
+npm run test:browser-smoke
+```
+
+Playwright 与 Chromium 版本由依赖锁文件固定。测试使用真实 Rust HTTP / WebSocket 后端和自有内联素材，检查 VM 印章的实际画面像素、键盘事件、暂停 / 继续，以及后端拒绝无效导入后的再次导入与绘图。后端由操作系统分配端口，测试结束（包括失败与超时）会关闭浏览器并终止后端。
+失败时，`dist/browser-smoke/` 保留 Playwright trace、截图、HTML 报告和后端日志；CI 上传该目录为 `browser-smoke-failure`。可用 `npx playwright show-report dist/browser-smoke/report` 查看。该 smoke 不替代完整浏览器回归或官方兼容性验证。
+
+完整浏览器回归继续手动启用：
+
 ```powershell
 npm ci --ignore-scripts
 cargo build --bins
-$env:NEKOC_NODE_MODULES = 'D:/AppData/Local/Temp/opencode/nekoc-kitenn/node_modules'
 $env:NEKOC_PLAYER_E2E = '1'
 npm run -s test:player
 npm run -s test:tools

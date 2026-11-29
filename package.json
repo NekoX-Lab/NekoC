@@ -7,6 +7,7 @@
     "test:ts": "cargo run -- test samples/unit_tests.ts",
     "test:tools": "node --test tests/*.test.mjs",
     "test:player": "node --test tests/player-e2e.test.mjs",
+    "test:browser-smoke": "playwright test --config playwright.smoke.config.mjs",
     "editor:oracle": "node tools/editor-oracle.mjs",
     "editor:compare": "node tools/oracle-compare.mjs",
     "editor:compat": "node tools/editor-compat.mjs",
@@ -18,6 +19,7 @@
     "typescript": "^5.9.3"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.1",
     "esbuild": "0.28.2",
     "fflate": "0.8.3"
   }
