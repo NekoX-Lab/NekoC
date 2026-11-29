@@ -107,6 +107,40 @@ fn r2_perf_decimal_fixed_seed_inputs_and_cancellation_match_original_bits() {
 }
 
 #[test]
+fn compact_fractional_results_match_bigint_with_one_binary_rounding() {
+    let mut state = 0x71af_b958_30d6_c42eu64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..2048 {
+        let mut operand = || {
+            let bits = next();
+            let coefficient = (bits % 9_999_999_999_999_999) as i64;
+            let coefficient = if bits & 1 == 0 {
+                coefficient
+            } else {
+                -coefficient
+            };
+            let exponent = (next() % 9) as i32 - 4;
+            format!("{coefficient}e{exponent}").parse::<f64>().unwrap()
+        };
+        let a = operand();
+        let b = operand();
+        for op in [
+            Operation::Add,
+            Operation::Sub,
+            Operation::Mul,
+            Operation::Div,
+        ] {
+            assert_same(op, a, b);
+        }
+    }
+}
+
+#[test]
 fn r2_perf_decimal_scaled_coefficients_preserve_truncation_and_fallback() {
     for exponent in [-308, -40, -22, -21, -6, 0, 6, 20, 21, 38, 39, 100, 308] {
         for coefficient in [

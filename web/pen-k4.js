@@ -3,11 +3,19 @@
 // the extra opacity at the origin. Independently implemented from observations
 // recorded by tools/compat/k4-partial-pen-3-fixtures.mjs (a1xw/Rt).
 export function paintK4PenLines(ctx, lines, start, count, width, height) {
+  let previousR, previousG, previousB, color;
   for (let i = start * 9, end = (start + count) * 9; i < end; i += 9) {
-    const [x0, y0, x1, y1, size, r, g, b, alpha] = lines.subarray(i, i + 9);
+    const x0 = lines[i], y0 = lines[i + 1], x1 = lines[i + 2], y1 = lines[i + 3];
+    const size = lines[i + 4], r = lines[i + 5], g = lines[i + 6], b = lines[i + 7], alpha = lines[i + 8];
     ctx.lineWidth = size;
     ctx.globalAlpha = alpha;
-    ctx.strokeStyle = ctx.fillStyle = `rgb(${[r, g, b].map(v => Math.round(v * 255)).join(',')})`;
+    // Cache only the string within this call. Every Canvas assignment and both
+    // source-over operations still occur for every line, including alpha changes.
+    if (color === undefined || r !== previousR || g !== previousG || b !== previousB) {
+      previousR = r; previousG = g; previousB = b;
+      color = `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})`;
+    }
+    ctx.strokeStyle = ctx.fillStyle = color;
     ctx.lineJoin = 'round';
     ctx.beginPath();
     ctx.arc(width / 2 + x0, height / 2 - y0, size / 2, 0, 2 * Math.PI);
@@ -29,7 +37,7 @@ export function drawK4PenLines(renderer, lines, start, count) {
   const sx = renderer.canvas.width / width, sy = renderer.canvas.height / height;
   let left = renderer.canvas.width, right = 0, top = renderer.canvas.height, bottom = 0;
   for (let i = start * 9, end = (start + count) * 9; i < end; i += 9) {
-    const [x0, y0, x1, y1, size] = lines.subarray(i, i + 5);
+    const x0 = lines[i], y0 = lines[i + 1], x1 = lines[i + 2], y1 = lines[i + 3], size = lines[i + 4];
     left = Math.min(left, (width / 2 + Math.min(x0, x1) - size / 2) * sx);
     right = Math.max(right, (width / 2 + Math.max(x0, x1) + size / 2) * sx);
     top = Math.min(top, (height / 2 - Math.max(y0, y1) - size / 2) * sy);

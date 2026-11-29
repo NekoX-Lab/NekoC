@@ -9,6 +9,8 @@ mod canvas_pen;
 mod cloud;
 pub mod cloud_ui;
 mod collision_geometry;
+#[cfg(test)]
+mod contains_tests;
 mod error_location;
 mod extensions;
 mod input;
@@ -54,6 +56,8 @@ mod legacy_costume;
 #[cfg(test)]
 #[path = "../tests/r4-memory/internal.rs"]
 mod r4_memory_tests;
+#[cfg(test)]
+mod trace_tests;
 pub use kn_panel::{GlobalAnimationRequest, PanelNotice};
 mod clone_index;
 mod parameter_pool;
@@ -5478,10 +5482,15 @@ impl Engine {
     pub fn oracle_trace_truncated(&self) -> bool {
         self.trace_truncated
     }
+    #[inline]
     fn trace_task(&mut self, event: &str, index: usize, block: Option<usize>) {
-        if self.oracle_events.is_none() {
-            return;
+        if self.oracle_events.is_some() {
+            self.trace_task_enabled(event, index, block);
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn trace_task_enabled(&mut self, event: &str, index: usize, block: Option<usize>) {
         if matches!(event, "block" | "list")
             && self.trace_filter.as_ref().is_some_and(|filter| {
                 block.is_none_or(|pc| !filter.contains(&self.program.sources[pc]))
@@ -5517,32 +5526,44 @@ impl Engine {
         }
         self.oracle_events.as_mut().unwrap().push(entry);
     }
+    #[inline]
     fn trace_list_lengths(&self) -> Option<Vec<usize>> {
         self.oracle_events
             .as_ref()
-            .map(|_| self.lists.iter().map(|list| list.borrow().len()).collect())
+            .map(|_| self.trace_list_lengths_enabled())
     }
+    #[cold]
+    #[inline(never)]
+    fn trace_list_lengths_enabled(&self) -> Vec<usize> {
+        self.lists.iter().map(|list| list.borrow().len()).collect()
+    }
+    #[inline]
     fn trace_list_changes(&mut self, index: usize, pc: usize, lengths: Option<Vec<usize>>) {
         if let Some(lengths) = lengths {
-            for (list, before) in lengths.into_iter().enumerate() {
-                let after = self.lists[list].borrow().len();
-                if before != after && !self.trace_truncated {
-                    if self
-                        .trace_filter
-                        .as_ref()
-                        .is_some_and(|filter| !filter.contains(&self.program.sources[pc]))
-                    {
-                        continue;
-                    }
-                    self.trace_task("list", index, Some(pc));
-                    if self.trace_truncated {
-                        break;
-                    }
-                    let entry = self.oracle_events.as_mut().unwrap().last_mut().unwrap();
-                    entry["list"] = serde_json::json!(self.program.list_names[list]);
-                    entry["before"] = serde_json::json!(before);
-                    entry["length"] = serde_json::json!(after);
+            self.trace_list_changes_enabled(index, pc, lengths);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn trace_list_changes_enabled(&mut self, index: usize, pc: usize, lengths: Vec<usize>) {
+        for (list, before) in lengths.into_iter().enumerate() {
+            let after = self.lists[list].borrow().len();
+            if before != after && !self.trace_truncated {
+                if self
+                    .trace_filter
+                    .as_ref()
+                    .is_some_and(|filter| !filter.contains(&self.program.sources[pc]))
+                {
+                    continue;
                 }
+                self.trace_task("list", index, Some(pc));
+                if self.trace_truncated {
+                    break;
+                }
+                let entry = self.oracle_events.as_mut().unwrap().last_mut().unwrap();
+                entry["list"] = serde_json::json!(self.program.list_names[list]);
+                entry["before"] = serde_json::json!(before);
+                entry["length"] = serde_json::json!(after);
             }
         }
     }
@@ -8525,7 +8546,19 @@ impl Engine {
                             && matches!(v, Cell::Undefined))
                         || matches!(v, Cell::Number(n) if n.is_nan()))
                 };
-                Cell::Bool(valid(&a) && valid(&b) && a.text().contains(&b.text()))
+                Cell::Bool(
+                    valid(&a)
+                        && valid(&b)
+                        && if let (Cell::Text(a), Cell::Text(b)) = (&a, &b)
+                            && let (Some(a), Some(b)) = (a.as_flat_str(), b.as_flat_str())
+                        {
+                            // Borrow only an existing flat cache. Querying a
+                            // retained rope must not start caching every prefix.
+                            a.contains(b)
+                        } else {
+                            a.text().contains(&b.text())
+                        },
+                )
             }
             ValueExpr::TextIndex(a, b, last) => {
                 let value = self.eval_value(a, actor);
@@ -9566,7 +9599,12 @@ impl Engine {
                         [a.x, a.y].iter().all(|v| v.is_finite() && v.abs() <= 1e9),
                         "invalid pen path start"
                     );
-                    a.fill_path = Some(vec![[a.x, a.y]]);
+                    // A drawable fill needs at least three points. Reserve the
+                    // ordinary Vec growth capacity now instead of reallocating
+                    // as soon as the second distinct point is appended.
+                    let mut points = Vec::with_capacity(4);
+                    points.push([a.x, a.y]);
+                    a.fill_path = Some(points);
                 } else if let Some(points) = a.fill_path.take()
                     && points.len() >= 3
                 {
@@ -10555,9 +10593,12 @@ impl Engine {
                     .is_some_and(|s| matches!(s.event, ScriptEvent::Broadcast(..)));
                 (!listener, std::cmp::Reverse(task.created), task.id)
             });
-        } else {
-            self.ready
-                .extend((0..total).map(|i| (self.cursor + i) % total));
+        } else if total != 0 {
+            // Rotate with two contiguous spans, avoiding a division per task.
+            // Normalize once: disposed tasks can leave cursor past the new end.
+            let cursor = self.cursor % total;
+            self.ready.extend(cursor..total);
+            self.ready.extend(0..cursor);
         }
         #[cfg(feature = "interp-profile")]
         drop(ready_profile);
@@ -10696,7 +10737,18 @@ fn initial_orders(program: &Program) -> Vec<Vec<usize>> {
 
 /// Wire format: u32 LE metadata length (padded to 4 bytes), JSON metadata, f32 LE lines.
 pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(1024 + frame.lines.len() * 4);
+    encode_frame_with_header_hint(frame, 1024).map(|(bytes, _)| bytes)
+}
+
+/// The hint includes the length prefix and padded JSON, but not the pen tail.
+/// A persistent player can use its previous header size to avoid growing an
+/// allocation that was already sized for a large binary tail. It affects only
+/// capacity: metadata may grow beyond the hint and is always serialized afresh.
+pub(crate) fn encode_frame_with_header_hint(
+    frame: &Frame,
+    header_hint: usize,
+) -> Result<(Vec<u8>, usize)> {
+    let mut bytes = Vec::with_capacity(header_hint + frame.lines.len() * 4);
     bytes.extend_from_slice(&[0; 4]);
     serde_json::to_writer(&mut bytes, frame)?;
     while bytes.len() % 4 != 0 {
@@ -10704,6 +10756,7 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>> {
     }
     let length = (bytes.len() - 4) as u32;
     bytes[..4].copy_from_slice(&length.to_le_bytes());
+    let header_bytes = bytes.len();
     #[cfg(target_endian = "little")]
     {
         // SAFETY: f32 has no padding, and every byte of the initialized slice is
@@ -10725,7 +10778,7 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>> {
             bytes.extend_from_slice(&f.to_le_bytes());
         }
     }
-    Ok(bytes)
+    Ok((bytes, header_bytes))
 }
 
 /// [year, month, date, KN weekday (Sunday 7), weekday (Sunday 0), hour, minute, second]
@@ -11163,6 +11216,13 @@ mod frame_encoding_tests {
             assert_eq!(metadata, serde_json::to_value(&frame).unwrap());
             let expected: Vec<_> = frame.lines.iter().flat_map(|f| f.to_le_bytes()).collect();
             assert_eq!(bytes[4 + length..], expected, "{count} floats");
+            // Capacity hints must not alter JSON padding, metadata, or any f32
+            // payload bits, whether they under- or overestimate the header.
+            for hint in [0, 64, length + 4, 64 * 1024] {
+                let (hinted, actual_header) = encode_frame_with_header_hint(&frame, hint).unwrap();
+                assert_eq!(actual_header, length + 4);
+                assert_eq!(hinted, bytes, "{count} floats, hint {hint}");
+            }
         }
     }
 }

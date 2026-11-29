@@ -287,6 +287,413 @@ fn repeated_numeric_operands_share_one_type_guard_and_keep_typed_fallback() {
     }
 }
 
+fn calls_to(region: &BuiltRegion, address: usize) -> usize {
+    use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+    let f = &region.context.func;
+    f.layout
+        .blocks()
+        .flat_map(|block| f.layout.block_insts(block))
+        .filter(|&inst| {
+            let InstructionData::CallIndirect { args, .. } = &f.dfg.insts[inst] else {
+                return false;
+            };
+            let ValueDef::Result(callee, _) = f.dfg.value_def(args.as_slice(&f.dfg.value_lists)[0])
+            else {
+                return false;
+            };
+            matches!(f.dfg.insts[callee], InstructionData::UnaryImm { opcode: Opcode::Iconst, imm }
+                if imm.bits() == address as i64)
+        })
+        .count()
+}
+
+fn tag_loads(region: &BuiltRegion) -> usize {
+    use cranelift_codegen::ir::Opcode;
+    let f = &region.context.func;
+    f.layout
+        .blocks()
+        .flat_map(|block| f.layout.block_insts(block))
+        .filter(|&inst| {
+            f.dfg.insts[inst].opcode() == Opcode::Load
+                && f.dfg
+                    .inst_results(inst)
+                    .first()
+                    .is_some_and(|&v| f.dfg.value_type(v) == types::I8)
+        })
+        .count()
+}
+
+fn target_cell(e: &Engine, target: Target) -> Cell {
+    match target {
+        Target::Global(slot) => e.global_value(slot),
+        Target::Local(slot) => e.local_value(slot),
+    }
+}
+
+#[test]
+fn guarded_numeric_self_writes_reuse_tags_and_match_typed_interpreter_fallback() {
+    for target in [Target::Global(0), Target::Local(0)] {
+        for same_source in [false, true] {
+            let source = if same_source {
+                match target {
+                    Target::Global(slot) => ValueExpr::Global(slot),
+                    Target::Local(slot) => ValueExpr::Local(slot),
+                }
+            } else {
+                ValueExpr::Global(1)
+            };
+            let make = || {
+                let mut e = engine(vec![Op::SetValue(target, 3), Op::Halt]);
+                e.program.semantics = RuntimeSemantics::Kitten4;
+                e.program
+                    .values
+                    .extend([source, ValueExpr::Kitten4Add(2, 0)]);
+                e.assign(Target::Global(1), Cell::Number(3.0));
+                e
+            };
+            let mut e = make();
+            let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+            let built = build_region(&e, 0, conv).unwrap();
+            // The guarded destination needs only its input tag. An unrelated
+            // source still needs a separate destination tag and drop helper.
+            assert_eq!(tag_loads(&built), if same_source { 1 } else { 2 });
+            let clear = match target {
+                Target::Global(_) => h_clear_slot as *const () as usize,
+                Target::Local(_) => h_clear_local as *const () as usize,
+            };
+            assert_eq!(calls_to(&built, clear), usize::from(!same_source));
+            e.jit_compile(0);
+            for input in [
+                Cell::Number(7.0),
+                Cell::Text("old".into()),
+                Cell::Bool(true),
+                Cell::Null,
+            ] {
+                let mut reference = make();
+                reference.disable_jit();
+                reference.assign(target, input.clone());
+                e.assign(target, input);
+                reference.tasks[0].pc = 1;
+                reference.exec(0, 0, reference.program.ops[0], 1).unwrap();
+                assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+                assert_eq!(
+                    format!("{:?}", target_cell(&e, target)),
+                    format!("{:?}", target_cell(&reference, target))
+                );
+                assert_eq!(e.tasks[0].pc, reference.tasks[0].pc);
+                assert!(e.jit_error.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn unguarded_boxed_destinations_drop_old_cells_after_numeric_writes() {
+    use std::{cell::RefCell, rc::Rc};
+    for target in [Target::Global(0), Target::Local(0)] {
+        let make = || {
+            let mut e = engine(vec![Op::SetValue(target, 3), Op::Halt]);
+            e.program.semantics = RuntimeSemantics::Kitten4;
+            e.program
+                .values
+                .extend([ValueExpr::Global(1), ValueExpr::Kitten4Add(2, 0)]);
+            e.assign(Target::Global(1), Cell::Number(3.0));
+            e
+        };
+        let old = Rc::new(RefCell::new(vec![Cell::Number(99.0)]));
+        let mut e = make();
+        let mut reference = make();
+        reference.disable_jit();
+        e.assign(target, Cell::List(old.clone()));
+        reference.assign(target, Cell::List(old.clone()));
+        assert_eq!(Rc::strong_count(&old), 3);
+        e.jit_compile(0);
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(Rc::strong_count(&old), 2);
+        reference.tasks[0].pc = 1;
+        reference.exec(0, 0, reference.program.ops[0], 1).unwrap();
+        assert_eq!(Rc::strong_count(&old), 1);
+        assert_eq!(
+            format!("{:?}", target_cell(&e, target)),
+            format!("{:?}", target_cell(&reference, target))
+        );
+        assert_eq!(e.tasks[0].pc, reference.tasks[0].pc);
+        assert!(e.jit_error.is_none());
+    }
+}
+
+#[test]
+fn boxed_slot_facts_are_discarded_at_calls_nested_guard_merges_and_op_boundaries() {
+    for target in [Target::Global(0), Target::Local(0)] {
+        for throwing in [false, true] {
+            let make = || {
+                let mut e = engine(vec![Op::SetValue(target, 4), Op::Halt]);
+                e.program.semantics = RuntimeSemantics::Kitten4;
+                e.program.values[1] = match target {
+                    Target::Global(slot) => ValueExpr::Global(slot),
+                    Target::Local(slot) => ValueExpr::Local(slot),
+                };
+                e.program.values.extend([
+                    ValueExpr::Number(Expr {
+                        end: if throwing { 2 } else { 1 },
+                    }),
+                    e.program.values[1],
+                    ValueExpr::Kitten4Add(2, 3),
+                ]);
+                if throwing {
+                    e.program.expressions = vec![
+                        ExprOp::Constant(f64::NAN),
+                        ExprOp::ListItem(ListRef::Global(0), false),
+                    ];
+                    e.program.expression_starts = vec![0, 0];
+                    e.lists = vec![Default::default()];
+                } else {
+                    // The nested expression has its own numeric/typed guard
+                    // merge. Its facts must not escape to the outer write.
+                    e.program.expressions = vec![ExprOp::Value(1)];
+                    e.program.expression_starts = vec![0];
+                }
+                e
+            };
+            let mut e = make();
+            let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+            let built = build_region(&e, 0, conv).unwrap();
+            assert_eq!(tag_loads(&built), if throwing { 2 } else { 3 });
+            e.jit_compile(0);
+            for input in [Cell::Number(7.0), Cell::Text("old".into()), Cell::Null] {
+                let mut reference = make();
+                reference.disable_jit();
+                e.assign(target, input.clone());
+                reference.assign(target, input.clone());
+                reference.tasks[0].pc = 1;
+                let expected_error = reference
+                    .exec(0, 0, reference.program.ops[0], 1)
+                    .err()
+                    .map(|e| e.to_string());
+                assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+                assert_eq!(e.jit_error.take().map(|e| e.to_string()), expected_error);
+                assert_eq!(
+                    format!("{:?}", target_cell(&e, target)),
+                    format!("{:?}", target_cell(&reference, target))
+                );
+                if throwing {
+                    assert_eq!(
+                        format!("{:?}", target_cell(&e, target)),
+                        format!("{input:?}")
+                    );
+                }
+                assert_eq!(e.tasks[0].pc, reference.tasks[0].pc);
+                assert!(e.value_error.is_none());
+            }
+        }
+
+        // A previous op's successful destination guard cannot suppress dropping
+        // a boxed value installed by the intervening typed slow operation.
+        let old = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut e = engine(vec![
+            Op::SetValue(target, 2),
+            Op::SetValue(target, 3),
+            Op::SetValue(target, 0),
+            Op::Halt,
+        ]);
+        e.program.semantics = RuntimeSemantics::Kitten4;
+        e.program.values[1] = match target {
+            Target::Global(slot) => ValueExpr::Global(slot),
+            Target::Local(slot) => ValueExpr::Local(slot),
+        };
+        e.program.constants.push(Cell::List(old.clone()));
+        e.program
+            .values
+            .extend([ValueExpr::Kitten4Add(1, 0), ValueExpr::Constant(1)]);
+        e.jit_compile(0);
+        assert_eq!(e.jit_run(0, 0, 1, 100), Some(3));
+        assert!(matches!(target_cell(&e, target), Cell::Number(2.0)));
+        assert_eq!(std::rc::Rc::strong_count(&old), 2);
+        assert!(e.jit_error.is_none());
+    }
+}
+
+#[test]
+fn guarded_actor_number_loads_preserve_bits_and_recheck_type_and_scope() {
+    let mut e = engine(vec![Op::SetValue(Target::Global(0), 2), Op::Halt]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program.actor_variable_names = vec!["private".into()];
+    e.program
+        .values
+        .push(ValueExpr::ActorVariable(usize::MAX, 0, None));
+    e.sprites[1].variables.insert(0, Cell::Number(3.0));
+    let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+    let built = build_region(&e, 0, conv).unwrap();
+    assert_eq!(
+        calls_to(&built, h_actor_number_pointer as *const () as usize),
+        1
+    );
+    assert_eq!(calls_to(&built, h_actor_number as *const () as usize), 0);
+    assert_eq!(calls_to(&built, h_error as *const () as usize), 0);
+    e.jit_compile(0);
+    for value in [-0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 3.25] {
+        e.sprites[1].variables.insert(0, Cell::Number(value));
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(e.slots[0].to_bits(), value.to_bits());
+        assert!(e.jit_error.is_none());
+    }
+    for value in [Cell::Text("typed".into()), Cell::Bool(true), Cell::Null] {
+        let mut reference = engine(vec![Op::SetValue(Target::Global(0), 2), Op::Halt]);
+        reference.disable_jit();
+        reference.program.semantics = RuntimeSemantics::Kitten4;
+        reference.program.actor_variable_names = vec!["private".into()];
+        reference
+            .program
+            .values
+            .push(ValueExpr::ActorVariable(usize::MAX, 0, None));
+        reference.sprites[1].variables.insert(0, value.clone());
+        reference.tasks[0].pc = 1;
+        reference
+            .exec(0, 0, Op::SetValue(Target::Global(0), 2), 1)
+            .unwrap();
+        e.sprites[1].variables.insert(0, value.clone());
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(
+            format!("{:?}", e.global_value(0)),
+            format!("{:?}", reference.global_value(0))
+        );
+        // The numeric mirror is a separate representation: Null stays Null,
+        // while arithmetic reads its zero mirror.
+        assert!(
+            e.slots[0].to_bits() == reference.slots[0].to_bits()
+                || e.slots[0].is_nan() && reference.slots[0].is_nan()
+        );
+        assert_eq!(e.tasks[0].pc, reference.tasks[0].pc);
+        assert!(e.jit_error.is_none());
+    }
+    for dead in [false, true] {
+        e.assign(Target::Global(0), Cell::Number(123.0));
+        e.sprites[1].variables.insert(0, Cell::Number(3.0));
+        if dead {
+            e.sprites[1].alive = false;
+        } else {
+            e.sprites[1].variables.clear();
+        }
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(e.tasks[0].pc, 1);
+        assert_eq!(e.slots[0], 123.0);
+        assert!(
+            e.jit_error
+                .take()
+                .unwrap()
+                .to_string()
+                .contains("entity_variable_operation_out_of_scope: private")
+        );
+    }
+}
+
+#[test]
+fn guarded_actor_reads_deduplicate_sources_and_resolve_current_clone_each_run() {
+    let mut e = engine(vec![Op::SetValue(Target::Global(2), 6), Op::Halt]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program.actor_variable_names = vec!["private".into()];
+    e.program.values.extend([
+        ValueExpr::ActorVariable(usize::MAX, 0, None),
+        ValueExpr::ActorVariable(1, 0, None),
+        ValueExpr::Kitten4Add(2, 2),
+        ValueExpr::Kitten4Add(3, 3),
+        ValueExpr::Kitten4Add(4, 5),
+    ]);
+    e.sprites[1].variables.insert(0, Cell::Number(3.0));
+    let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+    let built = build_region(&e, 0, conv).unwrap();
+    assert_eq!(
+        calls_to(&built, h_actor_number_pointer as *const () as usize),
+        2
+    );
+    assert_eq!(calls_to(&built, h_actor_number as *const () as usize), 0);
+    assert_eq!(calls_to(&built, h_error as *const () as usize), 0);
+    e.jit_compile(0);
+    assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+    assert_eq!(e.slots[2], 12.0);
+    e.clone_sprite(1, None).unwrap();
+    let clone = e.sprites.len() - 1;
+    e.sprites[clone].variables.insert(0, Cell::Number(11.0));
+    e.tasks[0].actor = clone;
+    assert_eq!(e.jit_run(0, 0, clone, 1), Some(1));
+    assert_eq!(e.slots[2], 28.0);
+    assert!(e.jit_error.is_none());
+}
+
+#[test]
+fn guarded_actor_numbers_are_invalidated_by_writes_and_guard_merges() {
+    let mut e = engine(vec![
+        Op::SetValue(Target::Global(0), 2),
+        Op::Kitten4ChangeActor(0, 0, false),
+        Op::SetValue(Target::Global(1), 2),
+        Op::SetActorVariable(0, 0),
+        Op::SetValue(Target::Global(2), 2),
+        Op::Halt,
+    ]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program.actor_variable_names = vec!["private".into()];
+    e.program
+        .values
+        .push(ValueExpr::ActorVariable(usize::MAX, 0, None));
+    e.sprites[1].variables.insert(0, Cell::Number(3.0));
+    e.jit_compile(0);
+    assert_eq!(e.jit_run(0, 0, 1, 100), Some(5));
+    assert_eq!(e.slots, [3.0, 5.0, 2.0]);
+    assert!(e.jit_error.is_none());
+
+    // The left operand creates a guarded numeric/boxed merge. Its slow helper
+    // must not leave a right operand using an SSA value from only one branch.
+    let mut e = engine(vec![Op::SetValue(Target::Global(2), 4), Op::Halt]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program.actor_variable_names = vec!["private".into()];
+    e.program.values.extend([
+        ValueExpr::ActorVariable(usize::MAX, 0, None),
+        ValueExpr::Number(Expr { end: 1 }),
+        ValueExpr::Kitten4Add(3, 2),
+    ]);
+    e.program.expressions = vec![ExprOp::Value(1)];
+    e.program.expression_starts = vec![0];
+    e.sprites[1].variables.insert(0, Cell::Number(5.0));
+    e.jit_compile(0);
+    for (input, expected) in [(Cell::Text("4".into()), 9.0), (Cell::Number(7.0), 12.0)] {
+        e.assign(Target::Global(0), input);
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(e.slots[2], expected);
+        assert!(e.jit_error.is_none());
+    }
+}
+
+#[test]
+fn actor_guard_cache_does_not_hide_throwing_numeric_inputs() {
+    let mut e = engine(vec![Op::SetValue(Target::Global(2), 4), Op::Halt]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program.actor_variable_names = vec!["private".into()];
+    e.program.values.extend([
+        ValueExpr::ActorVariable(usize::MAX, 0, None),
+        ValueExpr::Number(Expr { end: 2 }),
+        ValueExpr::Kitten4Add(3, 2),
+    ]);
+    e.program.expressions = vec![
+        ExprOp::Constant(f64::NAN),
+        ExprOp::ListItem(ListRef::Global(0), false),
+    ];
+    e.program.expression_starts = vec![0, 0];
+    e.lists = vec![Default::default()];
+    e.sprites[1].variables.insert(0, Cell::Number(5.0));
+    e.slots[2] = 123.0;
+    e.jit_compile(0);
+    assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+    assert_eq!(e.tasks[0].pc, 1);
+    assert_eq!(e.slots[2], 123.0);
+    assert!(
+        e.jit_error
+            .take()
+            .unwrap()
+            .to_string()
+            .contains("invalid non-finite list index")
+    );
+}
+
 #[test]
 fn append_all_list_refs_preserve_cells_and_check_cycles_without_exec() {
     for k4 in [false, true] {

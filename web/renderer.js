@@ -123,6 +123,53 @@ const BATCH_FRAGMENT = TEXTURE_FRAGMENT.replace('uniform vec4 tint;','flat in ve
 const TEXTURE_BATCH_SIZE = 1024;
 const STAMP_CACHE_BYTES = 8 * 1024 * 1024;
 const SPRITE_TEXT_CACHE_BYTES = 16 * 1024 * 1024;
+const EMPTY_DRAWING = Object.freeze([]);
+
+// Each input stream is ordered by before_line. Fill cursors make the secondary
+// rank monotonic too, so a stable three-way merge keeps the old sort's exact
+// order without cloning every command or allocating a combined array. Equal
+// text/image ranks retain text first, just as the original stable sort did.
+export function visitDrawingStamps(texts, images, fills, visit) {
+  if (!images.length && !fills.length) {
+    for (const stamp of texts) visit(stamp, 0);
+    return;
+  }
+  if (!texts.length && !fills.length) {
+    for (const stamp of images) visit(stamp, 1);
+    return;
+  }
+  if (!texts.length && !images.length) {
+    for (const stamp of fills) visit(stamp, 2);
+    return;
+  }
+  let text = 0, image = 0, fill = 0, textFill = 0, imageFill = 0;
+  while (text < texts.length || image < images.length || fill < fills.length) {
+    let stamp, kind, rank;
+    if (text < texts.length) {
+      while (textFill < fills.length && fills[textFill].before_text <= text) textFill++;
+      stamp = texts[text]; kind = 0; rank = textFill * 2;
+    }
+    if (image < images.length) {
+      while (imageFill < fills.length && fills[imageFill].before_image <= image) imageFill++;
+      const next = images[image], nextRank = imageFill * 2;
+      if (stamp === undefined || next.before_line < stamp.before_line ||
+          next.before_line === stamp.before_line && nextRank < rank) {
+        stamp = next; kind = 1; rank = nextRank;
+      }
+    }
+    if (fill < fills.length) {
+      const next = fills[fill], nextRank = fill * 2 + 1;
+      if (stamp === undefined || next.before_line < stamp.before_line ||
+          next.before_line === stamp.before_line && nextRank < rank) {
+        stamp = next; kind = 2;
+      }
+    }
+    visit(stamp, kind);
+    if (kind === 0) text++;
+    else if (kind === 1) image++;
+    else fill++;
+  }
+}
 
 // Original screen-space resampling passes. K4 filters rasterize the transformed
 // actor first: cells remain aligned to the filter rectangle, even on rotation.
@@ -202,6 +249,15 @@ function waitForAsset(promise,signal,message){
 }
 
 export class StageRenderer {
+  textureLimit() {
+    const gl=this.gl;
+    if(this.textureLimitContext!==gl){
+      this.textureLimitContext=gl;
+      this.textureLimitValue=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    }
+    return this.textureLimitValue;
+  }
+
   constructor(canvas) {
     this.canvas = canvas;
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
@@ -261,7 +317,7 @@ export class StageRenderer {
     this.surfaces = new Map();
     this.width = Number(project.stageSize?.width || 900); this.height = Number(project.stageSize?.height || 562);
     if (![this.width,this.height].every(n => Number.isFinite(n) && n >= 1 && n <= 8192)) throw Error('无效舞台尺寸');
-    const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const limit = this.textureLimit();
     const scale = Math.min(this.resolutionScale === 0 ? this.displayScale() : this.resolutionScale ?? (devicePixelRatio || 1), MAX_SCALE, limit / Math.max(this.width, this.height));
     this.canvas.width = Math.ceil(this.width * scale); this.canvas.height = Math.ceil(this.height * scale);
     this.canvas.style.aspectRatio = `${this.width}/${this.height}`;
@@ -296,22 +352,28 @@ export class StageRenderer {
         finally { if(signal.aborted)image.removeAttribute('src'); }
         if (generation !== this.generation) return;
         if (image.naturalWidth > limit || image.naturalHeight > limit) throw Error('素材超过 GPU 纹理尺寸上限');
-        const texture = this.makeTexture(1,1); gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
-        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
         // One alpha byte per pixel allows transparent costume regions to pass clicks through.
         const hit=document.createElement('canvas');hit.width=image.naturalWidth;hit.height=image.naturalHeight;
         const ctx=hit.getContext('2d',this.kitten4?undefined:{willReadFrequently:true});
-        if(this.kitten4&&/^data:image\/svg\+xml/i.test(style.url)){
+        const canvasTexture=this.kitten4&&/^data:image\/svg\+xml/i.test(style.url);
+        if(canvasTexture){
           // Explicit source/destination rectangles select the SVG raster path
           // observed in native SVGResource; the 3-argument overload differs at
           // diagonal antialiasing edges in Chromium.
           ctx.drawImage(image,0,0,image.naturalWidth,image.naturalHeight,0,0,hit.width,hit.height);
-          gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,hit);
         }else ctx.drawImage(image,0,0);
         const rgba=ctx.getImageData(0,0,hit.width,hit.height).data,alpha=new Uint8Array(hit.width*hit.height);
         for(let i=0;i<alpha.length;i++)alpha[i]=rgba[i*4+3];
-        this.images.set(id,{texture,src:image.src,source:hit,width:image.naturalWidth,height:image.naturalHeight,centerPoint,adaptive:style.adaptive!==false,alpha,rgb:cellColors(rgba,hit.width,hit.height)});
+        const rgb=cellColors(rgba,hit.width,hit.height);
+        // Prepare pixels before owning a texture, then upload only the source
+        // used for drawing. K4 SVGs must retain the Canvas rasterization above.
+        const texture = this.makeTexture(1,1,false);
+        try {
+          gl.bindTexture(gl.TEXTURE_2D,texture);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
+          gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,canvasTexture?hit:image);
+          this.images.set(id,{texture,src:image.src,source:hit,width:image.naturalWidth,height:image.naturalHeight,centerPoint,adaptive:style.adaptive!==false,alpha,rgb});
+        } catch(error) { gl.deleteTexture(texture); throw error; }
         this.stats.textureBytes += image.naturalWidth * image.naturalHeight * 4;
         this.dirty = true;
       } catch(error) { if(generation===this.generation)this.onError?.(`素材 ${style?.name || id}: ${error.message}`); }
@@ -481,7 +543,7 @@ void main(){vec2 p=uv*extent+origin;vec2 d=p-center;float r=length(d);if(r<radiu
     this.resolutionScale=scale;
     if(!this.framebuffer||this.lost)return;
     if(scale===0)scale=Math.max(this.displayScale(),this.canvas.width/this.width);
-    const gl=this.gl,limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const gl=this.gl,limit=this.textureLimit();
     scale=Math.min(scale,limit/Math.max(this.width,this.height));
     const width=Math.ceil(this.width*scale),height=Math.ceil(this.height*scale);
     if(width===this.canvas.width&&height===this.canvas.height)return;
@@ -518,14 +580,9 @@ void main(){vec2 p=uv*extent+origin;vec2 d=p-center;float r=length(d);if(r<radiu
     if (lines.length % 9 !== 0) throw Error('损坏的画笔实例数据');
     const started = performance.now(), gl = this.gl;
     // Text and costume stamps interleave with pen lines by `before_line`.
-    const fills=frame.pen_fills||[];
-    const rank=(index,key)=>{
-      let lo=0,hi=fills.length;
-      while(lo<hi){const mid=(lo+hi)>>>1;if(fills[mid][key]<=index)lo=mid+1;else hi=mid;}
-      return lo*2;
-    };
-    const stamps=[...(frame.text_stamps||[]).map((s,i)=>({...s,rank:rank(i,'before_text')})),...(frame.image_stamps||[]).map((s,i)=>({...s,image:true,rank:rank(i,'before_image')}))];
-    for(const list of [frame.text_stamps||[],frame.image_stamps||[],frame.pen_fills||[]]){
+    const fills=frame.pen_fills||EMPTY_DRAWING,texts=frame.text_stamps||EMPTY_DRAWING,images=frame.image_stamps||EMPTY_DRAWING;
+    const stampCount=texts.length+images.length+fills.length;
+    for(const list of [texts,images,fills]){
       let last=0;
       for(const stamp of list){
         if(!Number.isInteger(stamp.before_line)||stamp.before_line<last||stamp.before_line>lines.length/9)throw Error('损坏的印章绘制顺序');
@@ -535,31 +592,30 @@ void main(){vec2 p=uv*extent+origin;vec2 d=p-center;float r=length(d);if(r<radiu
     // Fills carry per-kind cursors to preserve ties with text/image stamps without
     // changing old frame headers or the packed 9-float line format.
     let lastText=0,lastImage=0;
-    for(const [i,fill]of fills.entries()){
-      if(!Number.isInteger(fill.before_text)||fill.before_text<lastText||fill.before_text>(frame.text_stamps||[]).length||
-        !Number.isInteger(fill.before_image)||fill.before_image<lastImage||fill.before_image>(frame.image_stamps||[]).length||
+    for(const fill of fills){
+      if(!Number.isInteger(fill.before_text)||fill.before_text<lastText||fill.before_text>texts.length||
+        !Number.isInteger(fill.before_image)||fill.before_image<lastImage||fill.before_image>images.length||
         !Array.isArray(fill.points)||fill.points.length<3||fill.points.length>65536||
         !fill.points.every(p=>Array.isArray(p)&&p.length===2&&p.every(v=>Number.isFinite(v)&&Math.abs(v)<=1e9))||
         !Array.isArray(fill.color)||fill.color.length!==4||!fill.color.every(v=>Number.isFinite(v)&&v>=0&&v<=1))throw Error('损坏的填充路径');
       lastText=fill.before_text;lastImage=fill.before_image;
-      stamps.push({...fill,fill:true,rank:i*2+1});
     }
-    stamps.sort((a,b)=>a.before_line-b.before_line||a.rank-b.rank);
     if(frame.scene&&frame.scene!==this.sceneId)this.switchScene(frame.scene,frame.transition);
     this.stats.drawCalls = 0; this.stats.penInstances = lines.length / 9;
-    this.stats.textUploads=0;this.stats.textStamps=stamps.length;
+    this.stats.textUploads=0;this.stats.textStamps=stampCount;
     this.stats.stampUploads=0;
     this.collectGpuTimes();
     const layerChanged=Number.isInteger(frame.pen_layer)&&frame.pen_layer!==this.penLayer;
     if(layerChanged)this.penLayer=frame.pen_layer;
-    const hasDrawing=frame.clear||frame.reset||lines.length||stamps.length||frame.sprites.length||layerChanged||frame.order||frame.removed?.length;
+    const hasDrawing=frame.clear||frame.reset||lines.length||stampCount||frame.sprites.length||layerChanged||frame.order||frame.removed?.length;
     const query=hasDrawing&&this.gpuTimer&&this.gpuQueries.length<4?gl.createQuery():null;
     if(query)gl.beginQuery(this.gpuTimer.TIME_ELAPSED_EXT,query);
     this.k4PenLines=lines;
     try {
     gl.bindFramebuffer(gl.FRAMEBUFFER,this.framebuffer); gl.viewport(0,0,this.canvas.width,this.canvas.height);
     if (frame.clear) { gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); }
-    if (lines.length) {
+    // K4 rasterizes the same lines through Canvas; only KN reads this GL buffer.
+    if (lines.length && !this.kitten4) {
       gl.bindBuffer(gl.ARRAY_BUFFER,this.buffer);
       if (lines.byteLength > this.bufferCapacity) {
         this.bufferCapacity = 2 ** Math.ceil(Math.log2(lines.byteLength)); gl.bufferData(gl.ARRAY_BUFFER,this.bufferCapacity,gl.DYNAMIC_DRAW);
@@ -569,10 +625,10 @@ void main(){vec2 p=uv*extent+origin;vec2 d=p-center;float r=length(d);if(r<radiu
     let cursor=0;
     this.textureBatchActive=true;
     try{
-    for(const stamp of stamps){
+    visitDrawingStamps(texts,images,fills,(stamp,kind)=>{
       this.drawLines(cursor,stamp.before_line-cursor);cursor=stamp.before_line;
-      if(stamp.fill)this.drawPenFill(stamp);else if(stamp.image)this.drawImageStamp(stamp);else this.drawTextStamp(stamp);
-    }
+      if(kind===2||stamp.fill)this.drawPenFill(stamp);else if(kind===1||stamp.image)this.drawImageStamp(stamp);else this.drawTextStamp(stamp);
+    });
     this.drawLines(cursor,lines.length/9-cursor);
     }finally{this.flushTextureBatch();this.textureBatchActive=false;}
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
@@ -588,7 +644,7 @@ void main(){vec2 p=uv*extent+origin;vec2 d=p-center;float r=length(d);if(r<radiu
       changed ||= !old||['style','x','y','direction','scale','visible','opacity','size_x','size_y','rotation_type','k4_twist_enabled'].some(k=>a[k]!==old[k])||String(a.effects)!==String(old.effects)||JSON.stringify(a.soft_mesh)!==JSON.stringify(old.soft_mesh);
       if(index===undefined){this.spriteIndices.set(a.id,this.sprites.length);this.sprites.push(a);}else this.sprites[index]=a;
     }
-    this.changed = changed || !!frame.clear || lines.length>0 || stamps.length>0;
+    this.changed = changed || !!frame.clear || lines.length>0 || stampCount>0;
     this.dirty ||= this.changed;
     if(present)this.render(false);
     } finally {
@@ -658,7 +714,7 @@ void main(){vec2 p=uv*extent+origin;vec2 d=p-center;float r=length(d);if(r<radiu
     const left=-Math.max(0,metrics.actualBoundingBoxLeft),right=Math.max(metrics.width,metrics.actualBoundingBoxRight);
     const top=-Math.max(size,metrics.actualBoundingBoxAscent),bottom=Math.max(size,metrics.actualBoundingBoxDescent);
     const width=Math.max(1,Math.ceil(right-left+2*pad)),height=Math.max(1,Math.ceil(bottom-top+2*pad));
-    const bytes=width*height*4,limit=gl.getParameter(gl.MAX_TEXTURE_SIZE),maxBytes=16*1024*1024;
+    const bytes=width*height*4,limit=this.textureLimit(),maxBytes=16*1024*1024;
     if(width>limit||height>limit||bytes>maxBytes)throw Error('文字印章超过纹理缓存上限');
     while(this.textCache.size>=128||this.stats.textTextureBytes+bytes>maxBytes){
       const [oldKey,old]=this.textCache.entries().next().value;
@@ -685,7 +741,7 @@ void main(){vec2 p=uv*extent+origin;vec2 d=p-center;float r=length(d);if(r<radiu
     const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
     ctx.font=font;const lineHeight=Math.ceil(size*1.25);
     const width=Math.max(1,Math.ceil(Math.max(...lines.map(line=>ctx.measureText(line).width)))),height=Math.max(1,lineHeight*lines.length);
-    const limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const limit=this.textureLimit();
     // Each cached look owns an RGBA Canvas, RGBA GPU texture, alpha mask and
     // its UTF-16 key. Entry count alone lets changing large clone labels keep
     // gigabytes alive. Like the K4 filter pool, allow one oversized look so
@@ -925,7 +981,9 @@ void main(){vec2 p=uv*extent+origin;vec2 d=p-center;float r=length(d);if(r<radiu
     }
     if(batch.count&&(batch.texture!==texture||batch.count===TEXTURE_BATCH_SIZE))this.flushTextureBatch();
     batch.texture=texture;
-    batch.data.set([x,y,width,height,angle,...tint],batch.count++*9);
+    const at=batch.count++*9,data=batch.data;
+    data[at]=x;data[at+1]=y;data[at+2]=width;data[at+3]=height;data[at+4]=angle;
+    data[at+5]=tint[0];data[at+6]=tint[1];data[at+7]=tint[2];data[at+8]=tint[3];
   }
 
   flushTextureBatch(){
@@ -973,7 +1031,7 @@ void main(){vec2 p=uv*extent+origin;vec2 d=p-center;float r=length(d);if(r<radiu
     // Keep offstage geometry in the filter input, as with ordinary sprites.
     const pad=a.effects?.[5]>0||a.k4_twist_enabled?20*Math.max(sx,sy):0;
     if(right+pad<=0||bottom+pad<=0||left-pad>=this.canvas.width||top-pad>=this.canvas.height)return;
-    const gl=this.gl,limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const gl=this.gl,limit=this.textureLimit();
     if(right-left>limit||bottom-top>limit)throw Error('Soft mesh exceeds GPU texture limit');
     const canvas=this.softCanvas??=document.createElement('canvas');
     canvas.width=right-left;canvas.height=bottom-top;
@@ -1006,7 +1064,7 @@ void main(){vec2 p=uv*extent+origin;vec2 d=p-center;float r=length(d);if(r<radiu
     // transparent unused area differs from clamping to the active frame edge.
     const screen=left===0&&top===0&&activeW===this.canvas.width&&activeH===this.canvas.height;
     const fw=screen?activeW:2**Math.ceil(Math.log2(activeW)),fh=screen?activeH:2**Math.ceil(Math.log2(activeH));
-    const maxTextureSize=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    const maxTextureSize=this.textureLimit();
     if(!Number.isFinite(fw)||!Number.isFinite(fh)||fw>maxTextureSize||fh>maxTextureSize)throw Error('K4 filter input exceeds GPU texture limit');
     const right=left+fw,bottom=top+fh;
     const target=gl.getParameter(gl.FRAMEBUFFER_BINDING),viewport=gl.getParameter(gl.VIEWPORT);
@@ -1228,7 +1286,7 @@ export function drawSoftMeshTriangles(ctx,source,mesh,sx=1,sy=1,ox=0,oy=0){
 // Inspect all overlapping triangles so transparent texels pass through.
 export function softMeshUVAt(mesh,x,y,image){
   for(let i=mesh.triangles.length-1;i>=0;i--){
-    const [a,b,c]=mesh.triangles[i].map(index=>mesh.vertices[index]);
+    const triangle=mesh.triangles[i],a=mesh.vertices[triangle[0]],b=mesh.vertices[triangle[1]],c=mesh.vertices[triangle[2]];
     const bx=b[0]-a[0],by=b[1]-a[1],cx=c[0]-a[0],cy=c[1]-a[1],det=bx*cy-cx*by;
     if(Math.abs(det)<1e-12)continue;
     const dx=x-a[0],dy=y-a[1],s=(dx*cy-cx*dy)/det,t=(bx*dy-dx*by)/det;

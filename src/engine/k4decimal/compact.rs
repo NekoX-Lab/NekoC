@@ -1,7 +1,7 @@
 //! Exact bounded coefficients for finite Number arithmetic.
 //! Overflow declines the fast path; the caller retains the BigInt algorithm.
 use super::Operation;
-use std::fmt::Write;
+mod number;
 
 const POWERS: [i128; 39] = {
     let mut powers = [1; 39];
@@ -99,38 +99,5 @@ pub(super) fn apply(op: Operation, a: f64, b: f64) -> Option<f64> {
         coefficient /= POWERS[drop as usize];
         exponent += drop as i32;
     }
-    // Keep a single correctly rounded decimal -> binary conversion. Multiplying
-    // a cast coefficient by powi(10) would round twice. Negative underflow must
-    // keep -0, unlike the exact-zero branch above.
-    Some(to_number(coefficient, exponent))
-}
-
-/// At most 20 coefficient digits, a sign, `e`, and an i32 exponent. Formatting
-/// into the stack preserves the standard correctly rounded parser without a
-/// heap allocation on every arithmetic operation.
-fn to_number(coefficient: i128, exponent: i32) -> f64 {
-    struct Text {
-        bytes: [u8; 48],
-        len: usize,
-    }
-    impl Write for Text {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            let end = self.len + text.len();
-            self.bytes
-                .get_mut(self.len..end)
-                .ok_or(std::fmt::Error)?
-                .copy_from_slice(text.as_bytes());
-            self.len = end;
-            Ok(())
-        }
-    }
-    let mut text = Text {
-        bytes: [0; 48],
-        len: 0,
-    };
-    write!(text, "{coefficient}e{exponent}").unwrap();
-    std::str::from_utf8(&text.bytes[..text.len])
-        .unwrap()
-        .parse()
-        .unwrap()
+    Some(number::from_decimal(coefficient, exponent))
 }
