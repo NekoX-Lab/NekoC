@@ -124,6 +124,170 @@ fn kitten4_change_guards_keep_typed_fallback_and_following_numeric_writes() {
 }
 
 #[test]
+fn guarded_numeric_writes_skip_error_helpers_but_check_throwing_expression_inputs() {
+    use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+
+    let error_checks = |built: &BuiltRegion| {
+        let f = &built.context.func;
+        f.layout
+            .blocks()
+            .flat_map(|block| f.layout.block_insts(block))
+            .filter(|&inst| {
+                let InstructionData::CallIndirect { args, .. } = &f.dfg.insts[inst] else {
+                    return false;
+                };
+                let ValueDef::Result(callee, _) = f.dfg.value_def(args.as_slice(&f.dfg.value_lists)[0]) else {
+                    return false;
+                };
+                matches!(f.dfg.insts[callee], InstructionData::UnaryImm { opcode: Opcode::Iconst, imm }
+                    if imm.bits() == h_error as *const () as usize as i64)
+            })
+            .count()
+    };
+    for target in [Target::Global(2), Target::Local(0)] {
+        for change in [None, Some(false), Some(true)] {
+            for failing in [false, true] {
+                let op = match change {
+                    None => Op::SetValue(target, 8),
+                    Some(decrease) => Op::Kitten4Change(target, 8, decrease),
+                };
+                let mut e = engine(vec![op, Op::Halt]);
+                e.program.semantics = RuntimeSemantics::Kitten4;
+                e.assign(Target::Global(0), Cell::Number(9.0));
+                e.assign(Target::Local(0), Cell::Number(7.0));
+                e.tasks[0].parameters = vec![Cell::Number(3.0)];
+                e.program.values.extend([
+                    ValueExpr::Parameter(0),
+                    ValueExpr::Local(0),
+                    ValueExpr::Number(Expr {
+                        end: if failing { 2 } else { 1 },
+                    }),
+                    ValueExpr::Kitten4Add(0, 1),
+                    ValueExpr::Kitten4Arithmetic(2, 3, Binary::K4Mul),
+                    ValueExpr::Kitten4Add(4, 6),
+                    ValueExpr::Kitten4Arithmetic(5, 7, Binary::K4Div),
+                ]);
+                if failing {
+                    e.program.expressions = vec![
+                        ExprOp::Constant(f64::NAN),
+                        ExprOp::ListItem(ListRef::Global(0), false),
+                    ];
+                    e.program.expression_starts = vec![0, 0];
+                    e.lists = vec![Default::default()];
+                }
+                let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+                let built = build_region(&e, 0, conv).unwrap();
+                assert_eq!(error_checks(&built), usize::from(failing));
+                e.jit_compile(0);
+                assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+                assert_eq!(e.tasks[0].pc, 1);
+                assert_eq!(e.jit_error.is_some(), failing);
+                assert_eq!(e.jit_profile()["delegated_ops"], 0);
+                let initial = if matches!(target, Target::Local(_)) {
+                    7.0
+                } else {
+                    0.0
+                };
+                let expected = if failing {
+                    initial
+                } else {
+                    match change {
+                        None => 0.5,
+                        Some(false) => initial + 0.5,
+                        Some(true) => initial - 0.5,
+                    }
+                };
+                let actual = match target {
+                    Target::Global(slot) => e.slots[slot],
+                    Target::Local(slot) => e.tasks[0].locals[slot],
+                };
+                assert_eq!(actual, expected);
+                assert!(e.value_error.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn pending_diagnostics_defer_native_numeric_writes_to_the_interpreter() {
+    for semantics in [RuntimeSemantics::KnCurrent, RuntimeSemantics::Kitten4] {
+        for target in [Target::Global(0), Target::Local(0)] {
+            for change in [None, Some(false), Some(true)] {
+                let op = match change {
+                    None => Op::SetValue(target, 0),
+                    Some(decrease) => Op::Kitten4Change(target, 0, decrease),
+                };
+                let mut e = engine(vec![op, Op::SetValue(Target::Global(1), 0), Op::Halt]);
+                e.program.semantics = semantics;
+                e.program.sources[0] = "pending-entry".into();
+                e.assign(target, Cell::Number(7.0));
+                e.value_error = Some("pending-numeric-error".into());
+                e.jit_compile(0);
+                assert!(e.jit.as_ref().unwrap().regions[0].is_some());
+                assert_eq!(e.jit_run(0, 0, 1, 100), None);
+                assert_eq!(e.tasks[0].pc, 0);
+                assert_eq!(e.jit_profile()["native_ops"], 0);
+                assert!(e.value_error.is_some());
+                assert!(e.jit_error.is_none());
+                // The scheduler still owns the ordinary preincrement. The
+                // interpreter consumes the diagnostic at this instruction.
+                e.tasks[0].pc = 1;
+                let message = e.exec(0, 0, op, 1).unwrap_err().to_string();
+                assert!(message.starts_with("pending-numeric-error"), "{message}");
+                assert!(message.ends_with("at block pending-entry"), "{message}");
+                assert_eq!(e.tasks[0].pc, 1);
+                assert!(!e.tasks[0].done);
+                assert!(e.value_error.is_none());
+                let actual = match target {
+                    Target::Global(slot) => e.slots[slot],
+                    Target::Local(slot) => e.tasks[0].locals[slot],
+                };
+                assert_eq!(actual, 7.0);
+                assert_eq!(e.slots[1], 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_numeric_operands_share_one_type_guard_and_keep_typed_fallback() {
+    let mut e = engine(vec![Op::SetValue(Target::Global(1), 3), Op::Halt]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program
+        .values
+        .extend([ValueExpr::Kitten4Add(1, 1), ValueExpr::Kitten4Add(2, 2)]);
+    let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+    let built = build_region(&e, 0, conv).unwrap();
+    let f = &built.context.func;
+    let tags = f
+        .layout
+        .blocks()
+        .flat_map(|block| f.layout.block_insts(block))
+        .filter(|&inst| {
+            f.dfg.insts[inst].opcode() == cranelift_codegen::ir::Opcode::Load
+                && f.dfg
+                    .inst_results(inst)
+                    .first()
+                    .is_some_and(|&v| f.dfg.value_type(v) == types::I8)
+        })
+        .count();
+    // One input tag and one destination tag for dropping an old boxed value.
+    assert_eq!(tags, 2);
+    e.jit_compile(0);
+    for (input, expected, delegated) in [
+        (Cell::Number(2.0), Cell::Number(8.0), 0),
+        (Cell::Text("x".into()), Cell::Text("xxxx".into()), 1),
+        (Cell::Number(3.0), Cell::Number(12.0), 1),
+    ] {
+        e.assign(Target::Global(0), input);
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(format!("{:?}", e.global_value(1)), format!("{expected:?}"));
+        assert_eq!(e.jit_profile()["delegated_ops"], delegated);
+        assert!(e.jit_error.is_none());
+    }
+}
+
+#[test]
 fn append_all_list_refs_preserve_cells_and_check_cycles_without_exec() {
     for k4 in [false, true] {
         for list in [

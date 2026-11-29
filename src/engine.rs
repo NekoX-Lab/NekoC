@@ -5387,6 +5387,10 @@ pub struct Engine {
     lines: Vec<f32>,
     text_stamps: Vec<TextStamp>,
     pen_fills: Vec<PenFill>,
+    // Completed fill vertices queued for the next frame. The output budget is
+    // checked for every VM instruction, so keep this total rather than scanning
+    // all previously completed fills on each check.
+    pen_fill_points: usize,
     logs: Vec<String>,
     audio_commands: Vec<AudioCommand>,
     clear: bool,
@@ -5879,6 +5883,7 @@ impl Engine {
             lines: Vec::with_capacity(4096),
             text_stamps: vec![],
             pen_fills: vec![],
+            pen_fill_points: 0,
             logs: vec![],
             audio_commands: vec![],
             clear: true,
@@ -6042,6 +6047,7 @@ impl Engine {
         self.lines.clear();
         self.text_stamps.clear();
         self.pen_fills.clear();
+        self.pen_fill_points = 0;
         self.logs.clear();
         self.audio_commands.clear();
         self.speech_commands.clear();
@@ -7415,6 +7421,7 @@ impl Engine {
         self.lines.clear();
         self.text_stamps.clear();
         self.pen_fills.clear();
+        self.pen_fill_points = 0;
         self.image_stamps.clear();
         self.clear = false;
         self.scene_orders[old] = std::mem::take(&mut self.order);
@@ -8513,10 +8520,10 @@ impl Engine {
                 let a = self.eval_value(a, actor);
                 let b = self.eval_value(b, actor);
                 let valid = |v: &Cell| {
-                    !matches!(v, Cell::Null)
-                        && !(self.program.semantics == RuntimeSemantics::KnCurrent
+                    !(matches!(v, Cell::Null)
+                        || (self.program.semantics == RuntimeSemantics::KnCurrent
                             && matches!(v, Cell::Undefined))
-                        && !matches!(v, Cell::Number(n) if n.is_nan())
+                        || matches!(v, Cell::Number(n) if n.is_nan()))
                 };
                 Cell::Bool(valid(&a) && valid(&b) && a.text().contains(&b.text()))
             }
@@ -9097,6 +9104,8 @@ impl Engine {
             vec![]
         };
         let queued_media = self.take_k4_media_output();
+        let pen_fills = std::mem::take(&mut self.pen_fills);
+        self.pen_fill_points = 0;
         Ok(Frame {
             extension_requests: self.extension_requests(),
             video_above_pen: self.video_above_pen && self.pen_layer == 0,
@@ -9110,7 +9119,7 @@ impl Engine {
             pen_layer: self.pen_layer,
             lines: std::mem::take(&mut self.lines),
             text_stamps: std::mem::take(&mut self.text_stamps),
-            pen_fills: std::mem::take(&mut self.pen_fills),
+            pen_fills,
             logs: std::mem::take(&mut self.logs),
             audio_commands: std::mem::take(&mut self.audio_commands),
             speech_commands: std::mem::take(&mut self.speech_commands),
@@ -9568,6 +9577,7 @@ impl Engine {
                     if self.program.uses_color {
                         self.raster_fill(&points, color);
                     }
+                    self.pen_fill_points += points.len();
                     self.pen_fills.push(PenFill {
                         before_line: self.lines.len() / 9,
                         before_text: self.text_stamps.len(),
@@ -9719,6 +9729,7 @@ impl Engine {
                 self.lines.clear();
                 self.text_stamps.clear();
                 self.pen_fills.clear();
+                self.pen_fill_points = 0;
                 self.image_stamps.clear();
                 self.clear = true;
             }
@@ -10460,12 +10471,7 @@ impl Engine {
         self.lines.len() >= 9 * 65536
             || self.text_stamps.len() >= 1024
             || self.pen_fills.len() >= 1024
-            || self
-                .pen_fills
-                .iter()
-                .map(|fill| fill.points.len())
-                .sum::<usize>()
-                >= 65536
+            || self.pen_fill_points >= 65536
             || self.audio_commands.len() >= 1024
             || self.speech_commands.len() >= 1024
     }
@@ -10698,9 +10704,26 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>> {
     }
     let length = (bytes.len() - 4) as u32;
     bytes[..4].copy_from_slice(&length.to_le_bytes());
-    bytes.reserve(frame.lines.len() * 4);
-    for f in &frame.lines {
-        bytes.extend_from_slice(&f.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: f32 has no padding, and every byte of the initialized slice is
+        // readable. The byte view borrows the same allocation for exactly its
+        // size; extend_from_slice copies it before the borrow ends. On little-
+        // endian hosts (including wasm32), these are the wire-format LE bytes.
+        let lines = unsafe {
+            std::slice::from_raw_parts(
+                frame.lines.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(frame.lines.as_slice()),
+            )
+        };
+        bytes.extend_from_slice(lines);
+    }
+    #[cfg(target_endian = "big")]
+    {
+        bytes.reserve(std::mem::size_of_val(frame.lines.as_slice()));
+        for f in &frame.lines {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
     }
     Ok(bytes)
 }
@@ -11090,6 +11113,145 @@ mod pivot_tests {
         });
         let program = Program::compile(&p).unwrap();
         assert_eq!(program.costumes["nekoc-costume"].center_point, [10.0, 6.0]);
+    }
+}
+
+#[cfg(test)]
+mod frame_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn line_tail_preserves_every_f32_bit_and_metadata_alignment() {
+        let document = crate::studio::document::Document::blank();
+        let mut engine = Engine::new(Program::compile(document.value()).unwrap());
+        engine.start();
+        let mut frame = engine
+            .advance(1.0 / 60.0, 100, Duration::from_secs(1))
+            .unwrap();
+        let special = [
+            0x0000_0000,
+            0x8000_0000,
+            0x0000_0001,
+            0x8000_0001,
+            0x007f_ffff,
+            0x0080_0000,
+            0x3f80_0000,
+            0x7f7f_ffff,
+            0x7f80_0000,
+            0xff80_0000,
+            0x7fc0_0001,
+            0x7f80_0001,
+            0xffc1_2345,
+        ];
+        let mut state = 0x1581_c9b7u32;
+        let values: Vec<_> = special
+            .into_iter()
+            .chain((0..1024).map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state
+            }))
+            .map(f32::from_bits)
+            .collect();
+        for count in [0, 1, 9, values.len()] {
+            frame.lines = values[..count].to_vec();
+            let bytes = encode_frame(&frame).unwrap();
+            let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            assert_eq!(length % 4, 0);
+            let metadata: Value = serde_json::from_slice(&bytes[4..4 + length]).unwrap();
+            assert_eq!(metadata, serde_json::to_value(&frame).unwrap());
+            let expected: Vec<_> = frame.lines.iter().flat_map(|f| f.to_le_bytes()).collect();
+            assert_eq!(bytes[4 + length..], expected, "{count} floats");
+        }
+    }
+}
+
+#[cfg(test)]
+mod output_budget_tests {
+    use super::*;
+
+    fn engine() -> (Engine, usize) {
+        let mut project = crate::studio::document::Document::blank().value().clone();
+        let current = project["scenes"]["currentSceneId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut other = project["scenes"]["scenesDict"][&current].clone();
+        other["id"] = serde_json::json!("other-scene");
+        other["actorIds"] = serde_json::json!([]);
+        project["scenes"]["scenesDict"]["other-scene"] = other;
+        project["scenes"]["sortList"] = serde_json::json!([current, "other-scene"]);
+        let mut engine = Engine::new(Program::compile(&project).unwrap());
+        engine.disable_jit();
+        engine.use_virtual_clock();
+        engine.start();
+        let actor = engine.sprites.iter().position(|s| !s.stage).unwrap();
+        (engine, actor)
+    }
+
+    fn close_path(engine: &mut Engine, actor: usize, points: usize) {
+        engine.sprites[actor].fill_path = Some(vec![[0.0, 0.0]; points]);
+        engine.exec_inner(0, 0, Op::PenPath(false), actor).unwrap();
+        assert_eq!(
+            engine.pen_fill_points,
+            engine
+                .pen_fills
+                .iter()
+                .map(|f| f.points.len())
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn completed_fill_budget_counts_only_submitted_paths_at_the_exact_limit() {
+        let (mut engine, actor) = engine();
+        close_path(&mut engine, actor, 65533);
+        assert!(!engine.output_limit_reached());
+        // Degenerate paths and duplicate close operations submit no vertices.
+        close_path(&mut engine, actor, 2);
+        engine.exec_inner(0, 0, Op::PenPath(false), actor).unwrap();
+        assert_eq!(engine.pen_fill_points, 65533);
+        assert!(!engine.output_limit_reached());
+        close_path(&mut engine, actor, 3);
+        assert_eq!(engine.pen_fill_points, 65536);
+        assert!(engine.output_limit_reached());
+    }
+
+    #[test]
+    fn completed_fill_budget_resets_with_clear_restart_scene_and_frame_handoff() {
+        for reset in 0..4 {
+            let (mut engine, actor) = engine();
+            close_path(&mut engine, actor, 65536);
+            assert!(engine.output_limit_reached());
+            match reset {
+                0 => {
+                    engine.exec_inner(0, 0, Op::Clear, actor).unwrap();
+                }
+                1 => engine.start(),
+                2 => {
+                    let target = engine
+                        .program
+                        .scenes
+                        .iter()
+                        .position(|s| s.id == "other-scene")
+                        .unwrap();
+                    engine.switch_scene(target);
+                }
+                _ => {
+                    let frame = engine
+                        .advance(1.0 / 60.0, 100, Duration::from_secs(1))
+                        .unwrap();
+                    assert_eq!(frame.pen_fills[0].points.len(), 65536);
+                    engine.recycle_lines(frame.lines);
+                }
+            }
+            assert!(engine.pen_fills.is_empty(), "reset {reset}");
+            assert_eq!(engine.pen_fill_points, 0, "reset {reset}");
+            assert!(!engine.output_limit_reached(), "reset {reset}");
+            close_path(&mut engine, actor, 3);
+            assert_eq!(engine.pen_fill_points, 3, "reset {reset}");
+        }
     }
 }
 

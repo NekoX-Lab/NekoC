@@ -403,6 +403,13 @@ impl Engine {
             timing::count(timing.as_ref(), "entry/output-limit", pc, 1);
             return None;
         }
+        // Infallible numeric instructions omit per-op error helpers. Preserve
+        // the interpreter's handling/source of a diagnostic already pending
+        // before this region, including its decision to suppress a write.
+        if self.value_error.is_some() {
+            timing::count(timing.as_ref(), "entry/pending-error", pc, 1);
+            return None;
+        }
         let region = self.jit.as_ref()?.regions[pc].as_ref()?;
         let code = region.code;
         let locals = &self.tasks[index].local_values;
@@ -1429,6 +1436,24 @@ impl Gen<'_, '_> {
         }
     }
 
+    /// Called only after the numeric tree's type/parameter guards passed.
+    /// Arithmetic helpers cannot set value_error; expression and actor reads
+    /// still need their ordinary error checks unless proven otherwise.
+    fn numeric_infallible(&self, value: Numeric) -> bool {
+        match value {
+            Numeric::Constant(_)
+            | Numeric::Global(_)
+            | Numeric::Local(_)
+            | Numeric::Parameter(_) => true,
+            Numeric::Expr(pc) => self.strictly_numeric(Expr { end: pc as u32 + 1 }),
+            Numeric::Actor(..) => false,
+            Numeric::Add(a, b) | Numeric::Arithmetic(a, b, _) => [a, b].into_iter().all(|i| {
+                self.numeric(i, &mut Vec::new())
+                    .is_some_and(|value| self.numeric_infallible(value))
+            }),
+        }
+    }
+
     fn truth_flag(&mut self, i: usize) -> Value {
         let mut pending = vec![(i, false)];
         let mut output = Vec::new();
@@ -1505,10 +1530,14 @@ impl Gen<'_, '_> {
         output.pop().unwrap()
     }
 
-    /// Branches to `slow` unless every listed variable is unboxed.
-    fn check_unboxed(&mut self, guards: &[Guard], slow: Block) {
+    /// Branches to `slow` unless every listed variable is unboxed. Repeated
+    /// operands (and a change's destination also used as an input) need only
+    /// one guard: no expression runs until all guards have passed.
+    fn check_unboxed(&mut self, guards: &mut Vec<Guard>, slow: Block) {
+        guards.sort_unstable();
+        guards.dedup();
         let stride = std::mem::size_of::<Option<Cell>>();
-        for &guard in guards {
+        for &guard in guards.iter() {
             let (local, slot) = match guard {
                 Guard::Slot(local, slot) => (local, slot),
                 Guard::Parameter(slot) => {
@@ -1558,15 +1587,13 @@ impl Gen<'_, '_> {
         if !self.truth_tree(i, &mut guards) {
             self.numeric(i, &mut guards);
         }
-        guards.sort_unstable();
-        guards.dedup();
         if guards.is_empty() {
             return fast(self);
         }
         let slow = self.b.create_block();
         let merge = self.b.create_block();
         let result = self.b.append_block_param(merge, types::F64);
-        self.check_unboxed(&guards, slow);
+        self.check_unboxed(&mut guards, slow);
         let v = fast(self);
         self.b.ins().jump(merge, &[v.into()]);
         self.b.switch_to_block(slow);
@@ -1803,12 +1830,14 @@ impl Gen<'_, '_> {
         };
         let mut guards = vec![Guard::Slot(local, slot)];
         if let Some(value) = self.numeric(value, &mut guards) {
-            self.check_unboxed(&guards, slow);
+            self.check_unboxed(&mut guards, slow);
             // K4 evaluates the increment before reading the previous value.
             let delta = self.numeric_value(value);
             // A throwing input aborts change_variable before its write, just
             // as it aborts set_variable (official LmbJ/compile_domain_functions).
-            self.check_error(pc, remaining);
+            if !self.numeric_infallible(value) {
+                self.check_error(pc, remaining);
+            }
             let base = if local { self.locals } else { self.slots };
             let old = self.load(base, slot);
             let number = if decrease {
@@ -1817,7 +1846,7 @@ impl Gen<'_, '_> {
                 self.call2(h_k4_add as *const () as usize, old, delta)
             };
             self.store(base, slot, number);
-            self.check_error(pc, remaining);
+            // Decimal arithmetic and a numeric store cannot raise a VM error.
             self.b.ins().jump(blocks[&(pc + 1)], &[]);
         } else {
             self.b.ins().jump(slow, &[]);
@@ -1840,7 +1869,7 @@ impl Gen<'_, '_> {
         let slow = self.b.create_block();
         let mut guards = Vec::new();
         if let Some(value) = self.numeric(value, &mut guards) {
-            self.check_unboxed(&guards, slow);
+            self.check_unboxed(&mut guards, slow);
             let number = self.numeric_value(value);
             let list = self.b.ins().iconst(types::I64, list_key(list) as i64);
             self.call(
@@ -1913,7 +1942,7 @@ impl Gen<'_, '_> {
         let slow = self.b.create_block();
         let mut guards = Vec::new();
         if let Some(value) = self.numeric(v, &mut guards) {
-            self.check_unboxed(&guards, slow);
+            self.check_unboxed(&mut guards, slow);
             let at = self.expr(at.end as usize - 1);
             let number = self.numeric_value(value);
             let list = self.b.ins().iconst(types::I64, list as i64);
@@ -1974,11 +2003,14 @@ impl Gen<'_, '_> {
         let slow = self.b.create_block();
         let mut guards = Vec::new();
         if let Some(value) = self.numeric(v, &mut guards) {
-            self.check_unboxed(&guards, slow);
+            self.check_unboxed(&mut guards, slow);
             let number = self.numeric_value(value);
-            self.check_error(pc, remaining);
+            if !self.numeric_infallible(value) {
+                self.check_error(pc, remaining);
+            }
             self.assign_number(target, number);
-            self.check_error(pc, remaining);
+            // Dropping the old Cell cannot set value_error. The input has
+            // already been checked before this write, including on K4.
             self.b.ins().jump(next, &[]);
         } else {
             self.b.ins().jump(slow, &[]);
@@ -2107,7 +2139,7 @@ impl Gen<'_, '_> {
                 let slow = self.b.create_block();
                 let mut guards = vec![Guard::Actor(usize::MAX, slot)];
                 if let Some(value) = self.numeric(v, &mut guards) {
-                    self.check_unboxed(&guards, slow);
+                    self.check_unboxed(&mut guards, slow);
                     // Evaluate the delta first, including any throwing input.
                     let delta = self.numeric_value(value);
                     self.check_error(pc, remaining);
@@ -2141,7 +2173,7 @@ impl Gen<'_, '_> {
                 let slow = self.b.create_block();
                 let mut guards = Vec::new();
                 if let Some(value) = self.numeric(v, &mut guards) {
-                    self.check_unboxed(&guards, slow);
+                    self.check_unboxed(&mut guards, slow);
                     let number = self.numeric_value(value);
                     if self.engine.program.semantics == RuntimeSemantics::Kitten4 {
                         self.check_error(pc, remaining);
