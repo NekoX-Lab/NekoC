@@ -88,10 +88,24 @@ cargo run -- coverage '作品路径.bcm' --frames 60 --seed 1
 
 ## 测试
 
+PR CI 在现有 Linux WASM 作业中默认运行 Chromium smoke，复用该作业已生成的静态站和 WASM 包，不额外构建原生 Web 后端。Windows 作业继续运行原有 Rust 和 Node 检查。浏览器测试不需要环境变量开关：
+
+```powershell
+npm ci --ignore-scripts
+npx playwright install chromium
+node packages/nekoc/build.mjs
+node tools/build-pages.mjs dist/pages
+npm run test:browser-smoke
+```
+
+Playwright 与 Chromium 版本由依赖锁文件固定。本地构建 WASM 包需安装 `wasm32-unknown-unknown` target 及与 `Cargo.lock` 匹配的 wasm-bindgen CLI，详见 npm 包维护说明。测试通过临时 Node 静态服务器加载实际发布页面、Worker 和 Rust WASM 内核，使用自有内联素材检查 VM 印章的画面像素、键盘事件、暂停 / 继续，以及拒绝无效导入后的再次导入与绘图。静态服务器由操作系统分配端口，测试结束（包括失败与超时）会释放浏览器和服务器。
+失败时，`dist/browser-smoke/` 保留 Playwright trace、截图、HTML 报告和请求记录；CI 上传该目录为 `browser-smoke-failure`。可用 `npx playwright show-report dist/browser-smoke/report` 查看。原生 HTTP / WebSocket 路径由下面的完整浏览器回归覆盖；该 smoke 不替代完整浏览器回归或官方兼容性验证。
+
+完整浏览器回归继续手动启用：
+
 ```powershell
 npm ci --ignore-scripts
 cargo build --bins
-$env:NEKOC_NODE_MODULES = 'D:/AppData/Local/Temp/opencode/nekoc-kitenn/node_modules'
 $env:NEKOC_PLAYER_E2E = '1'
 npm run -s test:player
 npm run -s test:tools
