@@ -551,3 +551,30 @@ bins build、全量 Rust，日志前缀 `pr100-health-*-direct.log`。
 本次恢复无未完成 rebase，仅报告待提交。fetch 后 main 前进至
 `d3a96e0`（包含 #108 async、#112 memory、#113 templates2）。
 先保存已完成检查记录，再变基并验证新增变更；不推送。
+
+### #108/#112/#113 后的最终基线复验
+
+已将前轮完成结果另行提交，并变基至
+`d3a96e0ef70088fcddff27338a75192ea912c1c8`。无未完成 rebase，
+覆盖表冲突通过生成器重建，其他源码自动合并后保留双方逻辑。
+当前修复提交 `44beacc`，前置实现 `c11f68e`、`12324b4`、`69aec0e`，
+检查记录提交 `7ccce64`；作者和提交者均保持指定身份。
+
+此基线包含 async helper/timer、clone payload 回收及新模板；
+重新运行 18 组定向（含 `r4_templates2`）、严格 clippy、bins build、
+全量 Rust 和远端全量 Node，日志独立保存为 `pr100-d3-final-*`。
+所有 cargo 由 `_cargo.sh` 串行启动，全量 Node 由 `_remote.sh` 启动，
+不运行本机全量 Node。固定源码及完整 Git 历史已记录，
+不将此前 #111 基线结果冒充本轮结果；最终检查结果待补齐。
+
+本轮第一次定向运行在 engine、fuzz、jit_differential 通过后，
+启动 jit_r3 时出现 `could not execute process ... (never executed)` /
+`No such file or directory`，不是断言失败，后续阶段未执行。
+恢复查询确认对应 target 产物路径已不存在。为避免共享产物/同步干扰，
+本 worktree 的 target 内建立 `pr100-d3-frozen` 完整历史快照，
+采用独立 `--target-dir target/pr100-d3-frozen/target`。
+仍由指定 `_cargo.sh` 启动每个 cargo，不并行运行本任务 cargo；
+Node 在同一快照内使用实际构建的 bins，并仍经 `_remote.sh` 启动。
+快照以当前完整历史 bundle 建立，执行前核验 2320 个跟踪文件的
+LF 归一化 SHA-256（报告不参与源码哈希）。独立验证日志前缀
+`pr100-d3-isolated-*`，未执行或中止的阶段不计通过。
