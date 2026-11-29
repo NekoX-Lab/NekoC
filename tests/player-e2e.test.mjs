@@ -11,7 +11,7 @@ import {loadPlaywright} from '../tools/probe-kitten4.mjs';
 test('standalone player browser E2E', {skip:!process.env.NEKOC_PLAYER_E2E,timeout:120000}, async t=>{
   const socket=createServer();socket.listen(0,'127.0.0.1');await once(socket,'listening');
   const port=socket.address().port;await new Promise(resolve=>socket.close(resolve));
-  const child=spawn(process.env.NEKOC_WEB_BIN||'target/debug/web.exe',['tests/fixtures/kitten4/visual-stamp.bcm','--port',String(port)],{stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.env.NEKOC_WEB_BIN||'target/debug/web.exe',['tests/fixtures/kitten4/visual-stamp.bcm','--port',String(port),...(process.env.NEKOC_PLAYER_EXECUTOR?['--executor',process.env.NEKOC_PLAYER_EXECUTOR]:[])],{stdio:['ignore','pipe','pipe']});
   let output='';child.stdout.on('data',data=>{output+=data;});child.stderr.on('data',data=>{output+=data;});
   let spawnError;child.on('error',error=>{spawnError=error;});
   let browser;

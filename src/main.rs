@@ -173,6 +173,9 @@ enum Command {
         /// 使用旧版 KN JSON 解释器及其快照/追踪格式
         #[arg(long)]
         legacy_runtime: bool,
+        /// 选择执行内核；assembly 支持 x86-64 Windows/Linux
+        #[arg(long, value_enum, conflicts_with = "legacy_runtime")]
+        executor: Option<nekoc::engine::ExecutionBackend>,
         /// 默认引擎的随机种子（默认 1）
         #[arg(long, conflicts_with = "legacy_runtime")]
         seed: Option<u64>,
@@ -807,6 +810,7 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
             input,
             ticks,
             legacy_runtime,
+            executor,
             seed,
             input_script,
             cloud,
@@ -841,6 +845,11 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
                     .transpose()?;
                 match script {
                     Some(nekoc::repro::Script::Repro(package)) => {
+                        if executor.is_some() {
+                            bail!(
+                                "--executor cannot override the interpreter recorded in a repro package"
+                            );
+                        }
                         let options = nekoc::repro::ReplayOptions {
                             ticks,
                             seed,
@@ -860,13 +869,14 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
                             Some(nekoc::repro::Script::Legacy(script)) => Some(script),
                             _ => None,
                         };
-                        nekoc::cli_run::run_with_input(
+                        nekoc::cli_run::run_with_input_backend(
                             &project.value,
                             ticks.unwrap_or(1),
                             &events,
                             seed.unwrap_or(1),
                             &cloud,
                             script,
+                            executor,
                         )?
                     }
                 }

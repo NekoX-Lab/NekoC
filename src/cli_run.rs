@@ -1,7 +1,7 @@
 //! Headless CLI host for the same Engine used by the player and coverage tools.
 use crate::{
     cloud::CloudOptions,
-    engine::{Cell, Engine, Program},
+    engine::{Cell, Engine, ExecutionBackend, Program},
     runtime::{RuntimeEvent, helpers::keyboard_code},
 };
 use anyhow::{Context, Result};
@@ -28,6 +28,20 @@ pub fn run_with_input(
     cloud: &CloudOptions,
     input: Option<&crate::input::InputScript>,
 ) -> Result<Value> {
+    run_with_input_backend(source, ticks, events, seed, cloud, input, None)
+}
+
+/// Run with an explicitly selected executor; the ordinary CLI keeps its
+/// historical default and snapshot shape when no backend was requested.
+pub fn run_with_input_backend(
+    source: &Value,
+    ticks: usize,
+    events: &[RuntimeEvent],
+    seed: u64,
+    cloud: &CloudOptions,
+    input: Option<&crate::input::InputScript>,
+    backend: Option<ExecutionBackend>,
+) -> Result<Value> {
     if let Some(script) = input {
         script.validate(u32::try_from(ticks).context("input replay exceeds u32 frames")?)?;
     }
@@ -40,6 +54,9 @@ pub fn run_with_input(
         source
     };
     let mut engine = Engine::new(Program::compile(project)?);
+    if let Some(backend) = backend {
+        engine.set_execution_backend(backend)?;
+    }
     engine.use_virtual_clock();
     engine.set_random_seed(seed);
     // The headless CLI has no KN login/network service host. Explicitly select
@@ -126,6 +143,16 @@ pub fn run_with_input(
     snapshot["extension_requests"] = json!(extension_requests);
     snapshot["k4_media_output"] = json!(device_output);
     snapshot["kn_panel_notices"] = serde_json::to_value(engine.take_kn_panel_notices())?;
+    if let Some(backend) = backend {
+        snapshot["execution_backend"] = json!(match backend {
+            ExecutionBackend::Interpreter => "interpreter",
+            ExecutionBackend::Jit => "jit",
+            ExecutionBackend::Assembly => "assembly",
+        });
+        if backend == ExecutionBackend::Assembly {
+            snapshot["assembly_profile"] = engine.assembly_profile();
+        }
+    }
     Ok(snapshot)
 }
 
