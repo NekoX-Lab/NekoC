@@ -212,10 +212,7 @@ impl Engine {
                 self.kn_motion.push(registered);
             }
             if let Some(error) = self.value_error.take() {
-                bail!(error_location::at_block(
-                    &error,
-                    &self.program.sources[source]
-                ));
+                return Err(self.located_error(error, source, actor));
             }
         }
         Ok(())

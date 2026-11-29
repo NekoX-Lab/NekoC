@@ -224,7 +224,7 @@
 | 94 | `list_insert_value` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4730` | T10, T52, T57 | 有路径；完整语义未验证 |
 | 95 | `list_is_exist` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2153`<br>`src/engine.rs:2951` | T10, T45, T52 | 官方0.27.4局部域函数核对严格相等、NaN及引用身份，见 docs/kn-r3-partial.md；非法列表的VM降级、输入求值顺序及完整原生组合未验证 |
 | 96 | `list_item` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2301`<br>`src/engine.rs:3020`<br>`src/engine.rs:3023` | T1, T8, T10, T16, T45, T52, T54, T57, T60, T71 | 有路径；完整语义未验证 |
-| 97 | `list_length` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3017` | T10, T16, T23, T41, T45, T52, T57, T68 | 有路径；完整语义未验证 |
+| 97 | `list_length` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3017` | T10, T16, T23, T41, T43, T45, T52, T57, T68 | 有路径；完整语义未验证 |
 | 98 | `logic_boolean` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:2193`<br>`src/engine.rs:2906` | T9, T10, T13, T16, T23, T24, T46, T52, T70 | 有路径；完整语义未验证 |
 | 99 | `logic_compare` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2228`<br>`src/engine.rs:2989` | T1, T10, T13, T16, T17, T23, T26, T27, T29, T33, T46, T47, T48, T49, T52, T66 | 有路径；完整语义未验证 |
 | 100 | `logic_negate` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2217`<br>`src/engine.rs:2989` | T9, T10, T26, T27, T48, T49, T52 | 有路径；完整语义未验证 |
@@ -416,7 +416,7 @@
 | 286 | `user_info_of_th` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:1969`<br>`src/engine.rs:2845` | T36 | 仅无 KN 榜单后端的 numeric NaN，order 仍求值；真实用户查询未实现 |
 | 287 | `user_ranking_info` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:1969`<br>`src/engine.rs:2845` | T33, T36 | 仅无 KN 榜单后端的 numeric NaN；真实排名/分数查询未实现 |
 | 288 | `username_get` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2014`<br>`src/engine.rs:2854` | T33 | 仅无账户后端 profile：官方未登录文本；已登录用户未实现 |
-| 289 | `variables_get` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2240`<br>`src/engine.rs:2912` | T1, T7, T9, T10, T11, T12, T13, T16, T17, T18, T23, T24, T25, T26, T27, T30, T32, T33, T36, T38, T40, T45, T46, T47, T48, T49, T52, T57, T59, T65, T66, T68, T69, T71 | 有路径；完整语义未验证 |
+| 289 | `variables_get` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2240`<br>`src/engine.rs:2912` | T1, T7, T9, T10, T11, T12, T13, T16, T17, T18, T23, T24, T25, T26, T27, T30, T32, T33, T36, T38, T40, T43, T45, T46, T47, T48, T49, T52, T57, T59, T65, T66, T68, T69, T71 | 有路径；完整语义未验证 |
 | 290 | `variables_set` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3897` | T1, T3, T7, T8, T9, T10, T12, T13, T16, T17, T18, T24, T25, T28, T31, T32, T37, T38, T39, T40, T41, T43, T45, T46, T49, T52, T53, T54, T57, T59, T60, T62, T65, T66, T68, T69, T70, T71 | 有路径；完整语义未验证 |
 | 291 | `voice_recognition` | 部分语义 | 普通面板配置／默认未隐藏 | `src/engine.rs:3828` | T33, T34, T35, T36 | 仅未登录提前返回与宿主提示；真实权限/识别/登录 UI 未实现 |
 | 292 | `wait` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4829` | T1, T6, T10, T13, T16, T17, T23, T41, T43, T52, T53, T59, T64, T65 | 有路径；完整语义未验证 |

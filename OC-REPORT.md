@@ -578,3 +578,35 @@ Node 在同一快照内使用实际构建的 bins，并仍经 `_remote.sh` 启�
 快照以当前完整历史 bundle 建立，执行前核验 2320 个跟踪文件的
 LF 归一化 SHA-256（报告不参与源码哈希）。独立验证日志前缀
 `pr100-d3-isolated-*`，未执行或中止的阶段不计通过。
+
+## 2026-11-29：按要求合入最新 main（含 #102）
+
+恢复时无未完成 rebase，只有上轮报告补记未提交；先以指定作者提交保存。
+已执行 `git fetch origin main`，随后 rebase 至
+`3e345c7`（#102 runtime source map，包含 #117 tsstring、#116 PWA 和 v0.5.0）。
+六个提交全部重放，三次覆盖表冲突均由
+`node tools/compat/kn-catalog-status.mjs --snapshot docs/kn-block-coverage.md`
+重新生成；其他源码无文本冲突，双方功能均保留。
+
+复核发现自动合并后的实质 API 冲突：`kn_kids` 帧尾错误仍调用已被
+#102 移除的 `error_location::at_block`。已改接 `Engine::located_error`，
+保留 typed diagnostic 的内层 reporter 身份、actor 和 TS 源位置。
+增加 `kids_steps_reporter_failure_keeps_source_map_and_prevents_motion`，
+覆盖 sourceMap 有/无、解释器/JIT，断言错误定位一次且失败后不移动、
+不执行后继；覆盖表按生成器更新新增 list_length 测试引用。
+
+本机 fmt、typecheck 已通过；相关纯前端五个 Node 文件 27 项通过。
+async/string 文件有 CLI 语义回归依赖本机不存在的 `target/debug/nekoc.exe`，
+出现 spawn status=null，不能记为通过，改在远端构建 bins 后复验。
+首轮 Rust 指定入口因 SSH 握手连续失败，最终同步退出 2，未执行测试；
+已通过 `_cargo.sh` 串行重试，最终结果待下文补齐。
+未运行本机全量 Node，未 push。
+
+最终远端验证状态：两次 `_cargo.sh` 均在 8 次 SSH 握手/同步重试后
+退出 2（`Connection closed ... port 24961` / `_cargo-remote: sync failed`），
+没有启动 Rust 测试或构建，不能宣称通过。当前 main 再 fetch 仍为
+`3e345c775c2dae30cc9c8e3ed078ab41011c6c62`，分支已包含该提交。
+fmt、typecheck 和 27 项纯前端定向检查通过；依赖 CLI 的 Node 测试
+因本机缺可执行文件尚待远端复验，不将旧基线通过数量替代本轮结果。
+rebase 已正常 `--continue` 完成，无冲突索引；所有本轮修复与记录保存提交，
+未 push。远端可用后仍需补跑 Rust、CLI 相关 Node 与运行时 editor-compat 门禁。

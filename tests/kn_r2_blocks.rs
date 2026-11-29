@@ -65,6 +65,52 @@ fn wait(seconds: f64) -> Value {
 }
 
 #[test]
+fn kids_steps_reporter_failure_keeps_source_map_and_prevents_motion() {
+    let p = project(vec![start(vec![
+        json!({
+            "id":"kids-with-invalid-steps", "type":"kids_move_right", "inputs":{"steps":{
+                "id":"invalid-steps-reporter", "type":"list_length", "inputs":{"list":{
+                    "type":"variables_get", "fields":{"variable":"after"}
+                }}
+            }}
+        }),
+        set("after", num(1.0)),
+    ])]);
+    for mapped in [false, true] {
+        let mut p = p.clone();
+        p["actors"]["actorsDict"][ACTOR]["name"] = json!("Motion cat");
+        if mapped {
+            p["sourceMap"] = json!({
+                "invalid-steps-reporter":{"file":"motion.ts","line":4,"column":9}
+            });
+        }
+        for jit in [false, true] {
+            let mut vm = engine(&p, jit);
+            let error = vm
+                .advance(0.0, 100_000, Duration::from_secs(2))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("list operation received a non-list value"),
+                "{error}"
+            );
+            assert!(
+                error.contains("[actor Motion cat (nekoc-default-actor)"),
+                "{error}"
+            );
+            assert!(
+                error.ends_with("at block invalid-steps-reporter"),
+                "{error}"
+            );
+            assert_eq!(error.contains("motion.ts:4:9"), mapped, "{error}");
+            assert_eq!(error.matches("[actor ").count(), 1, "{error}");
+            assert_eq!(position(&vm, ACTOR), (10.0, 20.0));
+            assert_eq!(vm.variable_value("after").number(), 0.0);
+        }
+    }
+}
+
+#[test]
 fn kids_and_glide_share_registration_order_endpoints_and_pen_path() {
     for jit in [false, true] {
         for kids_first in [true, false] {
