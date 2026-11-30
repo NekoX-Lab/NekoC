@@ -120,7 +120,8 @@ impl CompileScratch {
 }
 
 pub(super) struct Jit {
-    module: JITModule,
+    // Some for the entire usable lifetime; only final teardown takes ownership.
+    module: Option<JITModule>,
     // Lazily allocated, private to this module. Never referenced by native code.
     scratch: Option<Box<CompileScratch>>,
     regions: Vec<Option<Region>>,
@@ -129,6 +130,29 @@ pub(super) struct Jit {
     next_name: usize,
     compiles_left: u16,
     timing: Option<timing::Handle>,
+}
+
+impl Drop for Jit {
+    fn drop(&mut self) {
+        // Entries may share one function, so reclaim the whole module only
+        // after all of this owner's entry points have been retired.
+        self.regions.clear();
+        if let Some(module) = self.module.take() {
+            // SAFETY: Entry and Region are private and never escape this owner.
+            // jit_run invokes an Entry synchronously and keeps no suspended
+            // native continuation. Safe callers exclusively borrow Engine;
+            // current helpers cannot disable, replace, or drop its Jit. In
+            // particular a terminal helper still returns through generated
+            // fuel/refund/ret instructions and must never reclaim this module.
+            // Restart retains Jit; compilation failure discards scratch only.
+            // Thus complete Jit teardown has no executing or future code/data
+            // pointer use. Any future helper that tears down Jit or API that
+            // exports entries must establish deferred reclamation first.
+            // Taking before the consuming call also leaves a single owner if
+            // the provider panics while unmapping memory.
+            unsafe { module.free_memory() };
+        }
+    }
 }
 
 /// Tag byte of an empty `Option<Cell>`, or None if the layout native code relies on
@@ -195,7 +219,7 @@ impl Jit {
             .ok()?;
         let module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
         Some(Box::new(Self {
-            module,
+            module: Some(module),
             scratch: None,
             regions: (0..ops).map(|_| None).collect(),
             hot: vec![0; ops],
@@ -218,14 +242,15 @@ impl Jit {
             .scratch
             .take()
             .unwrap_or_else(|| Box::new(CompileScratch::new()));
+        let module = self.module.as_mut().expect("live JIT owns its module");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            build(&mut self.module, &mut self.next_name, &mut scratch)
+            build(module, &mut self.next_name, &mut scratch)
         }))
         .ok()
         .flatten();
         if result.is_some() && scratch.small_before_codegen && scratch.within_retention_limits() {
             // Also restores this module's default calling convention.
-            self.module.clear_context(&mut scratch.context);
+            module.clear_context(&mut scratch.context);
             self.scratch = Some(scratch);
         }
         result
@@ -914,8 +939,46 @@ extern "C" fn h_floor(v: f64) -> f64 {
 extern "C" fn h_ceil(v: f64) -> f64 {
     v.ceil()
 }
+
+// Each arm borrows a constant with static storage. Keep this exhaustive so a
+// new variant cannot silently acquire a shorter-lived helper argument.
+fn static_unary(op: Unary) -> &'static Unary {
+    match op {
+        Unary::Neg => &Unary::Neg,
+        Unary::Abs => &Unary::Abs,
+        Unary::Sqrt => &Unary::Sqrt,
+        Unary::Floor => &Unary::Floor,
+        Unary::Ceil => &Unary::Ceil,
+        Unary::Round => &Unary::Round,
+        Unary::Round2 => &Unary::Round2,
+        Unary::Sin => &Unary::Sin,
+        Unary::Cos => &Unary::Cos,
+        Unary::Tan => &Unary::Tan,
+        Unary::Asin => &Unary::Asin,
+        Unary::Acos => &Unary::Acos,
+        Unary::Atan => &Unary::Atan,
+        Unary::RSin => &Unary::RSin,
+        Unary::RCos => &Unary::RCos,
+        Unary::RTan => &Unary::RTan,
+        Unary::RAsin => &Unary::RAsin,
+        Unary::RAcos => &Unary::RAcos,
+        Unary::RAtan => &Unary::RAtan,
+        Unary::Not => &Unary::Not,
+        Unary::Ln => &Unary::Ln,
+        Unary::Log => &Unary::Log,
+        Unary::Exp => &Unary::Exp,
+        Unary::Pow10 => &Unary::Pow10,
+        Unary::Even => &Unary::Even,
+        Unary::Odd => &Unary::Odd,
+        Unary::Prime => &Unary::Prime,
+        Unary::Whole => &Unary::Whole,
+        Unary::Positive => &Unary::Positive,
+        Unary::Negative => &Unary::Negative,
+    }
+}
+
 extern "C" fn h_unary(op: u64, v: f64) -> f64 {
-    // SAFETY: `op` is the address of a leaked Unary created by the code generator.
+    // SAFETY: the generator supplies a valid static_unary reference, read only.
     unsafe { *(op as *const Unary) }.apply(v)
 }
 /// 0: skip the body, 1: entered.
@@ -1780,8 +1843,7 @@ impl Gen<'_, '_> {
                 self.number(flag)
             }
             other => {
-                // Compiled code lives as long as the process-owned module.
-                let op: &'static Unary = Box::leak(Box::new(other));
+                let op = static_unary(other);
                 let at = self.b.ins().iconst(types::I64, op as *const Unary as i64);
                 self.call_actor_readonly(
                     h_unary as *const () as usize,

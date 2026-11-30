@@ -2,7 +2,7 @@
 use anyhow::{Result, ensure};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 mod text;
 pub use text::Text;
 
@@ -30,6 +30,75 @@ pub enum Cell {
     /// K4 midi_get returns a fresh {id: value}, not a numeric piano key.
     Midi(Rc<Cell>),
 }
+
+type CloneKey = (bool, usize);
+type CloneEntry = (CloneKey, Cell);
+
+// One memo belongs to one complete graph copy. Small graphs need no tree nodes.
+enum CloneSeen {
+    Inline {
+        entries: [Option<CloneEntry>; 4],
+        len: usize,
+    },
+    Tree(BTreeMap<CloneKey, Cell>),
+}
+
+impl Default for CloneSeen {
+    fn default() -> Self {
+        Self::Inline {
+            entries: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+}
+
+impl CloneSeen {
+    fn get(&self, key: &CloneKey) -> Option<&Cell> {
+        match self {
+            Self::Inline { entries, len } => {
+                for (entry_key, value) in entries[..*len].iter().flatten() {
+                    if entry_key == key {
+                        return Some(value);
+                    }
+                }
+                None
+            }
+            Self::Tree(seen) => seen.get(key),
+        }
+    }
+
+    // The caller returns on a get() hit, so every inserted key is new.
+    fn insert_unseen(&mut self, key: CloneKey, value: Cell) {
+        match self {
+            Self::Inline { entries, len } if *len < entries.len() => {
+                entries[*len] = Some((key, value));
+                *len += 1;
+            }
+            Self::Tree(seen) => {
+                seen.insert(key, value);
+            }
+            Self::Inline { .. } => self.spill_and_insert(key, value),
+        }
+    }
+
+    // Keep the moved array out of the recursive graph walk's stack frame.
+    #[cold]
+    #[inline(never)]
+    fn spill_and_insert(&mut self, key: CloneKey, value: Cell) {
+        let previous = std::mem::replace(self, Self::Tree(BTreeMap::new()));
+        let Self::Inline { entries, .. } = previous else {
+            unreachable!("only a full inline memo spills");
+        };
+        let Self::Tree(seen) = self else {
+            unreachable!("memo was replaced with a tree");
+        };
+        for (entry_key, entry_value) in entries.into_iter().flatten() {
+            seen.insert(entry_key, entry_value);
+        }
+        seen.insert(key, value);
+    }
+}
+
 impl Cell {
     /// Strict equality search, with the needle tag dispatched once rather than
     /// once per item. Lists/costumes retain reference identity, NaN never matches.
@@ -270,7 +339,16 @@ impl Cell {
         }
     }
     pub fn deep_clone(&self) -> Self {
-        fn copy(value: &Cell, seen: &mut std::collections::BTreeMap<(bool, usize), Cell>) -> Cell {
+        // Leaf clones only copy scalar bits or immutable Rc handles.
+        match self {
+            Self::List(_) | Self::Object(_) | Self::Midi(_) => self.deep_clone_graph(),
+            _ => self.clone(),
+        }
+    }
+    // Keep the inline memo's storage out of scalar-only callers' stack frames.
+    #[inline(never)]
+    fn deep_clone_graph(&self) -> Self {
+        fn copy(value: &Cell, seen: &mut CloneSeen) -> Cell {
             let key = match value {
                 Cell::List(v) => (false, Rc::as_ptr(v) as usize),
                 Cell::Object(v) => (true, Rc::as_ptr(v) as usize),
@@ -284,14 +362,14 @@ impl Cell {
                 Cell::List(v) => {
                     let out = Rc::new(RefCell::new(Vec::new()));
                     let cell = Cell::List(out.clone());
-                    seen.insert(key, cell.clone());
+                    seen.insert_unseen(key, cell.clone());
                     *out.borrow_mut() = v.borrow().iter().map(|v| copy(v, seen)).collect();
                     cell
                 }
                 Cell::Object(v) => {
                     let out = Rc::new(RefCell::new(Vec::new()));
                     let cell = Cell::Object(out.clone());
-                    seen.insert(key, cell.clone());
+                    seen.insert_unseen(key, cell.clone());
                     *out.borrow_mut() = v
                         .borrow()
                         .iter()
@@ -302,7 +380,11 @@ impl Cell {
                 _ => unreachable!(),
             }
         }
-        copy(self, &mut Default::default())
+        let mut seen = CloneSeen::default();
+        let cloned = copy(self, &mut seen);
+        // KN copy_items must observe only graph-owned root references.
+        drop(seen);
+        cloned
     }
     pub fn equals(&self, other: &Self) -> bool {
         match (self, other) {
@@ -667,6 +749,10 @@ pub(super) enum ValueExpr {
 #[cfg(test)]
 #[path = "value/coercion_tests.rs"]
 mod coercion_tests;
+
+#[cfg(test)]
+#[path = "value/deep_clone_tests.rs"]
+mod deep_clone_tests;
 
 #[cfg(test)]
 mod performance_regressions {

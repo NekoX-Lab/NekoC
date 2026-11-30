@@ -58,11 +58,300 @@ fn scratch_regions() -> Vec<Op> {
     ]
 }
 
+const ALL_UNARY: [Unary; 30] = [
+    Unary::Neg,
+    Unary::Abs,
+    Unary::Sqrt,
+    Unary::Floor,
+    Unary::Ceil,
+    Unary::Round,
+    Unary::Round2,
+    Unary::Sin,
+    Unary::Cos,
+    Unary::Tan,
+    Unary::Asin,
+    Unary::Acos,
+    Unary::Atan,
+    Unary::RSin,
+    Unary::RCos,
+    Unary::RTan,
+    Unary::RAsin,
+    Unary::RAcos,
+    Unary::RAtan,
+    Unary::Not,
+    Unary::Ln,
+    Unary::Log,
+    Unary::Exp,
+    Unary::Pow10,
+    Unary::Even,
+    Unary::Odd,
+    Unary::Prime,
+    Unary::Whole,
+    Unary::Positive,
+    Unary::Negative,
+];
+
+const UNARY_INPUTS: [f64; 16] = [
+    f64::NEG_INFINITY,
+    -180.0,
+    -90.0,
+    -1.0,
+    -0.0,
+    0.0,
+    f64::from_bits(1),
+    0.5,
+    1.0,
+    2.0,
+    4.0,
+    45.0,
+    90.0,
+    180.0,
+    f64::INFINITY,
+    f64::NAN,
+];
+
+#[test]
+fn static_unary_preserves_every_variant_and_helper_result() {
+    for op in ALL_UNARY {
+        let static_op = static_unary(op);
+        assert_eq!(format!("{static_op:?}"), format!("{op:?}"));
+        // A temporary box supplies the old representation, without leaking it.
+        let boxed = Box::new(op);
+        for value in UNARY_INPUTS {
+            let value = std::hint::black_box(value);
+            let expected = h_unary(std::hint::black_box(&*boxed as *const Unary as u64), value);
+            let actual = h_unary(
+                std::hint::black_box(static_op as *const Unary as u64),
+                value,
+            );
+            assert!(
+                actual.to_bits() == expected.to_bits() || actual.is_nan() && expected.is_nan(),
+                "{op:?}({value:?}): {actual:?} != {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_unary_regions_keep_static_arguments_after_scratch_reuse() {
+    for op in ALL_UNARY {
+        let mut e = engine(vec![
+            Op::Set(0, Expr { end: 2 }),
+            Op::Halt,
+            Op::SetLocal(0, Expr { end: 2 }),
+            Op::Halt,
+        ]);
+        e.program.expressions = vec![ExprOp::Slot(1), ExprOp::Unary(op)];
+        e.program.expression_starts = vec![0, 0];
+        e.jit_compile(0);
+        e.jit_compile(2);
+        for value in UNARY_INPUTS {
+            e.slots[1] = value;
+            assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+            let expected = op.apply(value);
+            let actual = e.slots[0];
+            assert!(
+                actual.to_bits() == expected.to_bits() || actual.is_nan() && expected.is_nan(),
+                "{op:?}({value:?}): {actual:?} != {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn jit_lifetime_repeated_load_drop_and_disable_preserve_another_engine() {
+    let mut survivor = engine(vec![Op::Set(0, Expr { end: 1 }), Op::Halt]);
+    survivor.jit_compile(0);
+    let code = survivor.jit.as_ref().unwrap().regions[0]
+        .as_ref()
+        .unwrap()
+        .code as usize;
+    for iteration in 0..32 {
+        let mut temporary = engine(vec![Op::Set(0, Expr { end: 1 }), Op::Halt]);
+        if iteration % 4 != 0 {
+            temporary.jit_compile(0);
+            assert_eq!(temporary.jit_run(0, 0, 1, 1), Some(1));
+            assert_eq!(temporary.slots[0], 1.0);
+        }
+        if iteration % 2 == 0 {
+            temporary.disable_jit();
+            temporary.disable_jit();
+            assert!(temporary.jit.is_none());
+            temporary.use_virtual_clock();
+            temporary.start();
+            temporary
+                .advance(0.0, 8, std::time::Duration::ZERO)
+                .unwrap();
+            assert_eq!(temporary.slots[0], 1.0);
+        }
+        drop(temporary);
+        survivor.start();
+        survivor.current_task = 0;
+        assert_eq!(survivor.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(survivor.slots[0], 1.0);
+        assert_eq!(
+            survivor.jit.as_ref().unwrap().regions[0]
+                .as_ref()
+                .unwrap()
+                .code as usize,
+            code
+        );
+    }
+}
+
+#[test]
+fn jit_lifetime_reporter_restart_returns_before_reusing_its_module() {
+    let mut e = engine(vec![
+        Op::AppendList(ListRef::Global(0), 2),
+        Op::Set(1, Expr { end: 2 }),
+        Op::Halt,
+        Op::Restart,
+        Op::ReturnValue(0),
+    ]);
+    e.program.values.push(ValueExpr::CallReturn(0, 0));
+    e.program.expressions.push(ExprOp::Constant(99.0));
+    e.program.expression_starts.push(1);
+    e.program.call_arguments = vec![vec![]];
+    e.program.procedure_entries = vec![3];
+    e.program.initial_lists = vec![vec![]];
+    e.program.list_names = vec!["out".into()];
+    e.use_virtual_clock();
+    e.start();
+    e.current_task = 0;
+    e.jit_compile(0);
+    let code = e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize;
+    for _ in 0..2 {
+        // The reporter sets restart inside a terminal helper. Generated fuel
+        // accounting and return still execute before this call completes.
+        assert_eq!(e.jit_run(0, 0, 1, 100), Some(1));
+        assert!(e.restart);
+        assert_eq!(e.tasks[0].pc, 1);
+        assert_eq!(e.slots[1], 0.0);
+        assert!(matches!(e.lists[0].borrow()[0], Cell::Number(2.0)));
+        assert!(e.tasks[0].calls.is_empty());
+        assert_eq!(e.reporter_depth, 0);
+        assert_eq!(
+            e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize,
+            code
+        );
+        let frame = e
+            .advance(1.0 / 60.0, 100, std::time::Duration::ZERO)
+            .unwrap();
+        e.recycle_lines(frame.lines);
+        assert!(!e.restart);
+        assert!(e.lists[0].borrow().is_empty());
+        assert_eq!(
+            e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize,
+            code
+        );
+        e.current_task = 0;
+    }
+    e.disable_jit();
+    assert!(e.jit.is_none());
+    e.disable_jit();
+}
+
+#[cfg(windows)]
+mod windows_mapping {
+    use super::*;
+
+    // Win32 MEMORY_BASIC_INFORMATION, including PartitionId on 64-bit Windows.
+    // Kept local to this OS probe instead of adding a production dependency.
+    #[repr(C)]
+    struct MemoryBasicInformation {
+        base_address: *mut std::ffi::c_void,
+        allocation_base: *mut std::ffi::c_void,
+        allocation_protect: u32,
+        #[cfg(target_pointer_width = "64")]
+        partition_id: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "VirtualQuery"]
+        fn virtual_query(
+            address: *const std::ffi::c_void,
+            information: *mut MemoryBasicInformation,
+            length: usize,
+        ) -> usize;
+    }
+
+    fn state(address: usize) -> u32 {
+        let mut information = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
+        let size = std::mem::size_of::<MemoryBasicInformation>();
+        // SAFETY: the aligned stack buffer has the documented Win32 layout and
+        // size. VirtualQuery inspects an address without dereferencing its code.
+        let written = unsafe { virtual_query(address as *const _, information.as_mut_ptr(), size) };
+        assert_eq!(
+            written,
+            size,
+            "VirtualQuery: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: the buffer was zeroed and VirtualQuery filled the full struct.
+        unsafe { information.assume_init() }.state
+    }
+
+    #[test]
+    #[ignore = "local OS mapping probe; run alone with --exact --ignored --test-threads=1"]
+    fn jit_lifetime_finalized_mappings_are_unmapped_after_owner_teardown() {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_FREE: u32 = 0x10000;
+        let mut survivor = engine(scratch_regions());
+        survivor.jit_compile(0);
+        let survivor_code = survivor.jit.as_ref().unwrap().regions[0]
+            .as_ref()
+            .unwrap()
+            .code as usize;
+        for iteration in 0..16 {
+            let mut temporary = engine(scratch_regions());
+            for pc in [0, 2, 4] {
+                temporary.jit_compile(pc);
+            }
+            let addresses = [0, 2, 4].map(|pc| {
+                temporary.jit.as_ref().unwrap().regions[pc]
+                    .as_ref()
+                    .unwrap()
+                    .code as usize
+            });
+            for address in &addresses {
+                assert_eq!(state(*address), MEM_COMMIT);
+            }
+            temporary.start();
+            temporary.current_task = 0;
+            assert_eq!(temporary.jit_run(0, 0, 1, 1), Some(1));
+            assert_eq!(temporary.jit_run(0, 2, 1, 1), Some(1));
+            assert_eq!(temporary.jit_run(0, 4, 1, 2), Some(2));
+            if iteration % 2 == 0 {
+                temporary.disable_jit();
+            } else {
+                drop(temporary);
+            }
+            // Query immediately: no new JIT allocation may reuse these virtual
+            // addresses. Never call or dereference a retired entry.
+            for address in addresses {
+                assert_eq!(state(address), MEM_FREE);
+            }
+            assert_eq!(state(survivor_code), MEM_COMMIT);
+            survivor.start();
+            survivor.current_task = 0;
+            assert_eq!(survivor.jit_run(0, 0, 1, 1), Some(1));
+            assert_eq!(survivor.slots[0], 1.0);
+        }
+        survivor.disable_jit();
+        assert_eq!(state(survivor_code), MEM_FREE);
+    }
+}
+
 #[test]
 fn compile_scratch_clears_state_and_matches_fresh_region_ir() {
     let mut e = engine(scratch_regions());
     let mut jit = e.jit.take().unwrap();
-    let conv = jit.module.isa().default_call_conv();
+    let conv = jit.module.as_ref().unwrap().isa().default_call_conv();
     let mut workspace = None;
     for pc in [0, 2, 4, 0] {
         let fresh = build_region(&e, pc, conv).unwrap();
@@ -180,7 +469,7 @@ fn compile_scratch_reject_and_panic_recover_without_replacing_native_module() {
     let code = e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize;
     for panic in [false, true] {
         let mut jit = e.jit.take().unwrap();
-        let module = &jit.module as *const JITModule;
+        let module = jit.module.as_ref().unwrap() as *const JITModule;
         let reached_panic = std::cell::Cell::new(false);
         let mut rejected_signature = false;
         let result: Option<()> = jit.with_compile_scratch(|module, _, scratch| {
@@ -212,7 +501,7 @@ fn compile_scratch_reject_and_panic_recover_without_replacing_native_module() {
         assert_eq!(reached_panic.get(), panic);
         assert_eq!(rejected_signature, !panic);
         assert!(jit.scratch.is_none());
-        assert_eq!(&jit.module as *const JITModule, module);
+        assert_eq!(jit.module.as_ref().unwrap() as *const JITModule, module);
         e.jit = Some(jit);
         e.jit_compile(2);
         assert!(e.jit.as_ref().unwrap().scratch.is_some());
@@ -384,7 +673,15 @@ fn guarded_numeric_writes_skip_error_helpers_but_check_throwing_expression_input
                     e.program.expression_starts = vec![0, 0];
                     e.lists = vec![Default::default()];
                 }
-                let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+                let conv = e
+                    .jit
+                    .as_ref()
+                    .unwrap()
+                    .module
+                    .as_ref()
+                    .unwrap()
+                    .isa()
+                    .default_call_conv();
                 let built = build_region(&e, 0, conv).unwrap();
                 assert_eq!(error_checks(&built), usize::from(failing));
                 e.jit_compile(0);
@@ -465,7 +762,15 @@ fn repeated_numeric_operands_share_one_type_guard_and_keep_typed_fallback() {
     e.program
         .values
         .extend([ValueExpr::Kitten4Add(1, 1), ValueExpr::Kitten4Add(2, 2)]);
-    let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+    let conv = e
+        .jit
+        .as_ref()
+        .unwrap()
+        .module
+        .as_ref()
+        .unwrap()
+        .isa()
+        .default_call_conv();
     let built = build_region(&e, 0, conv).unwrap();
     let f = &built.context.func;
     let tags = f
@@ -561,7 +866,15 @@ fn guarded_numeric_self_writes_reuse_tags_and_match_typed_interpreter_fallback()
                 e
             };
             let mut e = make();
-            let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+            let conv = e
+                .jit
+                .as_ref()
+                .unwrap()
+                .module
+                .as_ref()
+                .unwrap()
+                .isa()
+                .default_call_conv();
             let built = build_region(&e, 0, conv).unwrap();
             // The guarded destination needs only its input tag. An unrelated
             // source still needs a separate destination tag and drop helper.
@@ -665,7 +978,15 @@ fn boxed_slot_facts_are_discarded_at_calls_nested_guard_merges_and_op_boundaries
                 e
             };
             let mut e = make();
-            let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+            let conv = e
+                .jit
+                .as_ref()
+                .unwrap()
+                .module
+                .as_ref()
+                .unwrap()
+                .isa()
+                .default_call_conv();
             let built = build_region(&e, 0, conv).unwrap();
             assert_eq!(tag_loads(&built), if throwing { 2 } else { 3 });
             e.jit_compile(0);
@@ -731,7 +1052,15 @@ fn guarded_actor_number_loads_preserve_bits_and_recheck_type_and_scope() {
         .values
         .push(ValueExpr::ActorVariable(usize::MAX, 0, None));
     e.sprites[1].variables.insert(0, Cell::Number(3.0));
-    let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+    let conv = e
+        .jit
+        .as_ref()
+        .unwrap()
+        .module
+        .as_ref()
+        .unwrap()
+        .isa()
+        .default_call_conv();
     let built = build_region(&e, 0, conv).unwrap();
     assert_eq!(
         calls_to(&built, h_actor_number_pointer as *const () as usize),
@@ -809,7 +1138,15 @@ fn guarded_actor_reads_deduplicate_sources_and_resolve_current_clone_each_run() 
         ValueExpr::Kitten4Add(4, 5),
     ]);
     e.sprites[1].variables.insert(0, Cell::Number(3.0));
-    let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+    let conv = e
+        .jit
+        .as_ref()
+        .unwrap()
+        .module
+        .as_ref()
+        .unwrap()
+        .isa()
+        .default_call_conv();
     let built = build_region(&e, 0, conv).unwrap();
     assert_eq!(
         calls_to(&built, h_actor_number_pointer as *const () as usize),
@@ -1292,6 +1629,8 @@ fn reentrant_tail_refreshes_tasks_and_guards_after_reporter_spawns_and_boxes() {
         None,
         "tail's typed write must not exempt earlier numeric write from entry guard"
     );
+    e.disable_jit();
+    assert!(e.jit.is_none());
 }
 
 #[test]
@@ -1330,6 +1669,8 @@ fn reentrant_tail_preserves_error_fuel_pc_and_reporter_done_state() {
                     .contains("missing [actor Sprite (nekoc-default-actor)] at block native-test")
             );
         }
+        e.disable_jit();
+        assert!(e.jit.is_none());
     }
 }
 
@@ -1366,6 +1707,19 @@ fn compiled_control_flow_shares_leader_entries_without_recompiling() {
     assert_eq!(e.jit_try(0, 1, 1, 2), Some(2));
     assert_eq!(e.tasks[0].pc, 3);
     assert_eq!(e.slots[0], 1.0);
+    let code = e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize;
+    e.start();
+    e.current_task = 0;
+    for pc in [0, 1, 3] {
+        assert_eq!(
+            e.jit.as_ref().unwrap().regions[pc].as_ref().unwrap().code as usize,
+            code
+        );
+    }
+    assert_eq!(e.jit_try(0, 3, 1, 2), Some(2));
+    assert_eq!(e.slots[1], 1.0);
+    e.disable_jit();
+    assert!(e.jit.is_none());
 }
 
 #[test]

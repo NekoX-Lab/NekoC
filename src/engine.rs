@@ -61,9 +61,12 @@ mod text_index_tests;
 #[cfg(test)]
 mod trace_tests;
 pub use kn_panel::{GlobalAnimationRequest, PanelNotice};
+#[cfg(test)]
+mod clone_cleanup_tests;
 mod clone_index;
 mod parameter_pool;
 mod physics;
+mod prime;
 mod role_camp;
 mod slot_map;
 mod sprite_copy;
@@ -214,6 +217,9 @@ fn is_prime(v: f64) -> bool {
     }
     if n.is_multiple_of(2) {
         return false;
+    }
+    if n > prime::TRIAL_DIVISION_LIMIT {
+        return prime::is_prime(n);
     }
     let mut d = 3;
     while d * d <= n {
@@ -8069,7 +8075,7 @@ impl Engine {
             self.pen_layer -= 1;
         }
         self.order.retain(|&i| i != index);
-        for chain in self.clone_layers.values_mut() {
+        if let Some(chain) = self.clone_layers.get_mut(&self.sprites[index].origin) {
             chain.retain(|&i| i != index);
         }
         self.order_dirty = true;
