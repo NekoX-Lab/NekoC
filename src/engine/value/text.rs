@@ -90,6 +90,13 @@ impl Text {
 
     /// Iterative traversal also handles deeply left- or right-associated joins.
     pub fn append_to(&self, out: &mut String) {
+        if let Some(flat) = self.0.flat.get() {
+            #[cfg(test)]
+            text_append_two_slots_tests::record(self);
+            out.push_str(flat);
+            return;
+        }
+
         let mut pending = Vec::new();
         let mut first: Option<&Text> = None;
         let mut second: Option<&Text> = None;
