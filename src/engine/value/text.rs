@@ -71,6 +71,11 @@ impl Text {
         self.len() == 0
     }
 
+    /// Borrow existing contiguous bytes without retaining a new flattened copy.
+    pub(crate) fn as_flat_str(&self) -> Option<&str> {
+        self.0.flat.get().map(|flat| flat.as_ref())
+    }
+
     pub fn number(&self) -> f64 {
         // Assignment maintains a numeric mirror even for text. Do not flatten
         // every growing prefix just to reject an impossible Number spelling.

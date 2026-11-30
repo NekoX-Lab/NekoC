@@ -47,6 +47,215 @@ fn engine(ops: Vec<Op>) -> Engine {
     engine
 }
 
+fn scratch_regions() -> Vec<Op> {
+    vec![
+        Op::Set(0, Expr { end: 1 }),
+        Op::Halt,
+        Op::SetLocal(0, Expr { end: 1 }),
+        Op::Halt,
+        Op::Change(1, Expr { end: 1 }, 1.0),
+        Op::Jump(4),
+    ]
+}
+
+#[test]
+fn compile_scratch_clears_state_and_matches_fresh_region_ir() {
+    let mut e = engine(scratch_regions());
+    let mut jit = e.jit.take().unwrap();
+    let conv = jit.module.isa().default_call_conv();
+    let mut workspace = None;
+    for pc in [0, 2, 4, 0] {
+        let fresh = build_region(&e, pc, conv).unwrap();
+        let analysis = analysis::Analysis::new(&e);
+        let result = jit.with_compile_scratch(|_, _, scratch| {
+            // Exercise stale ABI shape as well as ordinary empty-after-clear
+            // reuse: none of these parameter/return entries may survive.
+            scratch.context.func.signature.call_conv = CallConv::Fast;
+            scratch.context.func.signature.params.extend([
+                AbiParam::new(types::F32),
+                AbiParam::new(types::F64),
+                AbiParam::new(types::I32),
+            ]);
+            scratch
+                .context
+                .func
+                .signature
+                .returns
+                .extend([AbiParam::new(types::F32), AbiParam::new(types::F64)]);
+            let actual = build_region_into(
+                &e,
+                pc,
+                conv,
+                &mut scratch.context,
+                &mut scratch.frontend,
+                &analysis,
+            )?;
+            assert_eq!(
+                scratch.context.func.display().to_string(),
+                fresh.context.func.display().to_string()
+            );
+            assert_eq!(actual.entries, fresh.entries);
+            assert_eq!(actual.written_slots, fresh.written_slots);
+            assert_eq!(actual.written_locals, fresh.written_locals);
+            scratch.context.want_disasm = true;
+            Some(())
+        });
+        assert!(result.is_some());
+        let scratch = jit.scratch.as_deref().unwrap();
+        let address = scratch as *const CompileScratch;
+        assert_eq!(*workspace.get_or_insert(address), address);
+        assert_eq!(scratch.context.func.dfg.num_insts(), 0);
+        assert_eq!(scratch.context.func.dfg.num_values(), 0);
+        assert_eq!(scratch.context.func.dfg.num_blocks(), 0);
+        assert!(scratch.context.func.signature.params.is_empty());
+        assert!(scratch.context.func.signature.returns.is_empty());
+        assert_eq!(scratch.context.func.signature.call_conv, conv);
+        assert!(scratch.context.compiled_code().is_none());
+        assert!(!scratch.context.want_disasm);
+    }
+}
+
+#[test]
+fn compiled_regions_keep_code_after_scratch_reuse_restart_and_another_engine() {
+    let mut e = engine(scratch_regions());
+    assert!(e.jit.as_ref().unwrap().scratch.is_none());
+    for pc in [0, 2, 4] {
+        e.jit_compile(pc);
+        assert!(e.jit.as_ref().unwrap().scratch.is_some());
+    }
+    let code = e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize;
+    let workspace = e.jit.as_ref().unwrap().scratch.as_deref().unwrap() as *const CompileScratch;
+    for _ in 0..2 {
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(e.slots[0], 1.0);
+        assert_eq!(e.jit_run(0, 2, 1, 1), Some(1));
+        assert_eq!(e.tasks[0].locals[0], 1.0);
+        assert_eq!(e.jit_run(0, 4, 1, 2), Some(2));
+        assert_eq!(e.slots[1], 1.0);
+        e.start();
+        e.current_task = 0;
+        assert_eq!(e.slots[0], 0.0);
+        assert_eq!(e.slots[1], 0.0);
+        assert_eq!(
+            e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize,
+            code
+        );
+        assert_eq!(
+            e.jit.as_ref().unwrap().scratch.as_deref().unwrap() as *const CompileScratch,
+            workspace
+        );
+    }
+    let mut other = engine(scratch_regions());
+    assert!(other.jit.as_ref().unwrap().scratch.is_none());
+    other.jit_compile(0);
+    assert_ne!(
+        other.jit.as_ref().unwrap().scratch.as_deref().unwrap() as *const CompileScratch,
+        workspace
+    );
+    assert_eq!(other.jit_run(0, 0, 1, 1), Some(1));
+    assert_eq!(e.slots[0], 0.0);
+}
+
+#[test]
+fn unsupported_hot_entries_leave_compilation_scratch_untouched() {
+    let mut cold = engine(vec![Op::Halt]);
+    cold.jit_compile(0);
+    assert!(cold.jit.as_ref().unwrap().scratch.is_none());
+
+    let mut warm = engine(scratch_regions());
+    warm.jit_compile(0);
+    let scratch = warm.jit.as_ref().unwrap().scratch.as_deref().unwrap() as *const CompileScratch;
+    warm.jit_compile(1);
+    assert_eq!(
+        warm.jit.as_ref().unwrap().scratch.as_deref().unwrap() as *const CompileScratch,
+        scratch
+    );
+    assert_eq!(warm.jit_run(0, 0, 1, 1), Some(1));
+}
+
+#[test]
+fn compile_scratch_reject_and_panic_recover_without_replacing_native_module() {
+    let mut e = engine(scratch_regions());
+    e.jit_compile(0);
+    let code = e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize;
+    for panic in [false, true] {
+        let mut jit = e.jit.take().unwrap();
+        let module = &jit.module as *const JITModule;
+        let reached_panic = std::cell::Cell::new(false);
+        let mut rejected_signature = false;
+        let result: Option<()> = jit.with_compile_scratch(|module, _, scratch| {
+            // Leave a non-finalized frontend. Reusing only Context would keep
+            // stale SSA/block state here, even if its IR were cleared.
+            {
+                let mut builder =
+                    FunctionBuilder::new(&mut scratch.context.func, &mut scratch.frontend);
+                builder.create_block();
+            }
+            if panic {
+                reached_panic.set(true);
+                panic!("simulated interrupted region build");
+            }
+            let signature = module.make_signature();
+            module
+                .declare_function("scratch-rejected-signature", Linkage::Local, &signature)
+                .ok()?;
+            let mut different = signature;
+            different.params.push(AbiParam::new(types::I64));
+            rejected_signature = module
+                .declare_function("scratch-rejected-signature", Linkage::Local, &different)
+                .is_err();
+            None
+        });
+        assert!(result.is_none());
+        // These checks must remain outside the recovery catch: an unintended
+        // assertion panic must not masquerade as the expected module error.
+        assert_eq!(reached_panic.get(), panic);
+        assert_eq!(rejected_signature, !panic);
+        assert!(jit.scratch.is_none());
+        assert_eq!(&jit.module as *const JITModule, module);
+        e.jit = Some(jit);
+        e.jit_compile(2);
+        assert!(e.jit.as_ref().unwrap().scratch.is_some());
+        assert_eq!(
+            e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize,
+            code
+        );
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(e.jit_run(0, 2, 1, 1), Some(1));
+        assert_eq!(e.tasks[0].locals[0], 1.0);
+    }
+}
+
+#[test]
+fn oversized_compilation_scratch_is_not_retained_even_after_ir_shrinks() {
+    let mut e = engine(scratch_regions());
+    let mut jit = e.jit.take().unwrap();
+    let result = jit.with_compile_scratch(|module, _, scratch| {
+        scratch.context.func.signature = module.make_signature();
+        let mut builder = FunctionBuilder::new(&mut scratch.context.func, &mut scratch.frontend);
+        let block = builder.create_block();
+        builder.switch_to_block(block);
+        for value in 0..=SCRATCH_INSTRUCTIONS {
+            builder.ins().iconst(types::I64, value as i64);
+        }
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize();
+        scratch.small_before_codegen = scratch.within_retention_limits();
+        assert!(!scratch.small_before_codegen);
+        // A later codegen pass that shrinks IR cannot erase the frontend peak.
+        module.clear_context(&mut scratch.context);
+        assert!(scratch.within_retention_limits());
+        Some(())
+    });
+    assert!(result.is_some());
+    assert!(jit.scratch.is_none());
+    e.jit = Some(jit);
+    e.jit_compile(0);
+    assert!(e.jit.as_ref().unwrap().scratch.is_some());
+    assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+}
+
 #[test]
 fn call_return_conversion_arguments_are_native_and_restore_stacks() {
     let mut e = engine(vec![Op::Call(0, 0), Op::Halt, Op::ReturnValue(3)]);
@@ -121,6 +330,577 @@ fn kitten4_change_guards_keep_typed_fallback_and_following_numeric_writes() {
         assert!(matches!(cell, Cell::Text(ref s) if &**s == "x2"));
         assert_eq!(e.tasks[0].pc, 1);
     }
+}
+
+#[test]
+fn guarded_numeric_writes_skip_error_helpers_but_check_throwing_expression_inputs() {
+    use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+
+    let error_checks = |built: &BuiltRegion| {
+        let f = &built.context.func;
+        f.layout
+            .blocks()
+            .flat_map(|block| f.layout.block_insts(block))
+            .filter(|&inst| {
+                let InstructionData::CallIndirect { args, .. } = &f.dfg.insts[inst] else {
+                    return false;
+                };
+                let ValueDef::Result(callee, _) = f.dfg.value_def(args.as_slice(&f.dfg.value_lists)[0]) else {
+                    return false;
+                };
+                matches!(f.dfg.insts[callee], InstructionData::UnaryImm { opcode: Opcode::Iconst, imm }
+                    if imm.bits() == h_error as *const () as usize as i64)
+            })
+            .count()
+    };
+    for target in [Target::Global(2), Target::Local(0)] {
+        for change in [None, Some(false), Some(true)] {
+            for failing in [false, true] {
+                let op = match change {
+                    None => Op::SetValue(target, 8),
+                    Some(decrease) => Op::Kitten4Change(target, 8, decrease),
+                };
+                let mut e = engine(vec![op, Op::Halt]);
+                e.program.semantics = RuntimeSemantics::Kitten4;
+                e.assign(Target::Global(0), Cell::Number(9.0));
+                e.assign(Target::Local(0), Cell::Number(7.0));
+                e.tasks[0].parameters = vec![Cell::Number(3.0)];
+                e.program.values.extend([
+                    ValueExpr::Parameter(0),
+                    ValueExpr::Local(0),
+                    ValueExpr::Number(Expr {
+                        end: if failing { 2 } else { 1 },
+                    }),
+                    ValueExpr::Kitten4Add(0, 1),
+                    ValueExpr::Kitten4Arithmetic(2, 3, Binary::K4Mul),
+                    ValueExpr::Kitten4Add(4, 6),
+                    ValueExpr::Kitten4Arithmetic(5, 7, Binary::K4Div),
+                ]);
+                if failing {
+                    e.program.expressions = vec![
+                        ExprOp::Constant(f64::NAN),
+                        ExprOp::ListItem(ListRef::Global(0), false),
+                    ];
+                    e.program.expression_starts = vec![0, 0];
+                    e.lists = vec![Default::default()];
+                }
+                let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+                let built = build_region(&e, 0, conv).unwrap();
+                assert_eq!(error_checks(&built), usize::from(failing));
+                e.jit_compile(0);
+                assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+                assert_eq!(e.tasks[0].pc, 1);
+                assert_eq!(e.jit_error.is_some(), failing);
+                assert_eq!(e.jit_profile()["delegated_ops"], 0);
+                let initial = if matches!(target, Target::Local(_)) {
+                    7.0
+                } else {
+                    0.0
+                };
+                let expected = if failing {
+                    initial
+                } else {
+                    match change {
+                        None => 0.5,
+                        Some(false) => initial + 0.5,
+                        Some(true) => initial - 0.5,
+                    }
+                };
+                let actual = match target {
+                    Target::Global(slot) => e.slots[slot],
+                    Target::Local(slot) => e.tasks[0].locals[slot],
+                };
+                assert_eq!(actual, expected);
+                assert!(e.value_error.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn pending_diagnostics_defer_native_numeric_writes_to_the_interpreter() {
+    for semantics in [RuntimeSemantics::KnCurrent, RuntimeSemantics::Kitten4] {
+        for target in [Target::Global(0), Target::Local(0)] {
+            for change in [None, Some(false), Some(true)] {
+                let op = match change {
+                    None => Op::SetValue(target, 0),
+                    Some(decrease) => Op::Kitten4Change(target, 0, decrease),
+                };
+                let mut e = engine(vec![op, Op::SetValue(Target::Global(1), 0), Op::Halt]);
+                e.program.semantics = semantics;
+                e.program.sources[0] = "pending-entry".into();
+                e.assign(target, Cell::Number(7.0));
+                e.value_error = Some("pending-numeric-error".into());
+                e.jit_compile(0);
+                assert!(e.jit.as_ref().unwrap().regions[0].is_some());
+                assert_eq!(e.jit_run(0, 0, 1, 100), None);
+                assert_eq!(e.tasks[0].pc, 0);
+                assert_eq!(e.jit_profile()["native_ops"], 0);
+                assert!(e.value_error.is_some());
+                assert!(e.jit_error.is_none());
+                // The scheduler still owns the ordinary preincrement. The
+                // interpreter consumes the diagnostic at this instruction.
+                e.tasks[0].pc = 1;
+                let message = e.exec(0, 0, op, 1).unwrap_err().to_string();
+                assert!(message.starts_with("pending-numeric-error"), "{message}");
+                assert!(message.ends_with("at block pending-entry"), "{message}");
+                assert_eq!(e.tasks[0].pc, 1);
+                assert!(!e.tasks[0].done);
+                assert!(e.value_error.is_none());
+                let actual = match target {
+                    Target::Global(slot) => e.slots[slot],
+                    Target::Local(slot) => e.tasks[0].locals[slot],
+                };
+                assert_eq!(actual, 7.0);
+                assert_eq!(e.slots[1], 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_numeric_operands_share_one_type_guard_and_keep_typed_fallback() {
+    let mut e = engine(vec![Op::SetValue(Target::Global(1), 3), Op::Halt]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program
+        .values
+        .extend([ValueExpr::Kitten4Add(1, 1), ValueExpr::Kitten4Add(2, 2)]);
+    let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+    let built = build_region(&e, 0, conv).unwrap();
+    let f = &built.context.func;
+    let tags = f
+        .layout
+        .blocks()
+        .flat_map(|block| f.layout.block_insts(block))
+        .filter(|&inst| {
+            f.dfg.insts[inst].opcode() == cranelift_codegen::ir::Opcode::Load
+                && f.dfg
+                    .inst_results(inst)
+                    .first()
+                    .is_some_and(|&v| f.dfg.value_type(v) == types::I8)
+        })
+        .count();
+    // One input tag and one destination tag for dropping an old boxed value.
+    assert_eq!(tags, 2);
+    e.jit_compile(0);
+    for (input, expected, delegated) in [
+        (Cell::Number(2.0), Cell::Number(8.0), 0),
+        (Cell::Text("x".into()), Cell::Text("xxxx".into()), 1),
+        (Cell::Number(3.0), Cell::Number(12.0), 1),
+    ] {
+        e.assign(Target::Global(0), input);
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(format!("{:?}", e.global_value(1)), format!("{expected:?}"));
+        assert_eq!(e.jit_profile()["delegated_ops"], delegated);
+        assert!(e.jit_error.is_none());
+    }
+}
+
+fn calls_to(region: &BuiltRegion, address: usize) -> usize {
+    use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+    let f = &region.context.func;
+    f.layout
+        .blocks()
+        .flat_map(|block| f.layout.block_insts(block))
+        .filter(|&inst| {
+            let InstructionData::CallIndirect { args, .. } = &f.dfg.insts[inst] else {
+                return false;
+            };
+            let ValueDef::Result(callee, _) = f.dfg.value_def(args.as_slice(&f.dfg.value_lists)[0])
+            else {
+                return false;
+            };
+            matches!(f.dfg.insts[callee], InstructionData::UnaryImm { opcode: Opcode::Iconst, imm }
+                if imm.bits() == address as i64)
+        })
+        .count()
+}
+
+fn tag_loads(region: &BuiltRegion) -> usize {
+    use cranelift_codegen::ir::Opcode;
+    let f = &region.context.func;
+    f.layout
+        .blocks()
+        .flat_map(|block| f.layout.block_insts(block))
+        .filter(|&inst| {
+            f.dfg.insts[inst].opcode() == Opcode::Load
+                && f.dfg
+                    .inst_results(inst)
+                    .first()
+                    .is_some_and(|&v| f.dfg.value_type(v) == types::I8)
+        })
+        .count()
+}
+
+fn target_cell(e: &Engine, target: Target) -> Cell {
+    match target {
+        Target::Global(slot) => e.global_value(slot),
+        Target::Local(slot) => e.local_value(slot),
+    }
+}
+
+#[test]
+fn guarded_numeric_self_writes_reuse_tags_and_match_typed_interpreter_fallback() {
+    for target in [Target::Global(0), Target::Local(0)] {
+        for same_source in [false, true] {
+            let source = if same_source {
+                match target {
+                    Target::Global(slot) => ValueExpr::Global(slot),
+                    Target::Local(slot) => ValueExpr::Local(slot),
+                }
+            } else {
+                ValueExpr::Global(1)
+            };
+            let make = || {
+                let mut e = engine(vec![Op::SetValue(target, 3), Op::Halt]);
+                e.program.semantics = RuntimeSemantics::Kitten4;
+                e.program
+                    .values
+                    .extend([source, ValueExpr::Kitten4Add(2, 0)]);
+                e.assign(Target::Global(1), Cell::Number(3.0));
+                e
+            };
+            let mut e = make();
+            let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+            let built = build_region(&e, 0, conv).unwrap();
+            // The guarded destination needs only its input tag. An unrelated
+            // source still needs a separate destination tag and drop helper.
+            assert_eq!(tag_loads(&built), if same_source { 1 } else { 2 });
+            let clear = match target {
+                Target::Global(_) => h_clear_slot as *const () as usize,
+                Target::Local(_) => h_clear_local as *const () as usize,
+            };
+            assert_eq!(calls_to(&built, clear), usize::from(!same_source));
+            e.jit_compile(0);
+            for input in [
+                Cell::Number(7.0),
+                Cell::Text("old".into()),
+                Cell::Bool(true),
+                Cell::Null,
+            ] {
+                let mut reference = make();
+                reference.disable_jit();
+                reference.assign(target, input.clone());
+                e.assign(target, input);
+                reference.tasks[0].pc = 1;
+                reference.exec(0, 0, reference.program.ops[0], 1).unwrap();
+                assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+                assert_eq!(
+                    format!("{:?}", target_cell(&e, target)),
+                    format!("{:?}", target_cell(&reference, target))
+                );
+                assert_eq!(e.tasks[0].pc, reference.tasks[0].pc);
+                assert!(e.jit_error.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn unguarded_boxed_destinations_drop_old_cells_after_numeric_writes() {
+    use std::{cell::RefCell, rc::Rc};
+    for target in [Target::Global(0), Target::Local(0)] {
+        let make = || {
+            let mut e = engine(vec![Op::SetValue(target, 3), Op::Halt]);
+            e.program.semantics = RuntimeSemantics::Kitten4;
+            e.program
+                .values
+                .extend([ValueExpr::Global(1), ValueExpr::Kitten4Add(2, 0)]);
+            e.assign(Target::Global(1), Cell::Number(3.0));
+            e
+        };
+        let old = Rc::new(RefCell::new(vec![Cell::Number(99.0)]));
+        let mut e = make();
+        let mut reference = make();
+        reference.disable_jit();
+        e.assign(target, Cell::List(old.clone()));
+        reference.assign(target, Cell::List(old.clone()));
+        assert_eq!(Rc::strong_count(&old), 3);
+        e.jit_compile(0);
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(Rc::strong_count(&old), 2);
+        reference.tasks[0].pc = 1;
+        reference.exec(0, 0, reference.program.ops[0], 1).unwrap();
+        assert_eq!(Rc::strong_count(&old), 1);
+        assert_eq!(
+            format!("{:?}", target_cell(&e, target)),
+            format!("{:?}", target_cell(&reference, target))
+        );
+        assert_eq!(e.tasks[0].pc, reference.tasks[0].pc);
+        assert!(e.jit_error.is_none());
+    }
+}
+
+#[test]
+fn boxed_slot_facts_are_discarded_at_calls_nested_guard_merges_and_op_boundaries() {
+    for target in [Target::Global(0), Target::Local(0)] {
+        for throwing in [false, true] {
+            let make = || {
+                let mut e = engine(vec![Op::SetValue(target, 4), Op::Halt]);
+                e.program.semantics = RuntimeSemantics::Kitten4;
+                e.program.values[1] = match target {
+                    Target::Global(slot) => ValueExpr::Global(slot),
+                    Target::Local(slot) => ValueExpr::Local(slot),
+                };
+                e.program.values.extend([
+                    ValueExpr::Number(Expr {
+                        end: if throwing { 2 } else { 1 },
+                    }),
+                    e.program.values[1],
+                    ValueExpr::Kitten4Add(2, 3),
+                ]);
+                if throwing {
+                    e.program.expressions = vec![
+                        ExprOp::Constant(f64::NAN),
+                        ExprOp::ListItem(ListRef::Global(0), false),
+                    ];
+                    e.program.expression_starts = vec![0, 0];
+                    e.lists = vec![Default::default()];
+                } else {
+                    // The nested expression has its own numeric/typed guard
+                    // merge. Its facts must not escape to the outer write.
+                    e.program.expressions = vec![ExprOp::Value(1)];
+                    e.program.expression_starts = vec![0];
+                }
+                e
+            };
+            let mut e = make();
+            let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+            let built = build_region(&e, 0, conv).unwrap();
+            assert_eq!(tag_loads(&built), if throwing { 2 } else { 3 });
+            e.jit_compile(0);
+            for input in [Cell::Number(7.0), Cell::Text("old".into()), Cell::Null] {
+                let mut reference = make();
+                reference.disable_jit();
+                e.assign(target, input.clone());
+                reference.assign(target, input.clone());
+                reference.tasks[0].pc = 1;
+                let expected_error = reference
+                    .exec(0, 0, reference.program.ops[0], 1)
+                    .err()
+                    .map(|e| e.to_string());
+                assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+                assert_eq!(e.jit_error.take().map(|e| e.to_string()), expected_error);
+                assert_eq!(
+                    format!("{:?}", target_cell(&e, target)),
+                    format!("{:?}", target_cell(&reference, target))
+                );
+                if throwing {
+                    assert_eq!(
+                        format!("{:?}", target_cell(&e, target)),
+                        format!("{input:?}")
+                    );
+                }
+                assert_eq!(e.tasks[0].pc, reference.tasks[0].pc);
+                assert!(e.value_error.is_none());
+            }
+        }
+
+        // A previous op's successful destination guard cannot suppress dropping
+        // a boxed value installed by the intervening typed slow operation.
+        let old = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut e = engine(vec![
+            Op::SetValue(target, 2),
+            Op::SetValue(target, 3),
+            Op::SetValue(target, 0),
+            Op::Halt,
+        ]);
+        e.program.semantics = RuntimeSemantics::Kitten4;
+        e.program.values[1] = match target {
+            Target::Global(slot) => ValueExpr::Global(slot),
+            Target::Local(slot) => ValueExpr::Local(slot),
+        };
+        e.program.constants.push(Cell::List(old.clone()));
+        e.program
+            .values
+            .extend([ValueExpr::Kitten4Add(1, 0), ValueExpr::Constant(1)]);
+        e.jit_compile(0);
+        assert_eq!(e.jit_run(0, 0, 1, 100), Some(3));
+        assert!(matches!(target_cell(&e, target), Cell::Number(2.0)));
+        assert_eq!(std::rc::Rc::strong_count(&old), 2);
+        assert!(e.jit_error.is_none());
+    }
+}
+
+#[test]
+fn guarded_actor_number_loads_preserve_bits_and_recheck_type_and_scope() {
+    let mut e = engine(vec![Op::SetValue(Target::Global(0), 2), Op::Halt]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program.actor_variable_names = vec!["private".into()];
+    e.program
+        .values
+        .push(ValueExpr::ActorVariable(usize::MAX, 0, None));
+    e.sprites[1].variables.insert(0, Cell::Number(3.0));
+    let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+    let built = build_region(&e, 0, conv).unwrap();
+    assert_eq!(
+        calls_to(&built, h_actor_number_pointer as *const () as usize),
+        1
+    );
+    assert_eq!(calls_to(&built, h_actor_number as *const () as usize), 0);
+    assert_eq!(calls_to(&built, h_error as *const () as usize), 0);
+    e.jit_compile(0);
+    for value in [-0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 3.25] {
+        e.sprites[1].variables.insert(0, Cell::Number(value));
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(e.slots[0].to_bits(), value.to_bits());
+        assert!(e.jit_error.is_none());
+    }
+    for value in [Cell::Text("typed".into()), Cell::Bool(true), Cell::Null] {
+        let mut reference = engine(vec![Op::SetValue(Target::Global(0), 2), Op::Halt]);
+        reference.disable_jit();
+        reference.program.semantics = RuntimeSemantics::Kitten4;
+        reference.program.actor_variable_names = vec!["private".into()];
+        reference
+            .program
+            .values
+            .push(ValueExpr::ActorVariable(usize::MAX, 0, None));
+        reference.sprites[1].variables.insert(0, value.clone());
+        reference.tasks[0].pc = 1;
+        reference
+            .exec(0, 0, Op::SetValue(Target::Global(0), 2), 1)
+            .unwrap();
+        e.sprites[1].variables.insert(0, value.clone());
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(
+            format!("{:?}", e.global_value(0)),
+            format!("{:?}", reference.global_value(0))
+        );
+        // The numeric mirror is a separate representation: Null stays Null,
+        // while arithmetic reads its zero mirror.
+        assert!(
+            e.slots[0].to_bits() == reference.slots[0].to_bits()
+                || e.slots[0].is_nan() && reference.slots[0].is_nan()
+        );
+        assert_eq!(e.tasks[0].pc, reference.tasks[0].pc);
+        assert!(e.jit_error.is_none());
+    }
+    for dead in [false, true] {
+        e.assign(Target::Global(0), Cell::Number(123.0));
+        e.sprites[1].variables.insert(0, Cell::Number(3.0));
+        if dead {
+            e.sprites[1].alive = false;
+        } else {
+            e.sprites[1].variables.clear();
+        }
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(e.tasks[0].pc, 1);
+        assert_eq!(e.slots[0], 123.0);
+        assert!(
+            e.jit_error
+                .take()
+                .unwrap()
+                .to_string()
+                .contains("entity_variable_operation_out_of_scope: private")
+        );
+    }
+}
+
+#[test]
+fn guarded_actor_reads_deduplicate_sources_and_resolve_current_clone_each_run() {
+    let mut e = engine(vec![Op::SetValue(Target::Global(2), 6), Op::Halt]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program.actor_variable_names = vec!["private".into()];
+    e.program.values.extend([
+        ValueExpr::ActorVariable(usize::MAX, 0, None),
+        ValueExpr::ActorVariable(1, 0, None),
+        ValueExpr::Kitten4Add(2, 2),
+        ValueExpr::Kitten4Add(3, 3),
+        ValueExpr::Kitten4Add(4, 5),
+    ]);
+    e.sprites[1].variables.insert(0, Cell::Number(3.0));
+    let conv = e.jit.as_ref().unwrap().module.isa().default_call_conv();
+    let built = build_region(&e, 0, conv).unwrap();
+    assert_eq!(
+        calls_to(&built, h_actor_number_pointer as *const () as usize),
+        2
+    );
+    assert_eq!(calls_to(&built, h_actor_number as *const () as usize), 0);
+    assert_eq!(calls_to(&built, h_error as *const () as usize), 0);
+    e.jit_compile(0);
+    assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+    assert_eq!(e.slots[2], 12.0);
+    e.clone_sprite(1, None).unwrap();
+    let clone = e.sprites.len() - 1;
+    e.sprites[clone].variables.insert(0, Cell::Number(11.0));
+    e.tasks[0].actor = clone;
+    assert_eq!(e.jit_run(0, 0, clone, 1), Some(1));
+    assert_eq!(e.slots[2], 28.0);
+    assert!(e.jit_error.is_none());
+}
+
+#[test]
+fn guarded_actor_numbers_are_invalidated_by_writes_and_guard_merges() {
+    let mut e = engine(vec![
+        Op::SetValue(Target::Global(0), 2),
+        Op::Kitten4ChangeActor(0, 0, false),
+        Op::SetValue(Target::Global(1), 2),
+        Op::SetActorVariable(0, 0),
+        Op::SetValue(Target::Global(2), 2),
+        Op::Halt,
+    ]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program.actor_variable_names = vec!["private".into()];
+    e.program
+        .values
+        .push(ValueExpr::ActorVariable(usize::MAX, 0, None));
+    e.sprites[1].variables.insert(0, Cell::Number(3.0));
+    e.jit_compile(0);
+    assert_eq!(e.jit_run(0, 0, 1, 100), Some(5));
+    assert_eq!(e.slots, [3.0, 5.0, 2.0]);
+    assert!(e.jit_error.is_none());
+
+    // The left operand creates a guarded numeric/boxed merge. Its slow helper
+    // must not leave a right operand using an SSA value from only one branch.
+    let mut e = engine(vec![Op::SetValue(Target::Global(2), 4), Op::Halt]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program.actor_variable_names = vec!["private".into()];
+    e.program.values.extend([
+        ValueExpr::ActorVariable(usize::MAX, 0, None),
+        ValueExpr::Number(Expr { end: 1 }),
+        ValueExpr::Kitten4Add(3, 2),
+    ]);
+    e.program.expressions = vec![ExprOp::Value(1)];
+    e.program.expression_starts = vec![0];
+    e.sprites[1].variables.insert(0, Cell::Number(5.0));
+    e.jit_compile(0);
+    for (input, expected) in [(Cell::Text("4".into()), 9.0), (Cell::Number(7.0), 12.0)] {
+        e.assign(Target::Global(0), input);
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(e.slots[2], expected);
+        assert!(e.jit_error.is_none());
+    }
+}
+
+#[test]
+fn actor_guard_cache_does_not_hide_throwing_numeric_inputs() {
+    let mut e = engine(vec![Op::SetValue(Target::Global(2), 4), Op::Halt]);
+    e.program.semantics = RuntimeSemantics::Kitten4;
+    e.program.actor_variable_names = vec!["private".into()];
+    e.program.values.extend([
+        ValueExpr::ActorVariable(usize::MAX, 0, None),
+        ValueExpr::Number(Expr { end: 2 }),
+        ValueExpr::Kitten4Add(3, 2),
+    ]);
+    e.program.expressions = vec![
+        ExprOp::Constant(f64::NAN),
+        ExprOp::ListItem(ListRef::Global(0), false),
+    ];
+    e.program.expression_starts = vec![0, 0];
+    e.lists = vec![Default::default()];
+    e.sprites[1].variables.insert(0, Cell::Number(5.0));
+    e.slots[2] = 123.0;
+    e.jit_compile(0);
+    assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+    assert_eq!(e.tasks[0].pc, 1);
+    assert_eq!(e.slots[2], 123.0);
+    assert!(
+        e.jit_error
+            .take()
+            .unwrap()
+            .to_string()
+            .contains("invalid non-finite list index")
+    );
 }
 
 #[test]

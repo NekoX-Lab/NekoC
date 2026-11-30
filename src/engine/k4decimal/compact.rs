@@ -1,6 +1,7 @@
-//! Exact bounded coefficients for finite Number add/subtract/multiply.
+//! Exact bounded coefficients for finite Number arithmetic.
 //! Overflow declines the fast path; the caller retains the BigInt algorithm.
 use super::Operation;
+mod number;
 
 const POWERS: [i128; 39] = {
     let mut powers = [1; 39];
@@ -56,9 +57,6 @@ fn scale(coefficient: i128, places: i32) -> Option<i128> {
 
 pub(super) fn apply(op: Operation, a: f64, b: f64) -> Option<f64> {
     debug_assert!(a.is_finite() && b.is_finite());
-    if matches!(op, Operation::Div) {
-        return None;
-    }
     let (a, ae) = decimal(a);
     let (b, be) = decimal(b);
     let (mut coefficient, mut exponent) = match op {
@@ -74,7 +72,21 @@ pub(super) fn apply(op: Operation, a: f64, b: f64) -> Option<f64> {
             (coefficient, exponent)
         }
         Operation::Mul => (a.checked_mul(b)?, ae + be),
-        Operation::Div => unreachable!(),
+        Operation::Div => {
+            if b == 0 {
+                return None;
+            }
+            if a == 0 {
+                return Some(0.0);
+            }
+            // Normalized Number coefficients have at most 17 digits. Scaling
+            // by 20 + digits(b) - digits(a) yields a 20- or 21-digit quotient,
+            // using at most 37 digits in the numerator (within i128). Integer
+            // division and the common truncation below keep exactly the same
+            // first 20 significant digits as the full BigInt calculation.
+            let places = 20 + b.unsigned_abs().ilog10() as i32 - a.unsigned_abs().ilog10() as i32;
+            (scale(a, places)?.checked_div(b)?, ae - be - places)
+        }
     };
     if coefficient == 0 {
         return Some(0.0);
@@ -87,8 +99,5 @@ pub(super) fn apply(op: Operation, a: f64, b: f64) -> Option<f64> {
         coefficient /= POWERS[drop as usize];
         exponent += drop as i32;
     }
-    // Keep a single correctly rounded decimal -> binary conversion. Multiplying
-    // a cast coefficient by powi(10) would round twice. Negative underflow must
-    // keep -0, unlike the exact-zero branch above.
-    Some(format!("{coefficient}e{exponent}").parse().unwrap())
+    Some(number::from_decimal(coefficient, exponent))
 }

@@ -66,6 +66,130 @@ mod tests {
         e.physics_command(actor, c, values).unwrap();
     }
 
+    fn stored_shape(e: &Engine) -> &(Option<String>, f64, f64) {
+        &e.physics.as_ref().unwrap().worlds[&e.sprites[1].scene].actors[&1].shape
+    }
+
+    #[test]
+    fn borrowed_shape_signatures_preserve_owned_tuple_comparisons_and_float_bits() {
+        let mut e = engine();
+        let sprite = &mut e.sprites[1];
+        let values = [
+            0.0,
+            -0.0,
+            1.0,
+            -2.0,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0xfff8_0000_0000_1234),
+            f64::from_bits(0x7ff0_0000_0000_0001),
+        ];
+        for style in [None, Some(""), Some("costume-中😀")] {
+            sprite.style = style.map(str::to_owned);
+            for scale in values {
+                sprite.scale = scale;
+                for size_x in values {
+                    sprite.size_x = size_x;
+                    for size_y in values {
+                        sprite.size_y = size_y;
+                        // Freeze the previous owned construction as the oracle.
+                        let expected = (
+                            sprite.style.clone(),
+                            sprite.scale * sprite.size_x,
+                            sprite.scale * sprite.size_y,
+                        );
+                        let next = signature(sprite);
+                        assert_eq!(
+                            next.0.map(str::as_ptr),
+                            style.map(|_| { sprite.style.as_ref().unwrap().as_ptr() })
+                        );
+                        let owned = owned_signature(next);
+                        assert_eq!(owned.0, expected.0);
+                        assert_eq!(owned.1.to_bits(), expected.1.to_bits());
+                        assert_eq!(owned.2.to_bits(), expected.2.to_bits());
+                        for old in [
+                            (style.map(str::to_owned), size_x, size_y),
+                            (Some("other-costume".into()), 0.0, -0.0),
+                            (None, f64::NAN, f64::INFINITY),
+                        ] {
+                            assert_eq!(signature_changed(&old, next), old != expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stable_body_signature_storage_survives_ticks_and_tracks_style_and_negative_scale() {
+        let mut e = engine();
+        command(&mut e, 1, Command::Gravity, [0.0; 3]);
+        let first = stored_shape(&e).0.as_ref().unwrap().as_ptr();
+        for _ in 0..4 {
+            e.step_physics(STEP);
+            assert_eq!(stored_shape(&e).0.as_ref().unwrap().as_ptr(), first);
+        }
+        e.sprites[1].style = Some("changed-physics-costume".into());
+        e.sprites[1].scale = -25.0;
+        e.sprites[1].size_x = 2.0;
+        e.sprites[1].size_y = -3.0;
+        e.step_physics(STEP);
+        let shape = stored_shape(&e);
+        assert_eq!(shape.0.as_deref(), Some("changed-physics-costume"));
+        assert_eq!(shape.1, -50.0);
+        assert_eq!(shape.2, 75.0);
+        assert_ne!(shape.0.as_ref().unwrap().as_ptr(), first);
+        assert_ne!(
+            shape.0.as_ref().unwrap().as_ptr(),
+            e.sprites[1].style.as_ref().unwrap().as_ptr()
+        );
+
+        e.sprites[1].size_x = 1.0;
+        e.sprites[1].size_y = 1.0;
+        e.sprites[1].scale = 0.0;
+        e.step_physics(STEP);
+        e.sprites[1].scale = -0.0;
+        e.step_physics(STEP);
+        // PartialEq treats signed zeros as equal: no rebuild/store on this tick.
+        assert_eq!(stored_shape(&e).1.to_bits(), 0.0f64.to_bits());
+        assert_eq!(stored_shape(&e).2.to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn soft_reenable_stores_current_signed_zero_even_when_signature_compares_equal() {
+        let mut e = engine();
+        e.sprites[1].rotation_type = 0;
+        e.sprites[1].scale = 0.0;
+        e.sprites[1].size_x = 1.0;
+        e.sprites[1].size_y = 1.0;
+        command(&mut e, 1, Command::Soft, [0.0; 3]);
+        e.synchronize_soft_physics_geometry();
+        let generation = e.physics_soft_snapshot(1).unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        let initial_style = stored_shape(&e).0.as_ref().unwrap().as_ptr();
+        e.sprites[1].visible = false;
+        e.synchronize_soft_physics_geometry();
+        e.sprites[1].scale = -0.0;
+        e.synchronize_soft_physics_geometry();
+        assert_eq!(stored_shape(&e).1.to_bits(), 0.0f64.to_bits());
+        assert_eq!(stored_shape(&e).0.as_ref().unwrap().as_ptr(), initial_style);
+        command(&mut e, 1, Command::Speed, [2.0, 0.0, 0.0]);
+        e.sprites[1].visible = true;
+        e.synchronize_soft_physics_geometry();
+        assert_eq!(stored_shape(&e).1.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(stored_shape(&e).2.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(
+            e.physics_soft_snapshot(1).unwrap()["generation"],
+            generation + 1
+        );
+        assert_eq!(e.physics_property(1, Property::Speed), 0.0);
+    }
+
     #[test]
     fn ordinary_projects_do_not_allocate_physics_and_restart_discards_world() {
         let mut e = engine();
@@ -1102,12 +1226,25 @@ fn geometry(engine: &Engine, actor: usize) -> SharedShape {
         (h * sy / 2.0).abs().max(0.001),
     )
 }
-fn signature(sprite: &Sprite) -> (Option<String>, f64, f64) {
+type Signature<'a> = (Option<&'a str>, f64, f64);
+
+// Comparing unchanged geometry borrows the style ID. Only a body creation or
+// actual rebuild needs its own copy; compute the scale products at the same
+// point as the original owned signature, including signed zero and NaN.
+fn signature(sprite: &Sprite) -> Signature<'_> {
     (
-        sprite.style.clone(),
+        sprite.style.as_deref(),
         sprite.scale * sprite.size_x,
         sprite.scale * sprite.size_y,
     )
+}
+
+fn signature_changed(previous: &(Option<String>, f64, f64), next: Signature<'_>) -> bool {
+    (previous.0.as_deref(), previous.1, previous.2) != next
+}
+
+fn owned_signature(next: Signature<'_>) -> (Option<String>, f64, f64) {
+    (next.0.map(str::to_owned), next.1, next.2)
 }
 impl Engine {
     pub(super) fn clone_legacy_physics_body(&mut self, source: usize, clone: usize) {
@@ -1232,7 +1369,7 @@ impl Engine {
                 forceable: true,
                 collidable: true,
                 rotate: false,
-                shape: signature(a),
+                shape: owned_signature(signature(a)),
                 forces: vec![],
                 strength: 2.5,
                 soft: soft::Lifecycle::default(),
@@ -1662,13 +1799,12 @@ impl Engine {
                     body.set_position(position, true);
                 }
                 let new_signature = signature(a);
+                let shape_changed = signature_changed(&b.shape, new_signature);
                 if !soft_geometry_supported(self, actor) {
                     b.particles = None;
                     w.colliders[b.collider].set_sensor(b.forceable && !b.collidable);
                 }
-                if b.soft
-                    .synchronize(body.is_enabled(), b.shape != new_signature)
-                {
+                if b.soft.synchronize(body.is_enabled(), shape_changed) {
                     // Official soft init creates a fresh particle group. Unlike
                     // a texture-mode switch it does not transfer old velocities.
                     // Do not claim this rigid fallback reproduces deformation.
@@ -1681,13 +1817,13 @@ impl Engine {
                         particles.transform(position);
                     }
                 }
-                if b.shape != new_signature {
+                if shape_changed {
                     w.colliders[b.collider].set_shape(geometry(self, actor));
                     // A rebuilt silhouette changes area and inertia even when
                     // its density is unchanged. Do not leave the old mass on
                     // the rigid body until an unrelated material command.
                     body.recompute_mass_properties_from_colliders(&w.colliders);
-                    b.shape = new_signature;
+                    b.shape = owned_signature(new_signature);
                 }
             }
             if !w.initialized {
@@ -1983,6 +2119,7 @@ impl Engine {
                 }
                 let sprite = &self.sprites[actor];
                 let next = signature(sprite);
+                let shape_changed = signature_changed(&state.shape, next);
                 let enabled =
                     sprite.alive && sprite.visible && (state.forceable || state.collidable);
                 let pose = Isometry::new(
@@ -1995,13 +2132,13 @@ impl Engine {
                 } else if let Some(particles) = &mut state.particles {
                     particles.transform(pose);
                 }
-                if state.soft.synchronize(enabled, state.shape != next) {
+                if state.soft.synchronize(enabled, shape_changed) {
                     world.colliders[state.collider].set_shape(geometry(self, actor));
                     let body = &mut world.bodies[state.handle];
                     body.recompute_mass_properties_from_colliders(&world.colliders);
                     body.set_linvel(Vector::zeros(), true);
                     body.set_angvel(0.0, true);
-                    state.shape = next;
+                    state.shape = owned_signature(next);
                     state.particles = None;
                 }
                 if enabled && state.particles.is_none() {

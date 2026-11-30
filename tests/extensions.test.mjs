@@ -112,17 +112,24 @@ test('late synchronous results cannot beat the timeout timer via microtasks',asy
   await wait(10);assert.deepEqual(s.drain(),[]);s.close();
 });
 
-test('timeout configuration is bounded and timers are cleared on finish/cancel/close',async()=>{
+test('timeout configuration is bounded and timers are cleared on finish/cancel/close',async t=>{
+  let now=0;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const clearTimer=t.mock.method(globalThis,'clearTimeout');
   assert.equal(new ExtensionRegistry().timeoutMs,1000);
   for(const timeoutMs of [0,60001,-1,1.5,NaN,Infinity,'10',null])assert.throws(()=>new ExtensionRegistry({timeoutMs}));
   for(const timeoutMs of [1,60000])assert.equal(new ExtensionRegistry({timeoutMs}).timeoutMs,timeoutMs);
   for(const action of ['finish','cancel','close']){
     let signal;
     const s=new ExtensionRegistry({timeoutMs:10}).register(v2,(_,context)=>{signal=context.signal;return action==='finish'?1:new Promise(()=>{});}).session();
-    s.update([{id:1,opcode:v2.opcode,arguments:[1]}]);await flush();
+    const clearedBefore=clearTimer.mock.callCount();
+    s.update([{id:1,opcode:v2.opcode,arguments:[1]}]);
     const call=s.calls.get(1),timer=call.timer;
+    assert.notEqual(timer,null);await flush();
     if(action==='cancel')s.update([]);if(action==='close')s.close();
-    await wait(25);assert.equal(timer===null||timer._destroyed,true);
+    assert.ok(clearTimer.mock.calls.slice(clearedBefore).some(call=>call.arguments[0]===timer));
+    now+=25;t.mock.timers.tick(25);await flush();
     if(action==='finish'){assert.equal(signal.aborted,false);assert.deepEqual(s.drain(),[{kind:'extension_result',id:1,value:1}]);}
     else{assert.equal(signal.aborted,true);assert.deepEqual(s.drain(),[]);}
     s.close();s.update([{id:2,opcode:v2.opcode,arguments:[1]}]);assert.equal(s.calls.size,0);

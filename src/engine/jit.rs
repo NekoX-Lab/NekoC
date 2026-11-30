@@ -37,6 +37,11 @@ const MAX_REGION_OPS: usize = 48;
 const TERMINAL_SAMPLE: u8 = 32;
 /// Upper bound on one native run, so the scheduler still samples its clock.
 const FUEL_SLICE: usize = 1 << 16;
+// Limit retained IR entities, not bytes: one bytecode op may expand into a deep
+// expression. Exceptional functions must not leave their peak scratch in a VM.
+const SCRATCH_INSTRUCTIONS: usize = 4096;
+const SCRATCH_VALUES: usize = 8192;
+const SCRATCH_BLOCKS: usize = 1024;
 
 #[derive(Default, serde::Serialize)]
 pub(super) struct Profile {
@@ -91,8 +96,33 @@ struct Region {
     written_locals: std::rc::Rc<[usize]>,
 }
 
+struct CompileScratch {
+    context: cranelift_codegen::Context,
+    frontend: FunctionBuilderContext,
+    small_before_codegen: bool,
+}
+
+impl CompileScratch {
+    fn new() -> Self {
+        Self {
+            context: cranelift_codegen::Context::new(),
+            frontend: FunctionBuilderContext::new(),
+            small_before_codegen: true,
+        }
+    }
+
+    fn within_retention_limits(&self) -> bool {
+        let dfg = &self.context.func.dfg;
+        dfg.num_insts() <= SCRATCH_INSTRUCTIONS
+            && dfg.num_values() <= SCRATCH_VALUES
+            && dfg.num_blocks() <= SCRATCH_BLOCKS
+    }
+}
+
 pub(super) struct Jit {
     module: JITModule,
+    // Lazily allocated, private to this module. Never referenced by native code.
+    scratch: Option<Box<CompileScratch>>,
     regions: Vec<Option<Region>>,
     hot: Vec<u16>,
     terminal_runs: Vec<u8>,
@@ -166,6 +196,7 @@ impl Jit {
         let module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
         Some(Box::new(Self {
             module,
+            scratch: None,
             regions: (0..ops).map(|_| None).collect(),
             hot: vec![0; ops],
             terminal_runs: vec![0; ops],
@@ -173,6 +204,31 @@ impl Jit {
             compiles_left: COMPILES_PER_FRAME,
             timing: timing::from_env(),
         }))
+    }
+
+    /// Only a successfully finalized, small frontend/backend workspace is
+    /// retained. A failed build may leave FunctionBuilderContext half-filled;
+    /// its clear method is private, so discard it together with Context. Keep
+    /// the module itself: previously returned native pointers still depend on it.
+    fn with_compile_scratch<T>(
+        &mut self,
+        build: impl FnOnce(&mut JITModule, &mut usize, &mut CompileScratch) -> Option<T>,
+    ) -> Option<T> {
+        let mut scratch = self
+            .scratch
+            .take()
+            .unwrap_or_else(|| Box::new(CompileScratch::new()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build(&mut self.module, &mut self.next_name, &mut scratch)
+        }))
+        .ok()
+        .flatten();
+        if result.is_some() && scratch.small_before_codegen && scratch.within_retention_limits() {
+            // Also restores this module's default calling convention.
+            self.module.clear_context(&mut scratch.context);
+            self.scratch = Some(scratch);
+        }
+        result
     }
 }
 
@@ -401,6 +457,13 @@ impl Engine {
         self.jit_yield = false;
         if self.output_limit_reached() {
             timing::count(timing.as_ref(), "entry/output-limit", pc, 1);
+            return None;
+        }
+        // Infallible numeric instructions omit per-op error helpers. Preserve
+        // the interpreter's handling/source of a diagnostic already pending
+        // before this region, including its decision to suppress a write.
+        if self.value_error.is_some() {
+            timing::count(timing.as_ref(), "entry/pending-error", pc, 1);
             return None;
         }
         let region = self.jit.as_ref()?.regions[pc].as_ref()?;
@@ -756,7 +819,11 @@ unsafe extern "C" fn h_list_length(c: *mut NativeContext, list: u64, pc: u64) ->
 
 /// Guards never raise errors: on missing scope or a non-number the original
 /// evaluator executes, preserving Cell types and the precise error semantics.
-unsafe extern "C" fn h_actor_is_number(c: *mut NativeContext, actor: u64, slot: u64) -> u64 {
+unsafe extern "C" fn h_actor_number_pointer(
+    c: *mut NativeContext,
+    actor: u64,
+    slot: u64,
+) -> *const f64 {
     let c = unsafe { &*c };
     let _timing = timing::span(c.timing.as_ref(), "guard/actor", slot as usize);
     let engine = unsafe { &*c.engine };
@@ -765,15 +832,18 @@ unsafe extern "C" fn h_actor_is_number(c: *mut NativeContext, actor: u64, slot: 
     } else {
         actor as usize
     };
-    let valid = engine
+    let number = engine
         .sprites
         .get(actor)
         .filter(|s| s.alive)
         .and_then(|s| s.variables.get(&(slot as usize)))
-        .is_some_and(|v| matches!(v, Cell::Number(_)));
+        .and_then(|v| match v {
+            Cell::Number(number) => Some(number as *const f64),
+            _ => None,
+        });
     timing::count(
         c.timing.as_ref(),
-        if valid {
+        if number.is_some() {
             "guard/actor-pass"
         } else {
             "guard/actor-fail"
@@ -781,7 +851,10 @@ unsafe extern "C" fn h_actor_is_number(c: *mut NativeContext, actor: u64, slot: 
         slot as usize,
         1,
     );
-    u64::from(valid)
+    // The generated guard loads through this pointer immediately, before any
+    // other helper can mutate storage. Only the copied f64 is retained, never
+    // a pointer into the actor map or a hardcoded Cell payload offset.
+    number.unwrap_or(std::ptr::null())
 }
 
 unsafe extern "C" fn h_actor_number(c: *mut NativeContext, actor: u64, slot: u64) -> f64 {
@@ -1091,9 +1164,21 @@ struct Gen<'a, 'b> {
     local_values: Value,
     none: i64,
     returns: &'a [usize],
+    /// Number values loaded by the current operation's successful actor guards.
+    /// No map pointer survives a helper; SSA values are discarded at effectful
+    /// calls, guard merges, and every bytecode boundary.
+    actor_numbers: Vec<((usize, usize), Value)>,
+    /// Slot tags proved None on the current operation's numeric fast path.
+    /// These facts share the guarded actor values' conservative lifetime.
+    unboxed_slots: Vec<(bool, usize)>,
 }
 
 impl Gen<'_, '_> {
+    fn invalidate_guards(&mut self) {
+        self.actor_numbers.clear();
+        self.unboxed_slots.clear();
+    }
+
     /// Constants, numeric variables and arithmetic only: evaluation has no side
     /// effects and cannot raise an error.
     fn strictly_numeric(&self, e: Expr) -> bool {
@@ -1156,6 +1241,19 @@ impl Gen<'_, '_> {
         ret: Option<types::Type>,
         args: &[Value],
     ) -> Option<Value> {
+        self.invalidate_guards();
+        self.call_actor_readonly(address, params, ret, args)
+    }
+
+    /// For helpers that cannot change actor variables or boxed slot tags.
+    /// Ordinary helper calls invalidate guarded facts before entering Rust.
+    fn call_actor_readonly(
+        &mut self,
+        address: usize,
+        params: &[types::Type],
+        ret: Option<types::Type>,
+        args: &[Value],
+    ) -> Option<Value> {
         let mut sig = Signature::new(self.conv);
         sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
         sig.returns.extend(ret.map(AbiParam::new));
@@ -1165,11 +1263,11 @@ impl Gen<'_, '_> {
         self.b.inst_results(call).first().copied()
     }
     fn call1(&mut self, address: usize, a: Value) -> Value {
-        self.call(address, &[types::F64], Some(types::F64), &[a])
+        self.call_actor_readonly(address, &[types::F64], Some(types::F64), &[a])
             .unwrap()
     }
     fn call2(&mut self, address: usize, a: Value, b: Value) -> Value {
-        self.call(
+        self.call_actor_readonly(
             address,
             &[types::F64, types::F64],
             Some(types::F64),
@@ -1405,9 +1503,16 @@ impl Gen<'_, '_> {
             Numeric::Global(s) => self.load(self.slots, s),
             Numeric::Local(s) => self.load(self.locals, s),
             Numeric::Actor(actor, slot) => {
+                if let Some(number) = self
+                    .actor_numbers
+                    .iter()
+                    .find_map(|&(key, number)| (key == (actor, slot)).then_some(number))
+                {
+                    return number;
+                }
                 let actor = self.b.ins().iconst(types::I64, actor as i64);
                 let slot = self.b.ins().iconst(types::I64, slot as i64);
-                self.call(
+                self.call_actor_readonly(
                     h_actor_number as *const () as usize,
                     &[types::I64, types::I64, types::I64],
                     Some(types::F64),
@@ -1426,6 +1531,27 @@ impl Gen<'_, '_> {
                 let b = self.numeric_value(b);
                 self.call2(h_k4_add as *const () as usize, a, b)
             }
+        }
+    }
+
+    /// Called only after the numeric tree's type/parameter guards passed.
+    /// Arithmetic helpers cannot set value_error. Actor guards copy a verified
+    /// Number; unguarded reads and expression helpers retain error checks.
+    fn numeric_infallible(&self, value: Numeric) -> bool {
+        match value {
+            Numeric::Constant(_)
+            | Numeric::Global(_)
+            | Numeric::Local(_)
+            | Numeric::Parameter(_) => true,
+            Numeric::Expr(pc) => self.strictly_numeric(Expr { end: pc as u32 + 1 }),
+            Numeric::Actor(actor, slot) => self
+                .actor_numbers
+                .iter()
+                .any(|&(key, _)| key == (actor, slot)),
+            Numeric::Add(a, b) | Numeric::Arithmetic(a, b, _) => [a, b].into_iter().all(|i| {
+                self.numeric(i, &mut Vec::new())
+                    .is_some_and(|value| self.numeric_infallible(value))
+            }),
         }
     }
 
@@ -1505,10 +1631,15 @@ impl Gen<'_, '_> {
         output.pop().unwrap()
     }
 
-    /// Branches to `slow` unless every listed variable is unboxed.
-    fn check_unboxed(&mut self, guards: &[Guard], slow: Block) {
+    /// Branches to `slow` unless every listed variable is unboxed. Repeated
+    /// operands (and a change's destination also used as an input) need only
+    /// one guard: no expression runs until all guards have passed.
+    fn check_unboxed(&mut self, guards: &mut Vec<Guard>, slow: Block) {
+        self.invalidate_guards();
+        guards.sort_unstable();
+        guards.dedup();
         let stride = std::mem::size_of::<Option<Cell>>();
-        for &guard in guards {
+        for &guard in guards.iter() {
             let (local, slot) = match guard {
                 Guard::Slot(local, slot) => (local, slot),
                 Guard::Parameter(slot) => {
@@ -1520,19 +1651,24 @@ impl Gen<'_, '_> {
                     continue;
                 }
                 Guard::Actor(actor, slot) => {
-                    let actor = self.b.ins().iconst(types::I64, actor as i64);
-                    let slot = self.b.ins().iconst(types::I64, slot as i64);
-                    let valid = self
-                        .call(
-                            h_actor_is_number as *const () as usize,
+                    let actor_arg = self.b.ins().iconst(types::I64, actor as i64);
+                    let slot_arg = self.b.ins().iconst(types::I64, slot as i64);
+                    let pointer = self
+                        .call_actor_readonly(
+                            h_actor_number_pointer as *const () as usize,
                             &[types::I64, types::I64, types::I64],
                             Some(types::I64),
-                            &[self.ctx, actor, slot],
+                            &[self.ctx, actor_arg, slot_arg],
                         )
                         .unwrap();
                     let next = self.b.create_block();
-                    self.b.ins().brif(valid, next, &[], slow, &[]);
+                    self.b.ins().brif(pointer, next, &[], slow, &[]);
                     self.b.switch_to_block(next);
+                    let number = self
+                        .b
+                        .ins()
+                        .load(types::F64, MemFlags::trusted(), pointer, 0);
+                    self.actor_numbers.push(((actor, slot), number));
                     continue;
                 }
             };
@@ -1549,6 +1685,7 @@ impl Gen<'_, '_> {
             let next = self.b.create_block();
             self.b.ins().brif(unboxed, next, &[], slow, &[]);
             self.b.switch_to_block(next);
+            self.unboxed_slots.push((local, slot));
         }
     }
 
@@ -1558,21 +1695,20 @@ impl Gen<'_, '_> {
         if !self.truth_tree(i, &mut guards) {
             self.numeric(i, &mut guards);
         }
-        guards.sort_unstable();
-        guards.dedup();
         if guards.is_empty() {
             return fast(self);
         }
         let slow = self.b.create_block();
         let merge = self.b.create_block();
         let result = self.b.append_block_param(merge, types::F64);
-        self.check_unboxed(&guards, slow);
+        self.check_unboxed(&mut guards, slow);
         let v = fast(self);
         self.b.ins().jump(merge, &[v.into()]);
         self.b.switch_to_block(slow);
         let v = self.node_call(pc);
         self.b.ins().jump(merge, &[v.into()]);
         self.b.switch_to_block(merge);
+        self.invalidate_guards();
         result
     }
 
@@ -1647,7 +1783,7 @@ impl Gen<'_, '_> {
                 // Compiled code lives as long as the process-owned module.
                 let op: &'static Unary = Box::leak(Box::new(other));
                 let at = self.b.ins().iconst(types::I64, op as *const Unary as i64);
-                self.call(
+                self.call_actor_readonly(
                     h_unary as *const () as usize,
                     &[types::I64, types::F64],
                     Some(types::F64),
@@ -1674,6 +1810,12 @@ impl Gen<'_, '_> {
 
     /// Slots this region can box through SetValue need their value dropped on write.
     fn clear_boxed(&mut self, helper: usize, local: bool, slot: usize) {
+        // A numeric self-write often already guarded this destination. Nothing
+        // since that guard may have boxed it: effectful calls and merges clear
+        // the facts, while pure arithmetic and the numeric store preserve None.
+        if self.unboxed_slots.contains(&(local, slot)) {
+            return;
+        }
         let drop_value = self.b.create_block();
         let done = self.b.create_block();
         let stride = std::mem::size_of::<Option<Cell>>();
@@ -1803,12 +1945,14 @@ impl Gen<'_, '_> {
         };
         let mut guards = vec![Guard::Slot(local, slot)];
         if let Some(value) = self.numeric(value, &mut guards) {
-            self.check_unboxed(&guards, slow);
+            self.check_unboxed(&mut guards, slow);
             // K4 evaluates the increment before reading the previous value.
             let delta = self.numeric_value(value);
             // A throwing input aborts change_variable before its write, just
             // as it aborts set_variable (official LmbJ/compile_domain_functions).
-            self.check_error(pc, remaining);
+            if !self.numeric_infallible(value) {
+                self.check_error(pc, remaining);
+            }
             let base = if local { self.locals } else { self.slots };
             let old = self.load(base, slot);
             let number = if decrease {
@@ -1817,7 +1961,7 @@ impl Gen<'_, '_> {
                 self.call2(h_k4_add as *const () as usize, old, delta)
             };
             self.store(base, slot, number);
-            self.check_error(pc, remaining);
+            // Decimal arithmetic and a numeric store cannot raise a VM error.
             self.b.ins().jump(blocks[&(pc + 1)], &[]);
         } else {
             self.b.ins().jump(slow, &[]);
@@ -1840,7 +1984,7 @@ impl Gen<'_, '_> {
         let slow = self.b.create_block();
         let mut guards = Vec::new();
         if let Some(value) = self.numeric(value, &mut guards) {
-            self.check_unboxed(&guards, slow);
+            self.check_unboxed(&mut guards, slow);
             let number = self.numeric_value(value);
             let list = self.b.ins().iconst(types::I64, list_key(list) as i64);
             self.call(
@@ -1913,7 +2057,7 @@ impl Gen<'_, '_> {
         let slow = self.b.create_block();
         let mut guards = Vec::new();
         if let Some(value) = self.numeric(v, &mut guards) {
-            self.check_unboxed(&guards, slow);
+            self.check_unboxed(&mut guards, slow);
             let at = self.expr(at.end as usize - 1);
             let number = self.numeric_value(value);
             let list = self.b.ins().iconst(types::I64, list as i64);
@@ -1974,11 +2118,14 @@ impl Gen<'_, '_> {
         let slow = self.b.create_block();
         let mut guards = Vec::new();
         if let Some(value) = self.numeric(v, &mut guards) {
-            self.check_unboxed(&guards, slow);
+            self.check_unboxed(&mut guards, slow);
             let number = self.numeric_value(value);
-            self.check_error(pc, remaining);
+            if !self.numeric_infallible(value) {
+                self.check_error(pc, remaining);
+            }
             self.assign_number(target, number);
-            self.check_error(pc, remaining);
+            // Dropping the old Cell cannot set value_error. The input has
+            // already been checked before this write, including on K4.
             self.b.ins().jump(next, &[]);
         } else {
             self.b.ins().jump(slow, &[]);
@@ -1996,6 +2143,7 @@ impl Gen<'_, '_> {
         blocks: &BTreeMap<usize, Block>,
         remaining: i64,
     ) {
+        self.invalidate_guards();
         if reentrant {
             let helper = match op {
                 Op::Call(..) => h_call as *const () as usize,
@@ -2107,10 +2255,12 @@ impl Gen<'_, '_> {
                 let slow = self.b.create_block();
                 let mut guards = vec![Guard::Actor(usize::MAX, slot)];
                 if let Some(value) = self.numeric(v, &mut guards) {
-                    self.check_unboxed(&guards, slow);
+                    self.check_unboxed(&mut guards, slow);
                     // Evaluate the delta first, including any throwing input.
                     let delta = self.numeric_value(value);
-                    self.check_error(pc, remaining);
+                    if !self.numeric_infallible(value) {
+                        self.check_error(pc, remaining);
+                    }
                     let previous = self.numeric_value(Numeric::Actor(usize::MAX, slot));
                     let number = self.call2(
                         if decrease {
@@ -2141,9 +2291,11 @@ impl Gen<'_, '_> {
                 let slow = self.b.create_block();
                 let mut guards = Vec::new();
                 if let Some(value) = self.numeric(v, &mut guards) {
-                    self.check_unboxed(&guards, slow);
+                    self.check_unboxed(&mut guards, slow);
                     let number = self.numeric_value(value);
-                    if self.engine.program.semantics == RuntimeSemantics::Kitten4 {
+                    if self.engine.program.semantics == RuntimeSemantics::Kitten4
+                        && !self.numeric_infallible(value)
+                    {
                         self.check_error(pc, remaining);
                     }
                     let slot = self.b.ins().iconst(types::I64, slot as i64);
@@ -2259,6 +2411,13 @@ fn is_straight(op: Op) -> bool {
     )
 }
 
+struct RegionData {
+    entries: Vec<(usize, bool)>,
+    written_slots: Vec<usize>,
+    written_locals: Vec<usize>,
+}
+
+#[cfg(test)]
 struct BuiltRegion {
     context: cranelift_codegen::Context,
     entries: Vec<(usize, bool)>,
@@ -2268,9 +2427,33 @@ struct BuiltRegion {
 
 // Keep IR generation independent of executable memory so other backends can be
 // checked on the CI host without ever executing foreign machine code.
+#[cfg(test)]
 fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRegion> {
-    let ops = &engine.program.ops;
+    let mut context = cranelift_codegen::Context::new();
+    let mut frontend = FunctionBuilderContext::new();
     let analysis = analysis::Analysis::new(engine);
+    let RegionData {
+        entries,
+        written_slots,
+        written_locals,
+    } = build_region_into(engine, entry, conv, &mut context, &mut frontend, &analysis)?;
+    Some(BuiltRegion {
+        context,
+        entries,
+        written_slots,
+        written_locals,
+    })
+}
+
+fn build_region_into(
+    engine: &Engine,
+    entry: usize,
+    conv: CallConv,
+    context: &mut cranelift_codegen::Context,
+    frontend: &mut FunctionBuilderContext,
+    analysis: &analysis::Analysis<'_>,
+) -> Option<RegionData> {
+    let ops = &engine.program.ops;
     if !analysis.classify(entry).supported {
         return None;
     }
@@ -2339,16 +2522,14 @@ fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRe
     let chunk_lengths = analysis.chunk_lengths(&region, &leaders);
     let returns: Vec<usize> = returns.into_iter().take(16).collect();
     let none = i64::from(none_tag()?);
-    let mut signature = Signature::new(conv);
+    let signature = &mut context.func.signature;
+    signature.clear(conv);
     signature.params.push(AbiParam::new(types::I64));
     signature.params.push(AbiParam::new(types::I64));
     signature.returns.push(AbiParam::new(types::I64));
-    let mut context = cranelift_codegen::Context::new();
-    context.func.signature = signature;
-    let mut scope = FunctionBuilderContext::new();
     let entries;
     {
-        let mut b = FunctionBuilder::new(&mut context.func, &mut scope);
+        let mut b = FunctionBuilder::new(&mut context.func, frontend);
         let start = b.create_block();
         b.append_block_params_for_function_params(start);
         b.switch_to_block(start);
@@ -2393,6 +2574,8 @@ fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRe
             local_values,
             none,
             returns: &returns,
+            actor_numbers: Vec::new(),
+            unboxed_slots: Vec::new(),
         };
         for &pc in &region {
             g.b.switch_to_block(blocks[&pc]);
@@ -2426,8 +2609,7 @@ fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRe
         b.seal_all_blocks();
         b.finalize();
     }
-    Some(BuiltRegion {
-        context,
+    Some(RegionData {
         entries,
         written_slots: written_slots.difference(&boxed_slots).copied().collect(),
         written_locals: written_locals.difference(&boxed_locals).copied().collect(),
@@ -2435,37 +2617,51 @@ fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRe
 }
 
 fn compile(jit: &mut Jit, engine: &Engine, entry: usize) -> Option<(Region, Vec<(usize, bool)>)> {
-    let BuiltRegion {
-        mut context,
-        entries,
-        written_slots,
-        written_locals,
-    } = build_region(engine, entry, jit.module.isa().default_call_conv())?;
-    let name = format!("region{}", jit.next_name);
-    jit.next_name += 1;
-    let module = &mut jit.module;
-    let id = module
-        .declare_function(&name, Linkage::Local, &context.func.signature)
-        .ok()?;
-    // A backend panic must only cost this region its native code, not the VM.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        module.define_function(id, &mut context).map_err(|_| ())
-    }))
-    .ok()?
-    .ok()?;
-    module.clear_context(&mut context);
-    module.finalize_definitions().ok()?;
-    let code = module.get_finalized_function(id);
-    // SAFETY: `code` was just generated with exactly this signature.
-    let code: Entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
-    Some((
-        Region {
-            code,
-            written_slots: written_slots.into(),
-            written_locals: written_locals.into(),
-        },
-        entries,
-    ))
+    let analysis = analysis::Analysis::new(engine);
+    // An unsupported hot pc has not touched compiler state. Keep a warm
+    // workspace, or avoid allocating the first one, rather than treating this
+    // ordinary rejection as an interrupted frontend/backend build.
+    if !analysis.classify(entry).supported {
+        return None;
+    }
+    // A frontend/backend panic must only cost this region its native code, not
+    // leave a partially filled workspace for the next hot region.
+    jit.with_compile_scratch(|module, next_name, scratch| {
+        let RegionData {
+            entries,
+            written_slots,
+            written_locals,
+        } = build_region_into(
+            engine,
+            entry,
+            module.isa().default_call_conv(),
+            &mut scratch.context,
+            &mut scratch.frontend,
+            &analysis,
+        )?;
+        // Record both sides of codegen: legalization can grow the function,
+        // while optimization must not hide a large frontend peak.
+        scratch.small_before_codegen = scratch.within_retention_limits();
+        let name = format!("region{next_name}");
+        *next_name += 1;
+        let context = &mut scratch.context;
+        let id = module
+            .declare_function(&name, Linkage::Local, &context.func.signature)
+            .ok()?;
+        module.define_function(id, context).ok()?;
+        module.finalize_definitions().ok()?;
+        let code = module.get_finalized_function(id);
+        // SAFETY: `code` was just generated with exactly this signature.
+        let code: Entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
+        Some((
+            Region {
+                code,
+                written_slots: written_slots.into(),
+                written_locals: written_locals.into(),
+            },
+            entries,
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -2863,6 +3059,8 @@ mod tests {
             local_values: a,
             none: 0,
             returns: &[],
+            actor_numbers: Vec::new(),
+            unboxed_slots: Vec::new(),
         };
         let result = match kind {
             0 => {

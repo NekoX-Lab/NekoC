@@ -11,6 +11,11 @@ import { createHash } from 'node:crypto';
 // never relabel the historical capture as a rerun. The second fingerprint adds
 // only r4-memory's reviewed cache budget and transient frame-view lifetime.
 // Its pixels and resource disposal are exercised by r3-render and r4-memory.
+// The third uses linear command merging, skips unused uploads, and removes
+// temporary packing/picking arrays and repeated context-limit queries. The
+// ordering, allocation, asset-upload and K4 pen tests compare submitted data,
+// Canvas operations and final uploaded pixels against frozen implementations.
+// Historical browser captures stay unchanged.
 export function assertApprovedK4Renderer(source) {
   const text = source.replaceAll('\r\n', '\n');
   assert.equal((text.match(/const PEN_FRAGMENT = `/g) || []).length, 1);
@@ -20,7 +25,8 @@ export function assertApprovedK4Renderer(source) {
   assert.ok([
     'bfca14d04a8f9033940c9e10cc9d44481daca3621e43f3cfbc5bb79d996ae636',
     '3ab8ddf564412dc2177512cdf22d06153a564995bacecc7bf499a60f6f698b1c',
-  ].includes(digest), 'Renderer changed outside the approved mainline/memory versions and KN pen shader');
+    'c496e0fb13f4e4b8f7c3504dfa1e2570b920dc411cdcfdd755362e137f4efd73',
+  ].includes(digest), 'Renderer changed outside the approved mainline/memory/ordering versions and KN pen shader');
 }
 
 export async function mainlineK4Renderer() {

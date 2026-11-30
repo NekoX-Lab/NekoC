@@ -158,18 +158,26 @@ impl Engine {
         value
     }
 
+    #[inline]
     pub(super) fn locate_value_error(&mut self, i: usize, actor: usize) {
         self.locate_reporter_error(false, i, actor);
     }
 
+    #[inline]
     pub(super) fn locate_expression_error(&mut self, pc: usize, actor: usize) {
         self.locate_reporter_error(true, pc, actor);
     }
 
+    #[inline]
     fn locate_reporter_error(&mut self, numeric: bool, i: usize, actor: usize) {
-        if self.value_error.is_none() {
-            return;
+        if self.value_error.is_some() {
+            self.locate_reporter_error_present(numeric, i, actor);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn locate_reporter_error_present(&mut self, numeric: bool, i: usize, actor: usize) {
         let sources = if numeric {
             &self.program.expression_sources
         } else {
@@ -256,6 +264,100 @@ impl Compiler {
 #[cfg(test)]
 mod tests {
     use super::{Diagnostic, collect};
+
+    fn reporter_engine() -> (super::Engine, usize) {
+        let document = crate::studio::document::Document::blank();
+        let program = crate::engine::Program::compile(document.value()).unwrap();
+        let engine = super::Engine::new(program);
+        let actor = engine
+            .sprites
+            .iter()
+            .position(|sprite| !sprite.stage)
+            .unwrap();
+        (engine, actor)
+    }
+
+    #[test]
+    fn absent_reporter_error_skips_sources_and_actor_state() {
+        let (mut engine, _) = reporter_engine();
+        // A populated source entry would lead to the error and actor lookups if
+        // the disabled gate ever entered its metadata-producing worker.
+        engine
+            .program
+            .value_sources
+            .insert(usize::MAX, "value".into());
+        engine
+            .program
+            .expression_sources
+            .insert(usize::MAX, "numeric".into());
+        engine.locate_value_error(usize::MAX, usize::MAX);
+        engine.locate_expression_error(usize::MAX, usize::MAX);
+        assert!(engine.value_error.is_none());
+    }
+
+    #[test]
+    fn missing_reporter_source_preserves_unlocated_error_without_reading_actor() {
+        let (mut engine, actor) = reporter_engine();
+        engine.program.value_sources.clear();
+        engine.program.expression_sources.clear();
+        engine
+            .program
+            .expression_sources
+            .insert(7, "numeric".into());
+        engine.value_error = Some(Diagnostic::from("unmapped failure"));
+        // The numeric map must not supply a value reporter's location. Both
+        // missing-source paths leave the actor untouched, even on an error.
+        engine.locate_value_error(7, usize::MAX);
+        engine.locate_expression_error(8, usize::MAX);
+        let error = engine.value_error.as_ref().unwrap();
+        assert!(error.location.is_none());
+        assert_eq!(error.to_string(), "unmapped failure");
+
+        engine.locate_expression_error(7, actor);
+        assert_eq!(
+            engine
+                .value_error
+                .as_ref()
+                .unwrap()
+                .location
+                .as_ref()
+                .unwrap()
+                .block,
+            "numeric"
+        );
+    }
+
+    #[test]
+    fn reporter_gate_preserves_first_location_and_locates_replacement_errors() {
+        let (mut engine, actor) = reporter_engine();
+        engine.sprites[actor].name = "Cat clone".into();
+        engine.sprites[actor].id = "cat-1".into();
+        engine.program.value_sources.insert(7, "inner".into());
+        engine.program.expression_sources.insert(7, "outer".into());
+        for (block, source) in [("inner", "lib.ts:7:9"), ("outer", "caller.ts:3:1")] {
+            engine.program.error_locations.insert(
+                block.into(),
+                super::Location {
+                    owner: "template owner".into(),
+                    source: Some(source.into()),
+                },
+            );
+        }
+        engine.value_error = Some(Diagnostic::from("inner failure"));
+        engine.locate_value_error(7, actor);
+        engine.locate_expression_error(7, actor);
+        assert_eq!(
+            engine.value_error.as_ref().unwrap().to_string(),
+            "inner failure [actor Cat clone (cat-1), lib.ts:7:9] at block inner"
+        );
+
+        engine.value_error = Some(Diagnostic::from("replacement failure"));
+        engine.locate_expression_error(7, actor);
+        assert_eq!(
+            engine.value_error.as_ref().unwrap().to_string(),
+            "replacement failure [actor Cat clone (cat-1), caller.ts:3:1] at block outer"
+        );
+    }
 
     fn describe(
         error: &str,

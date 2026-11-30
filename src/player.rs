@@ -273,6 +273,9 @@ pub struct Player {
     engine: Engine,
     ready: Value,
     repro: Option<ReproSession>,
+    /// Previous padded JSON + prefix size, with the original 1 KiB minimum.
+    /// This is only an allocation hint; no frame values are cached.
+    frame_header_bytes: usize,
 }
 
 #[derive(Default)]
@@ -396,6 +399,7 @@ impl Player {
             engine,
             ready,
             repro: repro.map(|_| ReproSession::default()),
+            frame_header_bytes: 1024,
         })
     }
 
@@ -446,7 +450,12 @@ impl Player {
     /// 应用输入、推进一帧，返回编码好的帧（格式见 [`decode_frame`]）。
     pub fn frame(&mut self, input: &FrameInput) -> Result<Vec<u8>> {
         let frame = self.step(input)?;
-        let bytes = crate::engine::encode_frame(&frame)?;
+        let (bytes, header_bytes) =
+            crate::engine::encode_frame_with_header_hint(&frame, self.frame_header_bytes)?;
+        // Use the latest size instead of retaining a high-water mark after a
+        // large log/monitor/clone frame. Keep the original allocation size for
+        // small headers; shrinking below it cannot avoid any old growth.
+        self.frame_header_bytes = header_bytes.max(1024);
         self.recycle(frame);
         Ok(bytes)
     }
@@ -929,6 +938,55 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(Value, Vec<f32>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_header_hint_tracks_growth_shrink_and_restart_without_caching_wire_values() {
+        let mut project = crate::studio::document::Document::blank().value().clone();
+        let text = "header-growth".repeat(1024);
+        project["actors"]["actorsDict"]["nekoc-default-actor"]["nekoBlockJsonList"] = json!([{
+            "type":"on_running_group_activated", "next":{
+                "type":"console_log", "inputs":{"console_log":{
+                    "type":"text", "fields":{"TEXT":text}
+                }}
+            }
+        }]);
+        let mut player = Player::load(Handshake::new(project.clone().into())).unwrap();
+        let mut reference = Player::load(Handshake::new(project.into())).unwrap();
+        for p in [&mut player, &mut reference] {
+            p.engine_mut().use_virtual_clock();
+        }
+        let input = FrameInput::default();
+        let mut sizes = Vec::new();
+        for i in 0..4 {
+            if i == 2 {
+                player.engine_mut().start();
+                reference.engine_mut().start();
+            }
+            let bytes = player.frame(&input).unwrap();
+            let frame = reference.step(&input).unwrap();
+            let expected = crate::engine::encode_frame(&frame).unwrap();
+            reference.recycle(frame);
+            let (mut actual_meta, actual_lines) = decode_frame(&bytes).unwrap();
+            let (mut expected_meta, expected_lines) = decode_frame(&expected).unwrap();
+            actual_meta.as_object_mut().unwrap().remove("execute_us");
+            expected_meta.as_object_mut().unwrap().remove("execute_us");
+            assert_eq!(actual_meta, expected_meta);
+            assert_eq!(
+                actual_lines.iter().map(|n| n.to_bits()).collect::<Vec<_>>(),
+                expected_lines
+                    .iter()
+                    .map(|n| n.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            let header = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize + 4;
+            assert_eq!(player.frame_header_bytes, header.max(1024));
+            sizes.push(header);
+        }
+        assert!(sizes[0] > 1024);
+        assert!(sizes[1] < sizes[0]);
+        assert!(sizes[2] > sizes[1]);
+        assert!(sizes[3] < sizes[2]);
+    }
 
     #[test]
     fn playback_budget_is_bounded_and_editor_default_is_preserved() {

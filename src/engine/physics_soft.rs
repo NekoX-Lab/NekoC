@@ -5,6 +5,7 @@
 use rapier2d_f64::prelude::*;
 
 const STRIDE: f64 = 1.8;
+const STRIDE_SQUARED: f64 = STRIDE * STRIDE;
 const RADIUS: f64 = 1.2;
 
 /// Rest topology is generated from the decoded costume, never oracle points.
@@ -186,7 +187,14 @@ impl Particles {
             for a in 0..self.points.len() {
                 for b in 0..a {
                     let delta = self.points[a] - self.points[b];
-                    let distance = delta.norm();
+                    let squared = delta.norm_squared();
+                    // sqrt(STRIDE_SQUARED) rounds to STRIDE in binary64, so
+                    // monotonic sqrt cannot satisfy the strict upper bound
+                    // for rejected pairs. NaN keeps the original sqrt path.
+                    if squared >= STRIDE_SQUARED {
+                        continue;
+                    }
+                    let distance = squared.sqrt();
                     if distance > 1e-9 && distance < STRIDE {
                         let correction = delta * ((STRIDE - distance) * 0.25 / distance);
                         self.points[a] += correction;
@@ -240,6 +248,10 @@ impl Particles {
         serde_json::json!({"points": self.points.iter().map(|p| [p.x*10.0,p.y*10.0]).collect::<Vec<_>>(), "velocities": self.velocities.iter().map(|p| [p.x*10.0,p.y*10.0]).collect::<Vec<_>>(), "triangles": self.triangles.len(), "radius": RADIUS, "stride": STRIDE, "substeps": 4})
     }
 }
+
+#[cfg(test)]
+#[path = "physics_soft_pair_tests.rs"]
+mod pair_tests;
 
 #[derive(Default)]
 pub(super) struct Lifecycle {

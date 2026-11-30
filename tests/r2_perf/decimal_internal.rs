@@ -92,11 +92,50 @@ fn r2_perf_decimal_fixed_seed_inputs_and_cancellation_match_original_bits() {
     for _ in 0..4096 {
         let a = f64::from_bits(next());
         let b = f64::from_bits(next());
-        for op in [Operation::Add, Operation::Sub, Operation::Mul] {
+        for op in [
+            Operation::Add,
+            Operation::Sub,
+            Operation::Mul,
+            Operation::Div,
+        ] {
             assert_same(op, a, b);
             // Same/adjacent exponents exercise compact add/sub and cancellation.
             assert_same(op, a, f64::from_bits(a.to_bits() ^ 1));
             assert_same(op, a, -a);
+        }
+    }
+}
+
+#[test]
+fn compact_fractional_results_match_bigint_with_one_binary_rounding() {
+    let mut state = 0x71af_b958_30d6_c42eu64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..2048 {
+        let mut operand = || {
+            let bits = next();
+            let coefficient = (bits % 9_999_999_999_999_999) as i64;
+            let coefficient = if bits & 1 == 0 {
+                coefficient
+            } else {
+                -coefficient
+            };
+            let exponent = (next() % 9) as i32 - 4;
+            format!("{coefficient}e{exponent}").parse::<f64>().unwrap()
+        };
+        let a = operand();
+        let b = operand();
+        for op in [
+            Operation::Add,
+            Operation::Sub,
+            Operation::Mul,
+            Operation::Div,
+        ] {
+            assert_same(op, a, b);
         }
     }
 }
@@ -121,7 +160,12 @@ fn r2_perf_decimal_scaled_coefficients_preserve_truncation_and_fallback() {
                 f64::from_bits(1),
                 1e308,
             ] {
-                for op in [Operation::Add, Operation::Sub, Operation::Mul] {
+                for op in [
+                    Operation::Add,
+                    Operation::Sub,
+                    Operation::Mul,
+                    Operation::Div,
+                ] {
                     assert_same(op, a, b);
                     assert_same(op, b, a);
                 }
@@ -150,10 +194,38 @@ fn r2_perf_decimal_compact_path_declines_overflow_without_early_rounding() {
         (Operation::Sub, f64::MAX, f64::from_bits(1)),
         // The power fits i128, but the aligned coefficient does not.
         (Operation::Add, 1.8e38, 1.0),
-        (Operation::Div, 0.3, 0.1),
     ] {
         assert!(compact::apply(op, a, b).is_none());
         assert_same(op, a, b);
+    }
+}
+
+#[test]
+fn compact_division_preserves_decimal_quotients_and_signed_underflow() {
+    for (a, b) in [
+        (0.3, 0.1),
+        (1.0, 3.0),
+        (3.0, 1.0),
+        (-0.0, 3.0),
+        (1e308, 1e-308),
+        (f64::MIN_POSITIVE, f64::MAX),
+        (-f64::from_bits(1), 3.0),
+        (9.999999999999998, 1.0000000000000002),
+        (1.0000000000000002, 9.999999999999998),
+        (9_999_999_999_999_998.0, 1.0000000000000002),
+    ] {
+        let actual = compact::apply(Operation::Div, a, b).expect("bounded division");
+        assert_eq!(actual.to_bits(), reference(Operation::Div, a, b).to_bits());
+    }
+    assert_eq!(compact::apply(Operation::Div, 0.3, 0.1), Some(3.0));
+    assert_eq!(
+        compact::apply(Operation::Div, -f64::from_bits(1), 3.0)
+            .unwrap()
+            .to_bits(),
+        (-0.0f64).to_bits()
+    );
+    for zero in [0.0, -0.0] {
+        assert!(compact::apply(Operation::Div, 1.0, zero).is_none());
     }
 }
 
