@@ -11,6 +11,8 @@ pub mod cloud_ui;
 mod collision_geometry;
 #[cfg(test)]
 mod contains_tests;
+#[cfg(test)]
+mod disposal_batch_tests;
 mod error_location;
 mod extensions;
 mod input;
@@ -61,9 +63,14 @@ mod text_index_tests;
 #[cfg(test)]
 mod trace_tests;
 pub use kn_panel::{GlobalAnimationRequest, PanelNotice};
+#[cfg(test)]
+mod clone_cleanup_tests;
 mod clone_index;
+#[cfg(test)]
+mod clone_instance_tests;
 mod parameter_pool;
 mod physics;
+mod prime;
 mod role_camp;
 mod slot_map;
 mod sprite_copy;
@@ -214,6 +221,13 @@ fn is_prime(v: f64) -> bool {
     }
     if n.is_multiple_of(2) {
         return false;
+    }
+    if n > prime::TRIAL_DIVISION_LIMIT {
+        // Reject this common composite before entering the full MR helper.
+        if n.is_multiple_of(3) {
+            return false;
+        }
+        return prime::is_prime(n);
     }
     let mut d = 3;
     while d * d <= n {
@@ -622,6 +636,53 @@ pub struct Sprite {
     fill_color: Option<[f32; 4]>,
     #[serde(skip)]
     fill_path: Option<Vec<[f64; 2]>>,
+}
+
+impl Sprite {
+    // This unpublished base is completed by clone_sprite before slot insertion.
+    // Retain live styles/camp/text; omit only the three owned copies it resets.
+    fn clone_for_instance_base(&self) -> Self {
+        Self {
+            id: String::new(),
+            name: self.name.clone(),
+            style: self.style.clone(),
+            x: self.x,
+            y: self.y,
+            direction: self.direction,
+            scale: self.scale,
+            visible: self.visible,
+            opacity: self.opacity,
+            effects: self.effects,
+            k4_twist_enabled: self.k4_twist_enabled,
+            size_x: self.size_x,
+            size_y: self.size_y,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+            rotation_type: self.rotation_type,
+            dialog: self.dialog.clone(),
+            draggable: self.draggable,
+            text: self.text.clone(),
+            soft_mesh: self.soft_mesh.clone(),
+            styles: self.styles.clone(),
+            camp: self.camp.clone(),
+            text_style: self.text_style,
+            text_scale: self.text_scale,
+            origin: self.origin,
+            clone_index: self.clone_index,
+            empty_code: self.empty_code,
+            alive: self.alive,
+            variables: slot_map::SlotMap::new(),
+            scene: self.scene,
+            stage: self.stage,
+            pen: self.pen,
+            pen_listeners: self.pen_listeners,
+            color: self.color,
+            hsv: self.hsv,
+            size: self.size,
+            fill_color: self.fill_color,
+            fill_path: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -5465,6 +5526,28 @@ pub struct Engine {
     input_targets: BTreeMap<String, String>,
     input_clicks: BTreeSet<String>,
 }
+// Own the original disposal buffer and compact records into its consumed prefix.
+// This guard holds the exclusive Engine borrow until painter order is flushed.
+struct DisposalOrderBatch<'a> {
+    engine: &'a mut Engine,
+    pending: Vec<usize>,
+    recorded: usize,
+}
+
+impl Drop for DisposalOrderBatch<'_> {
+    fn drop(&mut self) {
+        if self.recorded == 0 {
+            return;
+        }
+        self.pending.truncate(self.recorded);
+        self.pending.sort_unstable();
+        let removed = &self.pending;
+        self.engine
+            .order
+            .retain(|index| removed.binary_search(index).is_err());
+    }
+}
+
 impl Engine {
     /// Opt-in instruction tracing. Disable native batching so source boundaries
     /// remain visible; normal execution pays no snapshot/allocation cost.
@@ -7939,7 +8022,7 @@ impl Engine {
             self.delete_clone(oldest);
         }
         self.clone_serial += 1;
-        let mut sprite = self.sprites[source].clone();
+        let mut sprite = self.sprites[source].clone_for_instance_base();
         sprite.variables = self.copy_actor_variables(source);
         sprite.id = format!("{}#{}", self.sprites[origin].id, self.clone_serial);
         sprite.clone_index = live as u32 + 1;
@@ -8034,6 +8117,13 @@ impl Engine {
         Ok(())
     }
     fn delete_clone(&mut self, index: usize) {
+        self.delete_clone_with_order(index, None);
+    }
+    fn delete_clone_with_order(
+        &mut self,
+        index: usize,
+        deferred_order: Option<(&mut [usize], &mut usize)>,
+    ) {
         // Actual deletion also serves immediate scene/cap cleanup. Never let
         // an old motion target a clone slot reused later in this same tick.
         self.kn_motion.retain(|motion| motion.actor != index);
@@ -8060,16 +8150,25 @@ impl Engine {
         sprite.dialog = None;
         sprite.visible = false;
         self.removed.push(sprite.id.clone());
-        if self
-            .order
-            .iter()
-            .position(|&i| i == index)
-            .is_some_and(|at| at < self.pen_layer)
+        if self.pen_layer != 0
+            && self
+                .order
+                .iter()
+                .position(|&i| i == index)
+                .is_some_and(|at| at < self.pen_layer)
         {
             self.pen_layer -= 1;
         }
-        self.order.retain(|&i| i != index);
-        for chain in self.clone_layers.values_mut() {
+        if let Some((pending, recorded)) = deferred_order {
+            // This is the exact old order.retain point. The caller only writes
+            // the already-consumed prefix, so no allocation or future actor is
+            // touched; earlier failures must not record the current actor.
+            pending[*recorded] = index;
+            *recorded += 1;
+        } else {
+            self.order.retain(|&i| i != index);
+        }
+        if let Some(chain) = self.clone_layers.get_mut(&self.sprites[index].origin) {
             chain.retain(|&i| i != index);
         }
         self.order_dirty = true;
@@ -8078,6 +8177,32 @@ impl Engine {
             self.free_slots.push(index);
             self.clones -= 1;
         }
+    }
+
+    // Only tick entry may defer painter-order removal. With a zero pen plane,
+    // the audited deletion callees neither observe order nor create/move actors.
+    // Immediate cap/scene deletions keep using delete_clone.
+    fn dispose_requested_entities_at_entry(&mut self) {
+        if self.pen_layer != 0 || self.k4_pending_disposals.len() < 2 {
+            self.dispose_requested_entities();
+            return;
+        }
+        #[cfg(feature = "interp-profile")]
+        let _profile = interp_profile::span("dispose_requested_entities", &());
+        let pending = std::mem::take(&mut self.k4_pending_disposals);
+        let mut batch = DisposalOrderBatch {
+            engine: self,
+            pending,
+            recorded: 0,
+        };
+        for read in 0..batch.pending.len() {
+            let actor = batch.pending[read];
+            batch
+                .engine
+                .delete_clone_with_order(actor, Some((&mut batch.pending, &mut batch.recorded)));
+        }
+        // Drop also runs on unwind, applying only indices whose delete reached
+        // the original order.retain point. It never filters unrelated stale slots.
     }
     fn move_layer(&mut self, actor: usize, movement: LayerMove) {
         let Some(at) = self.order.iter().position(|&i| i == actor) else {
@@ -10544,7 +10669,7 @@ impl Engine {
             self.activate_scene(target);
         }
         self.k4_shake_clock.tick(dt);
-        self.dispose_requested_entities();
+        self.dispose_requested_entities_at_entry();
         for id in self.audio.tick(dt) {
             self.audio_finished(id);
         }

@@ -2,7 +2,7 @@
 use anyhow::{Result, ensure};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 mod text;
 pub use text::Text;
 
@@ -30,6 +30,7 @@ pub enum Cell {
     /// K4 midi_get returns a fresh {id: value}, not a numeric piano key.
     Midi(Rc<Cell>),
 }
+
 impl Cell {
     /// Strict equality search, with the needle tag dispatched once rather than
     /// once per item. Lists/costumes retain reference identity, NaN never matches.
@@ -270,7 +271,16 @@ impl Cell {
         }
     }
     pub fn deep_clone(&self) -> Self {
-        fn copy(value: &Cell, seen: &mut std::collections::BTreeMap<(bool, usize), Cell>) -> Cell {
+        // Leaf clones only copy scalar bits or immutable Rc handles.
+        match self {
+            Self::List(_) | Self::Object(_) | Self::Midi(_) => self.deep_clone_graph(),
+            _ => self.clone(),
+        }
+    }
+    // Keep graph memo work out of scalar-only callers' stack frames.
+    #[inline(never)]
+    fn deep_clone_graph(&self) -> Self {
+        fn copy(value: &Cell, seen: &mut BTreeMap<(bool, usize), Cell>) -> Cell {
             let key = match value {
                 Cell::List(v) => (false, Rc::as_ptr(v) as usize),
                 Cell::Object(v) => (true, Rc::as_ptr(v) as usize),
@@ -302,7 +312,11 @@ impl Cell {
                 _ => unreachable!(),
             }
         }
-        copy(self, &mut Default::default())
+        let mut seen = BTreeMap::new();
+        let cloned = copy(self, &mut seen);
+        // KN copy_items must observe only graph-owned root references.
+        drop(seen);
+        cloned
     }
     pub fn equals(&self, other: &Self) -> bool {
         match (self, other) {
@@ -667,6 +681,10 @@ pub(super) enum ValueExpr {
 #[cfg(test)]
 #[path = "value/coercion_tests.rs"]
 mod coercion_tests;
+
+#[cfg(test)]
+#[path = "value/deep_clone_tests.rs"]
+mod deep_clone_tests;
 
 #[cfg(test)]
 mod performance_regressions {

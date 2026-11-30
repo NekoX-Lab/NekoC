@@ -17,6 +17,11 @@ impl Engine {
 }
 
 fn convert(value: Cell, number: bool) -> Result<Cell, &'static str> {
+    // These tags already use the original numeric value below; their temporary
+    // display text is never parsed. Keep Number bits, including -0 and NaNs.
+    if number && matches!(value, Cell::Number(_) | Cell::Null) {
+        return Ok(Cell::Number(value.number()));
+    }
     let text = js_string(&value)?;
     if !number || matches!(value, Cell::Bool(_)) {
         return Ok(Cell::Text(text.into()));
@@ -91,3 +96,7 @@ pub(super) fn js_string(value: &Cell) -> Result<String, &'static str> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "kn_conversion_fast_tests.rs"]
+mod fast_tests;
