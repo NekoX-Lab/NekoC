@@ -37,6 +37,11 @@ const MAX_REGION_OPS: usize = 48;
 const TERMINAL_SAMPLE: u8 = 32;
 /// Upper bound on one native run, so the scheduler still samples its clock.
 const FUEL_SLICE: usize = 1 << 16;
+// Limit retained IR entities, not bytes: one bytecode op may expand into a deep
+// expression. Exceptional functions must not leave their peak scratch in a VM.
+const SCRATCH_INSTRUCTIONS: usize = 4096;
+const SCRATCH_VALUES: usize = 8192;
+const SCRATCH_BLOCKS: usize = 1024;
 
 #[derive(Default, serde::Serialize)]
 pub(super) struct Profile {
@@ -91,8 +96,33 @@ struct Region {
     written_locals: std::rc::Rc<[usize]>,
 }
 
+struct CompileScratch {
+    context: cranelift_codegen::Context,
+    frontend: FunctionBuilderContext,
+    small_before_codegen: bool,
+}
+
+impl CompileScratch {
+    fn new() -> Self {
+        Self {
+            context: cranelift_codegen::Context::new(),
+            frontend: FunctionBuilderContext::new(),
+            small_before_codegen: true,
+        }
+    }
+
+    fn within_retention_limits(&self) -> bool {
+        let dfg = &self.context.func.dfg;
+        dfg.num_insts() <= SCRATCH_INSTRUCTIONS
+            && dfg.num_values() <= SCRATCH_VALUES
+            && dfg.num_blocks() <= SCRATCH_BLOCKS
+    }
+}
+
 pub(super) struct Jit {
     module: JITModule,
+    // Lazily allocated, private to this module. Never referenced by native code.
+    scratch: Option<Box<CompileScratch>>,
     regions: Vec<Option<Region>>,
     hot: Vec<u16>,
     terminal_runs: Vec<u8>,
@@ -166,6 +196,7 @@ impl Jit {
         let module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
         Some(Box::new(Self {
             module,
+            scratch: None,
             regions: (0..ops).map(|_| None).collect(),
             hot: vec![0; ops],
             terminal_runs: vec![0; ops],
@@ -173,6 +204,31 @@ impl Jit {
             compiles_left: COMPILES_PER_FRAME,
             timing: timing::from_env(),
         }))
+    }
+
+    /// Only a successfully finalized, small frontend/backend workspace is
+    /// retained. A failed build may leave FunctionBuilderContext half-filled;
+    /// its clear method is private, so discard it together with Context. Keep
+    /// the module itself: previously returned native pointers still depend on it.
+    fn with_compile_scratch<T>(
+        &mut self,
+        build: impl FnOnce(&mut JITModule, &mut usize, &mut CompileScratch) -> Option<T>,
+    ) -> Option<T> {
+        let mut scratch = self
+            .scratch
+            .take()
+            .unwrap_or_else(|| Box::new(CompileScratch::new()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build(&mut self.module, &mut self.next_name, &mut scratch)
+        }))
+        .ok()
+        .flatten();
+        if result.is_some() && scratch.small_before_codegen && scratch.within_retention_limits() {
+            // Also restores this module's default calling convention.
+            self.module.clear_context(&mut scratch.context);
+            self.scratch = Some(scratch);
+        }
+        result
     }
 }
 
@@ -2355,6 +2411,13 @@ fn is_straight(op: Op) -> bool {
     )
 }
 
+struct RegionData {
+    entries: Vec<(usize, bool)>,
+    written_slots: Vec<usize>,
+    written_locals: Vec<usize>,
+}
+
+#[cfg(test)]
 struct BuiltRegion {
     context: cranelift_codegen::Context,
     entries: Vec<(usize, bool)>,
@@ -2364,9 +2427,33 @@ struct BuiltRegion {
 
 // Keep IR generation independent of executable memory so other backends can be
 // checked on the CI host without ever executing foreign machine code.
+#[cfg(test)]
 fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRegion> {
-    let ops = &engine.program.ops;
+    let mut context = cranelift_codegen::Context::new();
+    let mut frontend = FunctionBuilderContext::new();
     let analysis = analysis::Analysis::new(engine);
+    let RegionData {
+        entries,
+        written_slots,
+        written_locals,
+    } = build_region_into(engine, entry, conv, &mut context, &mut frontend, &analysis)?;
+    Some(BuiltRegion {
+        context,
+        entries,
+        written_slots,
+        written_locals,
+    })
+}
+
+fn build_region_into(
+    engine: &Engine,
+    entry: usize,
+    conv: CallConv,
+    context: &mut cranelift_codegen::Context,
+    frontend: &mut FunctionBuilderContext,
+    analysis: &analysis::Analysis<'_>,
+) -> Option<RegionData> {
+    let ops = &engine.program.ops;
     if !analysis.classify(entry).supported {
         return None;
     }
@@ -2435,16 +2522,14 @@ fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRe
     let chunk_lengths = analysis.chunk_lengths(&region, &leaders);
     let returns: Vec<usize> = returns.into_iter().take(16).collect();
     let none = i64::from(none_tag()?);
-    let mut signature = Signature::new(conv);
+    let signature = &mut context.func.signature;
+    signature.clear(conv);
     signature.params.push(AbiParam::new(types::I64));
     signature.params.push(AbiParam::new(types::I64));
     signature.returns.push(AbiParam::new(types::I64));
-    let mut context = cranelift_codegen::Context::new();
-    context.func.signature = signature;
-    let mut scope = FunctionBuilderContext::new();
     let entries;
     {
-        let mut b = FunctionBuilder::new(&mut context.func, &mut scope);
+        let mut b = FunctionBuilder::new(&mut context.func, frontend);
         let start = b.create_block();
         b.append_block_params_for_function_params(start);
         b.switch_to_block(start);
@@ -2524,8 +2609,7 @@ fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRe
         b.seal_all_blocks();
         b.finalize();
     }
-    Some(BuiltRegion {
-        context,
+    Some(RegionData {
         entries,
         written_slots: written_slots.difference(&boxed_slots).copied().collect(),
         written_locals: written_locals.difference(&boxed_locals).copied().collect(),
@@ -2533,37 +2617,51 @@ fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRe
 }
 
 fn compile(jit: &mut Jit, engine: &Engine, entry: usize) -> Option<(Region, Vec<(usize, bool)>)> {
-    let BuiltRegion {
-        mut context,
-        entries,
-        written_slots,
-        written_locals,
-    } = build_region(engine, entry, jit.module.isa().default_call_conv())?;
-    let name = format!("region{}", jit.next_name);
-    jit.next_name += 1;
-    let module = &mut jit.module;
-    let id = module
-        .declare_function(&name, Linkage::Local, &context.func.signature)
-        .ok()?;
-    // A backend panic must only cost this region its native code, not the VM.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        module.define_function(id, &mut context).map_err(|_| ())
-    }))
-    .ok()?
-    .ok()?;
-    module.clear_context(&mut context);
-    module.finalize_definitions().ok()?;
-    let code = module.get_finalized_function(id);
-    // SAFETY: `code` was just generated with exactly this signature.
-    let code: Entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
-    Some((
-        Region {
-            code,
-            written_slots: written_slots.into(),
-            written_locals: written_locals.into(),
-        },
-        entries,
-    ))
+    let analysis = analysis::Analysis::new(engine);
+    // An unsupported hot pc has not touched compiler state. Keep a warm
+    // workspace, or avoid allocating the first one, rather than treating this
+    // ordinary rejection as an interrupted frontend/backend build.
+    if !analysis.classify(entry).supported {
+        return None;
+    }
+    // A frontend/backend panic must only cost this region its native code, not
+    // leave a partially filled workspace for the next hot region.
+    jit.with_compile_scratch(|module, next_name, scratch| {
+        let RegionData {
+            entries,
+            written_slots,
+            written_locals,
+        } = build_region_into(
+            engine,
+            entry,
+            module.isa().default_call_conv(),
+            &mut scratch.context,
+            &mut scratch.frontend,
+            &analysis,
+        )?;
+        // Record both sides of codegen: legalization can grow the function,
+        // while optimization must not hide a large frontend peak.
+        scratch.small_before_codegen = scratch.within_retention_limits();
+        let name = format!("region{next_name}");
+        *next_name += 1;
+        let context = &mut scratch.context;
+        let id = module
+            .declare_function(&name, Linkage::Local, &context.func.signature)
+            .ok()?;
+        module.define_function(id, context).ok()?;
+        module.finalize_definitions().ok()?;
+        let code = module.get_finalized_function(id);
+        // SAFETY: `code` was just generated with exactly this signature.
+        let code: Entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
+        Some((
+            Region {
+                code,
+                written_slots: written_slots.into(),
+                written_locals: written_locals.into(),
+            },
+            entries,
+        ))
+    })
 }
 
 #[cfg(test)]

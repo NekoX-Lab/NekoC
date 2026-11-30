@@ -47,6 +47,215 @@ fn engine(ops: Vec<Op>) -> Engine {
     engine
 }
 
+fn scratch_regions() -> Vec<Op> {
+    vec![
+        Op::Set(0, Expr { end: 1 }),
+        Op::Halt,
+        Op::SetLocal(0, Expr { end: 1 }),
+        Op::Halt,
+        Op::Change(1, Expr { end: 1 }, 1.0),
+        Op::Jump(4),
+    ]
+}
+
+#[test]
+fn compile_scratch_clears_state_and_matches_fresh_region_ir() {
+    let mut e = engine(scratch_regions());
+    let mut jit = e.jit.take().unwrap();
+    let conv = jit.module.isa().default_call_conv();
+    let mut workspace = None;
+    for pc in [0, 2, 4, 0] {
+        let fresh = build_region(&e, pc, conv).unwrap();
+        let analysis = analysis::Analysis::new(&e);
+        let result = jit.with_compile_scratch(|_, _, scratch| {
+            // Exercise stale ABI shape as well as ordinary empty-after-clear
+            // reuse: none of these parameter/return entries may survive.
+            scratch.context.func.signature.call_conv = CallConv::Fast;
+            scratch.context.func.signature.params.extend([
+                AbiParam::new(types::F32),
+                AbiParam::new(types::F64),
+                AbiParam::new(types::I32),
+            ]);
+            scratch
+                .context
+                .func
+                .signature
+                .returns
+                .extend([AbiParam::new(types::F32), AbiParam::new(types::F64)]);
+            let actual = build_region_into(
+                &e,
+                pc,
+                conv,
+                &mut scratch.context,
+                &mut scratch.frontend,
+                &analysis,
+            )?;
+            assert_eq!(
+                scratch.context.func.display().to_string(),
+                fresh.context.func.display().to_string()
+            );
+            assert_eq!(actual.entries, fresh.entries);
+            assert_eq!(actual.written_slots, fresh.written_slots);
+            assert_eq!(actual.written_locals, fresh.written_locals);
+            scratch.context.want_disasm = true;
+            Some(())
+        });
+        assert!(result.is_some());
+        let scratch = jit.scratch.as_deref().unwrap();
+        let address = scratch as *const CompileScratch;
+        assert_eq!(*workspace.get_or_insert(address), address);
+        assert_eq!(scratch.context.func.dfg.num_insts(), 0);
+        assert_eq!(scratch.context.func.dfg.num_values(), 0);
+        assert_eq!(scratch.context.func.dfg.num_blocks(), 0);
+        assert!(scratch.context.func.signature.params.is_empty());
+        assert!(scratch.context.func.signature.returns.is_empty());
+        assert_eq!(scratch.context.func.signature.call_conv, conv);
+        assert!(scratch.context.compiled_code().is_none());
+        assert!(!scratch.context.want_disasm);
+    }
+}
+
+#[test]
+fn compiled_regions_keep_code_after_scratch_reuse_restart_and_another_engine() {
+    let mut e = engine(scratch_regions());
+    assert!(e.jit.as_ref().unwrap().scratch.is_none());
+    for pc in [0, 2, 4] {
+        e.jit_compile(pc);
+        assert!(e.jit.as_ref().unwrap().scratch.is_some());
+    }
+    let code = e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize;
+    let workspace = e.jit.as_ref().unwrap().scratch.as_deref().unwrap() as *const CompileScratch;
+    for _ in 0..2 {
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(e.slots[0], 1.0);
+        assert_eq!(e.jit_run(0, 2, 1, 1), Some(1));
+        assert_eq!(e.tasks[0].locals[0], 1.0);
+        assert_eq!(e.jit_run(0, 4, 1, 2), Some(2));
+        assert_eq!(e.slots[1], 1.0);
+        e.start();
+        e.current_task = 0;
+        assert_eq!(e.slots[0], 0.0);
+        assert_eq!(e.slots[1], 0.0);
+        assert_eq!(
+            e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize,
+            code
+        );
+        assert_eq!(
+            e.jit.as_ref().unwrap().scratch.as_deref().unwrap() as *const CompileScratch,
+            workspace
+        );
+    }
+    let mut other = engine(scratch_regions());
+    assert!(other.jit.as_ref().unwrap().scratch.is_none());
+    other.jit_compile(0);
+    assert_ne!(
+        other.jit.as_ref().unwrap().scratch.as_deref().unwrap() as *const CompileScratch,
+        workspace
+    );
+    assert_eq!(other.jit_run(0, 0, 1, 1), Some(1));
+    assert_eq!(e.slots[0], 0.0);
+}
+
+#[test]
+fn unsupported_hot_entries_leave_compilation_scratch_untouched() {
+    let mut cold = engine(vec![Op::Halt]);
+    cold.jit_compile(0);
+    assert!(cold.jit.as_ref().unwrap().scratch.is_none());
+
+    let mut warm = engine(scratch_regions());
+    warm.jit_compile(0);
+    let scratch = warm.jit.as_ref().unwrap().scratch.as_deref().unwrap() as *const CompileScratch;
+    warm.jit_compile(1);
+    assert_eq!(
+        warm.jit.as_ref().unwrap().scratch.as_deref().unwrap() as *const CompileScratch,
+        scratch
+    );
+    assert_eq!(warm.jit_run(0, 0, 1, 1), Some(1));
+}
+
+#[test]
+fn compile_scratch_reject_and_panic_recover_without_replacing_native_module() {
+    let mut e = engine(scratch_regions());
+    e.jit_compile(0);
+    let code = e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize;
+    for panic in [false, true] {
+        let mut jit = e.jit.take().unwrap();
+        let module = &jit.module as *const JITModule;
+        let reached_panic = std::cell::Cell::new(false);
+        let mut rejected_signature = false;
+        let result: Option<()> = jit.with_compile_scratch(|module, _, scratch| {
+            // Leave a non-finalized frontend. Reusing only Context would keep
+            // stale SSA/block state here, even if its IR were cleared.
+            {
+                let mut builder =
+                    FunctionBuilder::new(&mut scratch.context.func, &mut scratch.frontend);
+                builder.create_block();
+            }
+            if panic {
+                reached_panic.set(true);
+                panic!("simulated interrupted region build");
+            }
+            let signature = module.make_signature();
+            module
+                .declare_function("scratch-rejected-signature", Linkage::Local, &signature)
+                .ok()?;
+            let mut different = signature;
+            different.params.push(AbiParam::new(types::I64));
+            rejected_signature = module
+                .declare_function("scratch-rejected-signature", Linkage::Local, &different)
+                .is_err();
+            None
+        });
+        assert!(result.is_none());
+        // These checks must remain outside the recovery catch: an unintended
+        // assertion panic must not masquerade as the expected module error.
+        assert_eq!(reached_panic.get(), panic);
+        assert_eq!(rejected_signature, !panic);
+        assert!(jit.scratch.is_none());
+        assert_eq!(&jit.module as *const JITModule, module);
+        e.jit = Some(jit);
+        e.jit_compile(2);
+        assert!(e.jit.as_ref().unwrap().scratch.is_some());
+        assert_eq!(
+            e.jit.as_ref().unwrap().regions[0].as_ref().unwrap().code as usize,
+            code
+        );
+        assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+        assert_eq!(e.jit_run(0, 2, 1, 1), Some(1));
+        assert_eq!(e.tasks[0].locals[0], 1.0);
+    }
+}
+
+#[test]
+fn oversized_compilation_scratch_is_not_retained_even_after_ir_shrinks() {
+    let mut e = engine(scratch_regions());
+    let mut jit = e.jit.take().unwrap();
+    let result = jit.with_compile_scratch(|module, _, scratch| {
+        scratch.context.func.signature = module.make_signature();
+        let mut builder = FunctionBuilder::new(&mut scratch.context.func, &mut scratch.frontend);
+        let block = builder.create_block();
+        builder.switch_to_block(block);
+        for value in 0..=SCRATCH_INSTRUCTIONS {
+            builder.ins().iconst(types::I64, value as i64);
+        }
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize();
+        scratch.small_before_codegen = scratch.within_retention_limits();
+        assert!(!scratch.small_before_codegen);
+        // A later codegen pass that shrinks IR cannot erase the frontend peak.
+        module.clear_context(&mut scratch.context);
+        assert!(scratch.within_retention_limits());
+        Some(())
+    });
+    assert!(result.is_some());
+    assert!(jit.scratch.is_none());
+    e.jit = Some(jit);
+    e.jit_compile(0);
+    assert!(e.jit.as_ref().unwrap().scratch.is_some());
+    assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+}
+
 #[test]
 fn call_return_conversion_arguments_are_native_and_restore_stacks() {
     let mut e = engine(vec![Op::Call(0, 0), Op::Halt, Op::ReturnValue(3)]);

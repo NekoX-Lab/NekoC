@@ -57,6 +57,8 @@ mod legacy_costume;
 #[path = "../tests/r4-memory/internal.rs"]
 mod r4_memory_tests;
 #[cfg(test)]
+mod text_index_tests;
+#[cfg(test)]
 mod trace_tests;
 pub use kn_panel::{GlobalAnimationRequest, PanelNotice};
 mod clone_index;
@@ -5634,7 +5636,7 @@ impl Engine {
                 if !sprite.alive || sprite.stage || sprite.scene != self.current_scene {
                     return None;
                 }
-                let mut drawn = sprite.clone();
+                let mut drawn = sprite.clone_for_frame();
                 drawn.direction -= self.program.costume_turn;
                 if drawn.flip_x {
                     drawn.size_x = -drawn.size_x;
@@ -6324,7 +6326,7 @@ impl Engine {
     /// waiting, pending or budget-suspended task still owns the responder. Only
     /// tick entry can retrigger it, so completion never restarts it in this tick.
     fn dispatch_held_keys(&mut self) {
-        if self.stopped {
+        if self.stopped || (self.pressed.is_empty() && self.released.is_empty()) {
             return;
         }
         for script in 0..self.program.scripts.len() {
@@ -6453,9 +6455,9 @@ impl Engine {
                 .position(|task| task.id == id && !task.done)
         {
             self.tasks[parent].pending -= 1;
-            if self.tasks[parent].pending == 0
+            if self.program.semantics == RuntimeSemantics::KnCurrent
+                && self.tasks[parent].pending == 0
                 && !self.ready.contains(&parent)
-                && self.program.semantics == RuntimeSemantics::KnCurrent
             {
                 self.ready.push_back(parent);
             }
@@ -8578,14 +8580,21 @@ impl Engine {
                     self.value_error = Some("K4 text_indexOf requires a string VALUE".into());
                     return Cell::Null;
                 };
-                let text: Vec<u16> = value.encode_utf16().collect();
-                let needle: Vec<u16> = needle.text().encode_utf16().collect();
+                // As before, observe the immutable haystack before coercing
+                // the needle. Text contains valid UTF-8, so byte substring
+                // matches are exactly the UTF-16 substring matches; only the
+                // returned position needs conversion to code units.
+                let text = value.as_ref();
+                let needle = needle.text();
                 let at = if needle.is_empty() {
-                    Some(if last { text.len() } else { 0 })
-                } else if last {
-                    text.windows(needle.len()).rposition(|part| part == needle)
+                    Some(if last { value.utf16_len() } else { 0 })
                 } else {
-                    text.windows(needle.len()).position(|part| part == needle)
+                    let byte = if last {
+                        text.rfind(needle.as_str())
+                    } else {
+                        text.find(needle.as_str())
+                    };
+                    byte.map(|at| text[..at].encode_utf16().count())
                 };
                 Cell::Number(at.map_or(0.0, |at| (at + 1) as f64))
             }

@@ -173,12 +173,23 @@ impl Cell {
     pub fn text(&self) -> String {
         self.text_with_js_nonfinite(false)
     }
-    /// Length of the existing text coercion in UTF-16 code units. Only immutable
-    /// Text bypasses conversion; mutable lists and all other tags keep text().
+    /// Length of the existing text coercion in UTF-16 code units. Scalar
+    /// spellings are ASCII; mutable lists still perform their current coercion.
     pub fn text_length(&self) -> usize {
         match self {
             Self::Text(text) => text.utf16_len(),
-            _ => self.text().encode_utf16().count(),
+            Self::Number(n) => ryu_js::Buffer::new().format(*n).len(),
+            Self::Bool(v) => {
+                if *v {
+                    4
+                } else {
+                    5
+                }
+            }
+            Self::Null => 0,
+            Self::Undefined => 9,
+            Self::Costume(_) | Self::Object(_) | Self::Midi(_) => 15,
+            Self::List(_) => self.text().encode_utf16().count(),
         }
     }
     /// Both official products use JS String(number), including exponent notation.
@@ -197,27 +208,41 @@ impl Cell {
             Self::Null => String::new(),
             Self::Costume(_) | Self::Object(_) | Self::Midi(_) => "[object Object]".into(),
             Self::Undefined => "undefined".into(),
-            Self::List(v) => {
-                let pointer = Rc::as_ptr(v) as usize;
+            Self::List(_) => {
+                let mut out = String::new();
+                self.append_guarded_text(&mut out, active);
+                out
+            }
+        }
+    }
+    /// Only `text()`'s owned result is streamed. Public append_text(List) keeps
+    /// constructing its temporary first, so a borrow panic cannot expose a
+    /// partially appended result in the caller's buffer.
+    fn append_guarded_text(&self, out: &mut String, active: &mut Vec<usize>) {
+        match self {
+            Self::List(items) => {
+                let pointer = Rc::as_ptr(items) as usize;
                 if active.contains(&pointer) || active.len() >= 128 {
-                    return String::new();
+                    return;
                 }
                 active.push(pointer);
-                let text = v
-                    .borrow()
-                    .iter()
-                    .map(|v| {
-                        if matches!(v, Self::Undefined | Self::Null) {
-                            String::new()
-                        } else {
-                            v.text_guarded(active)
+                {
+                    let values = items.borrow();
+                    // Every slot after the first contributes a separator even
+                    // when its value is nullish, empty, cyclic, or too deep.
+                    out.reserve(values.len().saturating_sub(1));
+                    for (i, value) in values.iter().enumerate() {
+                        if i != 0 {
+                            out.push(',');
                         }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
+                        if !matches!(value, Self::Null | Self::Undefined) {
+                            value.append_guarded_text(out, active);
+                        }
+                    }
+                }
                 active.pop();
-                text
             }
+            _ => self.append_text(out),
         }
     }
     /// Appends `text()` without an intermediate allocation for scalar values.
@@ -638,6 +663,10 @@ pub(super) enum ValueExpr {
     JsonParse(usize),
     JsonStringify(usize),
 }
+
+#[cfg(test)]
+#[path = "value/coercion_tests.rs"]
+mod coercion_tests;
 
 #[cfg(test)]
 mod performance_regressions {

@@ -9,20 +9,28 @@ impl Engine {
         #[cfg(feature = "interp-profile")]
         let _profile = super::interp_profile::span("tick_entity_visibility", &());
         for task in 0..self.tasks.len() {
+            let Some(Anim::EntityVisibility { start, .. }) = &self.tasks[task].anim else {
+                continue;
+            };
+            // Keep the original comparison direction: a NaN time/start does
+            // not take this early return and still contributes its alpha delta.
+            if self.time <= *start {
+                continue;
+            }
+            // The update below cannot run scripts or modify tasks. Move the
+            // animation out while updating sprites, then restore the same target
+            // buffer when it remains live instead of cloning it every tick.
             let Some(Anim::EntityVisibility {
                 start,
                 duration,
                 targets,
                 show,
-            }) = self.tasks[task].anim.clone()
+            }) = self.tasks[task].anim.take()
             else {
-                continue;
+                unreachable!("visibility animation was just checked");
             };
-            if self.time <= start {
-                continue;
-            }
             let finished = self.time - start + 1e-12 >= duration;
-            for (target, from) in targets {
+            for &(target, from) in &targets {
                 if !self.sprites[target].alive {
                     continue;
                 }
@@ -41,8 +49,13 @@ impl Engine {
                 }
                 self.dirty[target] = true;
             }
-            if finished {
-                self.tasks[task].anim = None;
+            if !finished {
+                self.tasks[task].anim = Some(Anim::EntityVisibility {
+                    start,
+                    duration,
+                    targets,
+                    show,
+                });
             }
         }
     }
@@ -125,3 +138,7 @@ impl Engine {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "visibility_tests.rs"]
+mod tests;
