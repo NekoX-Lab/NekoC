@@ -21,18 +21,112 @@ pub(super) fn is_prime(n: u64) -> bool {
     // 3_825_123_056_546_413_051, strictly above this API's 2^53 - 1 limit.
     // Jiang/Deng: https://arxiv.org/abs/1207.0063, Claim 1; independently
     // verified by Sorenson/Webster: https://arxiv.org/abs/1509.00864, p. 2.
+    let montgomery = Montgomery::new(n);
     let powers_of_two = (n - 1).trailing_zeros();
     let odd_part = (n - 1) >> powers_of_two;
     WITNESSES
         .into_iter()
-        .all(|a| strong_test(n, a, odd_part, powers_of_two))
+        .all(|a| montgomery.strong_test(a, odd_part, powers_of_two))
 }
 
+struct Montgomery {
+    n: u64,
+    negative_inverse: u64,
+    one: u64,
+    negative_one: u64,
+    r2: u64,
+}
+
+impl Montgomery {
+    fn new(n: u64) -> Self {
+        assert!(
+            (3..=MAX_INPUT).contains(&n) && !n.is_multiple_of(2),
+            "Montgomery modulus must be odd and in 3..=2^53-1"
+        );
+        // An odd n has inverse 1 modulo 2. Each Newton step doubles the
+        // correct bits, so six wrapping steps produce its inverse modulo 2^64.
+        let mut inverse = 1_u64;
+        for _ in 0..6 {
+            inverse = inverse.wrapping_mul(2_u64.wrapping_sub(n.wrapping_mul(inverse)));
+        }
+        let one = ((1_u128 << 64) % u128::from(n)) as u64;
+        // R^2 itself does not fit u128. Its remainder is (R mod n)^2 mod n.
+        let r2 = (u128::from(one) * u128::from(one) % u128::from(n)) as u64;
+        Self {
+            n,
+            negative_inverse: inverse.wrapping_neg(),
+            one,
+            negative_one: n - one,
+            r2,
+        }
+    }
+
+    fn mul(&self, a: u64, b: u64) -> u64 {
+        debug_assert!(a < self.n && b < self.n);
+        let t = u128::from(a) * u128::from(b);
+        let m = (t as u64).wrapping_mul(self.negative_inverse);
+        // t < 2^106 and m*n < 2^117, so the sum fits below 2^118.
+        // It is divisible by R=2^64, and the quotient is below
+        // n+n^2/R < 2*n. One subtraction gives a canonical residue.
+        let u = ((t + u128::from(m) * u128::from(self.n)) >> 64) as u64;
+        if u >= self.n { u - self.n } else { u }
+    }
+
+    fn encode(&self, a: u64) -> u64 {
+        self.mul(a, self.r2)
+    }
+
+    #[cfg(test)]
+    fn decode(&self, a: u64) -> u64 {
+        self.mul(a, 1)
+    }
+
+    // The input is an ordinary canonical residue; the result stays in the
+    // Montgomery domain so all strong-test squares share the same context.
+    fn pow(&self, base: u64, mut exponent: u64) -> u64 {
+        let mut base = self.encode(base);
+        let mut result = self.one;
+        while exponent != 0 {
+            if exponent & 1 != 0 {
+                result = self.mul(result, base);
+            }
+            exponent >>= 1;
+            if exponent != 0 {
+                base = self.mul(base, base);
+            }
+        }
+        result
+    }
+
+    fn strong_test(&self, witness: u64, odd_part: u64, powers_of_two: u32) -> bool {
+        let witness = witness % self.n;
+        if witness == 0 {
+            return true;
+        }
+        let mut x = self.pow(witness, odd_part);
+        if x == self.one || x == self.negative_one {
+            return true;
+        }
+        for _ in 1..powers_of_two {
+            x = self.mul(x, x);
+            if x == self.negative_one {
+                return true;
+            }
+            if x == self.one {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
 fn mul_mod(a: u64, b: u64, modulus: u64) -> u64 {
     // Cast before multiplying: accepted residues can need up to 106 bits.
     (u128::from(a) * u128::from(b) % u128::from(modulus)) as u64
 }
 
+#[cfg(test)]
 fn pow_mod(mut base: u64, mut exponent: u64, modulus: u64) -> u64 {
     let mut result = 1;
     base %= modulus;
@@ -48,6 +142,7 @@ fn pow_mod(mut base: u64, mut exponent: u64, modulus: u64) -> u64 {
     result
 }
 
+#[cfg(test)]
 fn strong_test(n: u64, witness: u64, odd_part: u64, powers_of_two: u32) -> bool {
     let witness = witness % n;
     if witness == 0 {
@@ -329,5 +424,192 @@ mod tests {
         );
         assert!(is_prime(n));
         assert_wrapper(n as f64, true);
+    }
+
+    fn montgomery_moduli() -> Vec<u64> {
+        let mut moduli = vec![
+            899,
+            2_047,
+            1_373_653,
+            TRIAL_DIVISION_LIMIT - 1,
+            TRIAL_DIVISION_LIMIT + 1,
+            25_326_001,
+            2_147_483_647,
+            3_215_031_751,
+            2_152_302_898_747,
+            3_474_749_660_383,
+            341_550_071_728_321,
+            7_881_299_347_898_369,
+            MAX_INPUT - 2,
+            MAX_INPUT,
+        ];
+        moduli.extend((3..=63).step_by(2));
+        for bits in 2..=53 {
+            let power = 1_u64 << bits;
+            moduli.push(power - 1);
+            if power < MAX_INPUT {
+                moduli.push(power + 1);
+            }
+        }
+        moduli.sort_unstable();
+        moduli.dedup();
+        moduli
+    }
+
+    fn montgomery_residues(n: u64, state: &mut u64) -> Vec<u64> {
+        let mut residues = vec![0, 1, 2, n / 2, n - 2, n - 1];
+        for _ in 0..16 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            residues.push(*state % n);
+        }
+        residues
+    }
+
+    fn assert_montgomery_product(
+        ctx: &Montgomery,
+        a: u64,
+        b: u64,
+        big_r: &BigUint,
+        big_n: &BigUint,
+    ) {
+        let t = u128::from(a) * u128::from(b);
+        let m = (t as u64).wrapping_mul(ctx.negative_inverse);
+        let sum = t + u128::from(m) * u128::from(ctx.n);
+        assert_eq!(sum as u64, 0, "n={}, a={a}, b={b}", ctx.n);
+        assert!(sum < (1_u128 << 118));
+        assert!((sum >> 64) < 2 * u128::from(ctx.n));
+        let result = ctx.mul(a, b);
+        assert!(result < ctx.n);
+        // R is invertible for odd n, so this independently determines the
+        // unique canonical REDC result without using the production decoder.
+        assert_eq!(
+            BigUint::from(result) * big_r % big_n,
+            BigUint::from(a) * BigUint::from(b) % big_n,
+            "n={}, a={a}, b={b}",
+            ctx.n
+        );
+    }
+
+    #[test]
+    fn prime_montgomery_parameters_match_biguint() {
+        let big_r = BigUint::from(1_u8) << 64_usize;
+        let big_r2 = BigUint::from(1_u8) << 128_usize;
+        let negative_one = &big_r - BigUint::from(1_u8);
+        let mut state = 0x3c6e_f372_fe94_f82b_u64;
+        for n in montgomery_moduli() {
+            let ctx = Montgomery::new(n);
+            let big_n = BigUint::from(n);
+            assert_eq!(
+                BigUint::from(n) * BigUint::from(ctx.negative_inverse) % &big_r,
+                negative_one,
+                "inverse n={n}"
+            );
+            assert_eq!(BigUint::from(ctx.one), &big_r % &big_n);
+            assert_eq!(BigUint::from(ctx.r2), &big_r2 % &big_n);
+            assert!(ctx.one > 0 && ctx.one < n && ctx.r2 < n);
+            assert_eq!(ctx.negative_one, n - ctx.one);
+            assert_eq!(ctx.encode(1), ctx.one);
+            assert_eq!(ctx.encode(n - 1), ctx.negative_one);
+            for a in montgomery_residues(n, &mut state) {
+                let encoded = ctx.encode(a);
+                assert!(encoded < n);
+                assert_eq!(
+                    BigUint::from(encoded),
+                    BigUint::from(a) * &big_r % &big_n,
+                    "encoding n={n}, a={a}"
+                );
+                assert_eq!(ctx.decode(encoded), a, "decoding n={n}, a={a}");
+            }
+        }
+    }
+
+    #[test]
+    fn prime_montgomery_small_odd_moduli_crosscheck_all_residues() {
+        let big_r = BigUint::from(1_u8) << 64_usize;
+        for n in (3..=63).step_by(2) {
+            let ctx = Montgomery::new(n);
+            let big_n = BigUint::from(n);
+            for a in 0..n {
+                for b in 0..n {
+                    assert_montgomery_product(&ctx, a, b, &big_r, &big_n);
+                }
+            }
+        }
+        // t=n makes m=R-1 and raw u=n, forcing the conditional subtraction.
+        let ctx = Montgomery::new(29 * 31);
+        assert_eq!(ctx.mul(29, 31), 0);
+    }
+
+    #[test]
+    fn prime_montgomery_boundary_products_match_biguint() {
+        let big_r = BigUint::from(1_u8) << 64_usize;
+        let mut state = 0xa54f_f53a_5f1d_36f1_u64;
+        for n in montgomery_moduli() {
+            let ctx = Montgomery::new(n);
+            let big_n = BigUint::from(n);
+            let residues = montgomery_residues(n, &mut state);
+            for &a in &residues {
+                for &b in &residues {
+                    assert_montgomery_product(&ctx, a, b, &big_r, &big_n);
+                    let product = ctx.mul(ctx.encode(a), ctx.encode(b));
+                    assert!(product < n);
+                    assert_eq!(
+                        ctx.decode(product),
+                        (BigUint::from(a) * BigUint::from(b) % &big_n)
+                            .to_u64()
+                            .unwrap(),
+                        "decoded product n={n}, a={a}, b={b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prime_montgomery_powers_match_biguint() {
+        let mut state = 0x510e_527f_ade6_82d1_u64;
+        for n in montgomery_moduli() {
+            let ctx = Montgomery::new(n);
+            let big_n = BigUint::from(n);
+            let odd_part = (n - 1) >> (n - 1).trailing_zeros();
+            for a in montgomery_residues(n, &mut state).into_iter().take(10) {
+                for exponent in [0, 1, 2, 3, 31, 1 << 32, MAX_INPUT - 1, odd_part, n - 1] {
+                    let result = ctx.pow(a, exponent);
+                    assert!(result < n);
+                    assert_eq!(
+                        ctx.decode(result),
+                        BigUint::from(a)
+                            .modpow(&BigUint::from(exponent), &big_n)
+                            .to_u64()
+                            .unwrap(),
+                        "n={n}, a={a}, exponent={exponent}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prime_montgomery_strong_tests_match_remainder_reference() {
+        for n in montgomery_moduli() {
+            let ctx = Montgomery::new(n);
+            let s = (n - 1).trailing_zeros();
+            let d = (n - 1) >> s;
+            for witness in WITNESSES.into_iter().chain([0, 1, n, n + 1, 2 * n - 1]) {
+                assert_eq!(
+                    ctx.strong_test(witness, d, s),
+                    strong_test(n, witness, d, s),
+                    "n={n}, witness={witness}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Montgomery modulus must be odd and in 3..=2^53-1")]
+    fn prime_montgomery_rejects_out_of_domain_modulus() {
+        Montgomery::new(3_825_123_056_546_413_051);
     }
 }

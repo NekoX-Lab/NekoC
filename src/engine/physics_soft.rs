@@ -7,6 +7,7 @@ use rapier2d_f64::prelude::*;
 const STRIDE: f64 = 1.8;
 const STRIDE_SQUARED: f64 = STRIDE * STRIDE;
 const RADIUS: f64 = 1.2;
+const COINCIDENT_MIN_POINTS: usize = 32;
 
 /// Rest topology is generated from the decoded costume, never oracle points.
 /// The regular alpha lattice and local triangle projections deliberately do not
@@ -155,6 +156,8 @@ impl Particles {
                 }
                 *p += *v * h;
             }
+            #[cfg(test)]
+            pair_tests::record_phase(self, 0);
             let mut correction = vec![Vector::zeros(); self.points.len()];
             let mut weights = vec![0.0_f64; self.points.len()];
             for triangle in &self.triangles {
@@ -182,26 +185,13 @@ impl Particles {
             for i in 0..self.points.len() {
                 self.points[i] += correction[i] / weights[i].max(1.0);
             }
+            #[cfg(test)]
+            pair_tests::record_phase(self, 1);
             // Particle radius is a contact radius, not the lattice spacing.
             // Use stride here to avoid expanding the rest lattice every frame.
-            for a in 0..self.points.len() {
-                for b in 0..a {
-                    let delta = self.points[a] - self.points[b];
-                    let squared = delta.norm_squared();
-                    // sqrt(STRIDE_SQUARED) rounds to STRIDE in binary64, so
-                    // monotonic sqrt cannot satisfy the strict upper bound
-                    // for rejected pairs. NaN keeps the original sqrt path.
-                    if squared >= STRIDE_SQUARED {
-                        continue;
-                    }
-                    let distance = squared.sqrt();
-                    if distance > 1e-9 && distance < STRIDE {
-                        let correction = delta * ((STRIDE - distance) * 0.25 / distance);
-                        self.points[a] += correction;
-                        self.points[b] -= correction;
-                    }
-                }
-            }
+            separate(&mut self.points);
+            #[cfg(test)]
+            pair_tests::record_phase(self, 2);
             for ((p, v), old) in self
                 .points
                 .iter_mut()
@@ -211,6 +201,8 @@ impl Particles {
                 *v = (*p - old) / h;
                 collide(old, p, v);
             }
+            #[cfg(test)]
+            pair_tests::record_phase(self, 3);
         }
         let center = self.points[self.points.len() / 2];
         // Official rotation follows the first particle relative to the anchor,
@@ -222,6 +214,8 @@ impl Particles {
             Translation::from(center - rotation * self.anchor_offset),
             rotation,
         );
+        #[cfg(test)]
+        pair_tests::record_phase(self, 4);
     }
 
     pub fn mesh(&self) -> super::super::SoftMesh {
@@ -247,6 +241,124 @@ impl Particles {
     pub fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({"points": self.points.iter().map(|p| [p.x*10.0,p.y*10.0]).collect::<Vec<_>>(), "velocities": self.velocities.iter().map(|p| [p.x*10.0,p.y*10.0]).collect::<Vec<_>>(), "triangles": self.triangles.len(), "radius": RADIUS, "stride": STRIDE, "substeps": 4})
     }
+}
+
+fn separate(points: &mut [Vector<f64>]) {
+    if points.len() >= COINCIDENT_MIN_POINTS {
+        let origin = points[0];
+        // Equal finite coordinates subtract to signed zero, so every original
+        // distance is zero and fails the strict lower correction bound. IEEE
+        // equality accepts mixed signed zeros; do not rewrite their bit patterns.
+        if origin.x.is_finite()
+            && origin.y.is_finite()
+            && points[1..].iter().all(|point| {
+                #[cfg(test)]
+                pair_tests::record_coincident_comparison();
+                point.x == origin.x && point.y == origin.y
+            })
+        {
+            #[cfg(test)]
+            pair_tests::record_coincident_skip();
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx") {
+        // SAFETY: the standard detector checks CPU and OS AVX state support.
+        unsafe { separate_avx(points) };
+        return;
+    }
+    separate_scalar(points);
+}
+
+fn separate_scalar(points: &mut [Vector<f64>]) {
+    for a in 0..points.len() {
+        for b in 0..a {
+            let delta = points[a] - points[b];
+            let squared = delta.norm_squared();
+            // sqrt(STRIDE_SQUARED) rounds to STRIDE. NaN retains the sqrt path.
+            if squared >= STRIDE_SQUARED {
+                continue;
+            }
+            let distance = squared.sqrt();
+            if distance > 1e-9 && distance < STRIDE {
+                let correction = delta * ((STRIDE - distance) * 0.25 / distance);
+                points[a] += correction;
+                points[b] -= correction;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+fn separate_avx(points: &mut [Vector<f64>]) {
+    #[cfg(test)]
+    pair_tests::record_avx_entry();
+    for a in 0..points.len() {
+        let mut b = 0;
+        while b < a {
+            let delta = points[a] - points[b];
+            let squared = delta.norm_squared();
+            if squared >= STRIDE_SQUARED {
+                b += 1;
+                // Only an already rejected scalar pair enables lookahead.
+                // All-near configurations therefore make no vector attempts.
+                if a - b >= 4 {
+                    let all_far = four_far_avx(points, a, b);
+                    #[cfg(test)]
+                    pair_tests::record_batch(a, b, all_far);
+                    if all_far {
+                        // None of these four pairs writes a point. Their
+                        // original sequential evaluation sees these same values.
+                        b += 4;
+                    }
+                    // On failure discard every lane. The next scalar iteration
+                    // reloads both points and preserves all near-pair updates.
+                }
+                continue;
+            }
+            let distance = squared.sqrt();
+            if distance > 1e-9 && distance < STRIDE {
+                let correction = delta * ((STRIDE - distance) * 0.25 / distance);
+                points[a] += correction;
+                points[b] -= correction;
+            }
+            b += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx")]
+fn four_far_avx(points: &[Vector<f64>], a: usize, b: usize) -> bool {
+    use std::arch::x86_64::{
+        _CMP_GE_OQ, _mm256_cmp_pd, _mm256_hadd_pd, _mm256_movemask_pd, _mm256_mul_pd,
+        _mm256_set1_pd, _mm256_setr_pd, _mm256_sub_pd,
+    };
+    // Access fields explicitly: no assumption about nalgebra's repr or stride.
+    // Reload a on every attempt because a preceding near pair may move it.
+    let origin = points[a];
+    let center = _mm256_setr_pd(origin.x, origin.y, origin.x, origin.y);
+    let first = _mm256_setr_pd(points[b].x, points[b].y, points[b + 1].x, points[b + 1].y);
+    let second = _mm256_setr_pd(
+        points[b + 2].x,
+        points[b + 2].y,
+        points[b + 3].x,
+        points[b + 3].y,
+    );
+    let first = _mm256_sub_pd(center, first);
+    let second = _mm256_sub_pd(center, second);
+    // nalgebra 0.33.3's Vector2 dot uses separate x*x, y*y, then addition.
+    // Keep those operations separate; do not replace them with FMA.
+    let squared = _mm256_hadd_pd(_mm256_mul_pd(first, first), _mm256_mul_pd(second, second));
+    // hadd orders pairs 0,2,1,3; the uniform threshold and all-lane test do
+    // not depend on that permutation. Ordered comparison rejects every NaN.
+    _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(
+        squared,
+        _mm256_set1_pd(STRIDE_SQUARED),
+    )) == 0b1111
 }
 
 #[cfg(test)]

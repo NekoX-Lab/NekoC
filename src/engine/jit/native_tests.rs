@@ -58,6 +58,364 @@ fn scratch_regions() -> Vec<Op> {
     ]
 }
 
+mod signature_reuse {
+    use super::*;
+    use cranelift_codegen::ir::{ArgumentPurpose, InstructionData, Opcode, SigRef, ValueDef};
+
+    #[derive(Clone, Copy)]
+    struct HelperCall<'a> {
+        address: usize,
+        params: &'a [types::Type],
+        ret: Option<types::Type>,
+        conv: CallConv,
+        effectful: bool,
+    }
+
+    fn signature(params: &[types::Type], ret: Option<types::Type>, conv: CallConv) -> Signature {
+        let mut sig = Signature::new(conv);
+        sig.params.extend(params.iter().copied().map(AbiParam::new));
+        sig.returns.extend(ret.map(AbiParam::new));
+        sig
+    }
+
+    // Emit the real Gen call path. Synthetic addresses allow different ABIs in
+    // IR-only tests; these functions are verified, never compiled or executed.
+    fn emit_calls(
+        context: &mut cranelift_codegen::Context,
+        frontend: &mut FunctionBuilderContext,
+        engine: &Engine,
+        seeds: &[Signature],
+        calls: &[HelperCall<'_>],
+    ) -> Vec<SigRef> {
+        context.func.signature.clear(CallConv::SystemV);
+        let mut builder = FunctionBuilder::new(&mut context.func, frontend);
+        for sig in seeds {
+            builder.import_signature(sig.clone());
+        }
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        let pointer = builder.ins().iconst(types::I64, 0);
+        let number = builder.ins().f64const(0.0);
+        let empty = BTreeSet::new();
+        let mut refs = Vec::new();
+        {
+            let mut generator = Gen {
+                b: &mut builder,
+                engine,
+                ctx: pointer,
+                conv: CallConv::SystemV,
+                slots: pointer,
+                locals: pointer,
+                boxed_slots: &empty,
+                boxed_locals: &empty,
+                values: pointer,
+                local_values: pointer,
+                none: 0,
+                returns: &[],
+                actor_numbers: Vec::new(),
+                unboxed_slots: Vec::new(),
+            };
+            for call in calls {
+                generator.conv = call.conv;
+                generator.actor_numbers.push(((0, 0), number));
+                generator.unboxed_slots.push((false, 0));
+                let args: Vec<_> = call
+                    .params
+                    .iter()
+                    .map(|&ty| match ty {
+                        types::F64 => generator.b.ins().f64const(1.5),
+                        types::I64 => generator.b.ins().iconst(types::I64, 7),
+                        _ => panic!("unsupported test argument: {ty}"),
+                    })
+                    .collect();
+                let result = if call.effectful {
+                    generator.call(call.address, call.params, call.ret, &args)
+                } else {
+                    generator.call_actor_readonly(call.address, call.params, call.ret, &args)
+                };
+                assert_eq!(generator.actor_numbers.is_empty(), call.effectful);
+                assert_eq!(generator.unboxed_slots.is_empty(), call.effectful);
+                generator.invalidate_guards();
+                let inst = generator.b.func.layout.last_inst(entry).unwrap();
+                let sig_ref = generator.b.func.dfg.call_signature(inst).unwrap();
+                assert_eq!(
+                    generator.b.func.dfg.signatures[sig_ref],
+                    signature(call.params, call.ret, call.conv)
+                );
+                assert_eq!(
+                    result.map(|value| generator.b.func.dfg.value_type(value)),
+                    call.ret
+                );
+                let InstructionData::CallIndirect { args: actual, .. } =
+                    &generator.b.func.dfg.insts[inst]
+                else {
+                    panic!("expected indirect call");
+                };
+                let actual = actual.as_slice(&generator.b.func.dfg.value_lists);
+                assert_eq!(&actual[1..], args.as_slice());
+                let ValueDef::Result(callee, _) = generator.b.func.dfg.value_def(actual[0]) else {
+                    panic!("expected callee constant");
+                };
+                assert!(
+                    matches!(generator.b.func.dfg.insts[callee], InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if imm.bits() == call.address as i64)
+                );
+                refs.push(sig_ref);
+            }
+            generator.b.ins().return_(&[]);
+        }
+        builder.seal_all_blocks();
+        builder.finalize();
+        let actual_calls = context
+            .func
+            .layout
+            .blocks()
+            .flat_map(|block| context.func.layout.block_insts(block))
+            .filter(|&inst| context.func.dfg.insts[inst].opcode() == Opcode::CallIndirect)
+            .count();
+        assert_eq!(actual_calls, calls.len());
+        cranelift_codegen::verify_function(
+            &context.func,
+            &settings::Flags::new(settings::builder()),
+        )
+        .unwrap();
+        refs
+    }
+
+    #[test]
+    fn gen_calls_reuse_complete_signatures_and_preserve_each_call() {
+        let e = engine(vec![Op::Halt]);
+        let normal = HelperCall {
+            address: 0x1000,
+            params: &[types::F64],
+            ret: Some(types::F64),
+            conv: CallConv::SystemV,
+            effectful: false,
+        };
+        let calls = [
+            normal,
+            HelperCall {
+                address: 0x2000,
+                ..normal
+            },
+            HelperCall {
+                params: &[types::I64],
+                ..normal
+            },
+            HelperCall {
+                params: &[types::I64, types::F64],
+                ..normal
+            },
+            HelperCall {
+                params: &[types::F64, types::I64],
+                ..normal
+            },
+            HelperCall {
+                params: &[types::I64],
+                ret: None,
+                ..normal
+            },
+            HelperCall {
+                params: &[types::I64],
+                ret: Some(types::I64),
+                ..normal
+            },
+            HelperCall {
+                params: &[],
+                ret: None,
+                ..normal
+            },
+            HelperCall {
+                params: &[],
+                ..normal
+            },
+            HelperCall {
+                params: &[types::I64],
+                conv: CallConv::Fast,
+                ..normal
+            },
+            HelperCall {
+                params: &[types::I64],
+                effectful: true,
+                ..normal
+            },
+        ];
+        let mut context = cranelift_codegen::Context::new();
+        let refs = emit_calls(
+            &mut context,
+            &mut FunctionBuilderContext::new(),
+            &e,
+            &[],
+            &calls,
+        );
+        assert_eq!(context.func.dfg.signatures.len(), 9);
+        assert_eq!(refs.len(), calls.len());
+        assert_eq!(refs[0], refs[1], "callee address is not part of the ABI");
+        assert_eq!(
+            refs[2], refs[10],
+            "effectful calls still share ABI after invalidating guards"
+        );
+        for (a, b) in [(0, 2), (3, 4), (2, 5), (2, 6), (7, 8), (2, 9)] {
+            assert_ne!(refs[a], refs[b]);
+        }
+    }
+
+    #[test]
+    fn gen_calls_reject_preimported_abi_flags_and_return_shape() {
+        let e = engine(vec![Op::Halt]);
+        let base = signature(&[types::I64], Some(types::I64), CallConv::SystemV);
+        let mut seeds = Vec::new();
+        for param in [
+            AbiParam::new(types::I64).uext(),
+            AbiParam::new(types::I64).sext(),
+            AbiParam::special(types::I64, ArgumentPurpose::VMContext),
+        ] {
+            let mut sig = base.clone();
+            sig.params[0] = param;
+            seeds.push(sig);
+        }
+        for ret in [
+            AbiParam::new(types::I64).uext(),
+            AbiParam::new(types::I64).sext(),
+            AbiParam::special(types::I64, ArgumentPurpose::VMContext),
+        ] {
+            let mut sig = base.clone();
+            sig.returns[0] = ret;
+            seeds.push(sig);
+        }
+        let mut different_conv = base.clone();
+        different_conv.call_conv = CallConv::Fast;
+        seeds.push(different_conv);
+        let mut multi_return = base.clone();
+        multi_return.returns.push(AbiParam::new(types::I64));
+        seeds.push(multi_return);
+        for purpose in [
+            ArgumentPurpose::StructReturn,
+            ArgumentPurpose::StructArgument(8),
+            ArgumentPurpose::StructArgument(16),
+        ] {
+            let mut sig = signature(&[types::I64], None, CallConv::SystemV);
+            sig.params[0] = AbiParam::special(types::I64, purpose);
+            seeds.push(sig);
+        }
+        assert_ne!(seeds[seeds.len() - 2], seeds[seeds.len() - 1]);
+        let normal = HelperCall {
+            address: 0x1000,
+            params: &[types::I64],
+            ret: Some(types::I64),
+            conv: CallConv::SystemV,
+            effectful: false,
+        };
+        let void = HelperCall {
+            ret: None,
+            ..normal
+        };
+        let mut context = cranelift_codegen::Context::new();
+        let refs = emit_calls(
+            &mut context,
+            &mut FunctionBuilderContext::new(),
+            &e,
+            &seeds,
+            &[normal, void, normal, void],
+        );
+        assert_eq!(context.func.dfg.signatures.len(), seeds.len() + 2);
+        assert_eq!(refs[0], refs[2]);
+        assert_eq!(refs[1], refs[3]);
+        assert_ne!(refs[0], refs[1]);
+        for sig_ref in refs {
+            assert!(!seeds.contains(&context.func.dfg.signatures[sig_ref]));
+        }
+    }
+
+    #[test]
+    fn gen_signature_reuse_only_reads_the_current_function_after_clear() {
+        let e = engine(vec![Op::Halt]);
+        let call = HelperCall {
+            address: 0x1000,
+            params: &[types::F64],
+            ret: Some(types::F64),
+            conv: CallConv::SystemV,
+            effectful: false,
+        };
+        let mut context = cranelift_codegen::Context::new();
+        let mut frontend = FunctionBuilderContext::new();
+        {
+            let refs = emit_calls(&mut context, &mut frontend, &e, &[], &[call, call]);
+            assert_eq!(refs[0], refs[1]);
+            assert_eq!(context.func.dfg.signatures.len(), 1);
+        }
+        context.clear();
+        // Reoccupy the old sig0 with an incompatible ABI. A stale side cache
+        // would now return an in-range entity of the wrong type.
+        let seeds = [signature(&[types::I64], None, CallConv::SystemV)];
+        let refs = emit_calls(&mut context, &mut frontend, &e, &seeds, &[call, call]);
+        assert_eq!(refs[0], refs[1]);
+        assert_eq!(context.func.dfg.signatures.len(), 2);
+        assert_eq!(
+            context.func.dfg.signatures[refs[0]],
+            signature(call.params, call.ret, call.conv)
+        );
+        let mut fresh = cranelift_codegen::Context::new();
+        emit_calls(
+            &mut fresh,
+            &mut FunctionBuilderContext::new(),
+            &e,
+            &seeds,
+            &[call, call],
+        );
+        assert_eq!(
+            context.func.display().to_string(),
+            fresh.func.display().to_string()
+        );
+    }
+
+    #[test]
+    fn generated_floor_and_ceil_share_abi_and_keep_native_results() {
+        let mut e = engine(vec![
+            Op::Set(0, Expr { end: 2 }),
+            Op::SetLocal(0, Expr { end: 4 }),
+            Op::Halt,
+        ]);
+        e.program.expressions = vec![
+            ExprOp::Slot(1),
+            ExprOp::Unary(Unary::Floor),
+            ExprOp::Slot(1),
+            ExprOp::Unary(Unary::Ceil),
+        ];
+        e.program.expression_starts = vec![0, 0, 2, 2];
+        let conv = e
+            .jit
+            .as_ref()
+            .unwrap()
+            .module
+            .as_ref()
+            .unwrap()
+            .isa()
+            .default_call_conv();
+        let built = build_region(&e, 0, conv).unwrap();
+        let expected = signature(&[types::F64], Some(types::F64), conv);
+        assert_eq!(
+            built
+                .context
+                .func
+                .dfg
+                .signatures
+                .values()
+                .filter(|sig| **sig == expected)
+                .count(),
+            1
+        );
+        assert_eq!(calls_to(&built, h_floor as *const () as usize), 1);
+        assert_eq!(calls_to(&built, h_ceil as *const () as usize), 1);
+        e.jit_compile(0);
+        for value in [-1.5, -0.0, 0.0, 1.5, f64::INFINITY, f64::NEG_INFINITY] {
+            e.slots[1] = value;
+            assert_eq!(e.jit_run(0, 0, 1, 2), Some(2));
+            assert_eq!(e.slots[0].to_bits(), value.floor().to_bits());
+            assert_eq!(e.tasks[0].locals[0].to_bits(), value.ceil().to_bits());
+        }
+    }
+}
+
 const ALL_UNARY: [Unary; 30] = [
     Unary::Neg,
     Unary::Abs,
@@ -2098,4 +2456,435 @@ fn terminal_only_entry_stops_paying_native_trampoline_after_real_sample() {
     e.program.ops[1] = Op::Jump(0);
     e.jit_compile(1);
     assert_eq!(e.jit_try(0, 1, 1, 100), Some(2));
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod floor_native {
+    //! Actual Gen lowering with independent legacy-helper and symbol-route checks.
+    use super::*;
+    use cranelift_codegen::ir::{InstructionData, Opcode};
+    use cranelift_codegen::isa::{OwnedTargetIsa, TargetIsa};
+
+    std::thread_local! {
+        static FLOOR_COUNTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    extern "C" fn legacy_nan_probe(value: f64) -> f64 {
+        FLOOR_COUNTS.with(|counts| {
+            let (legacy, symbol) = counts.get();
+            counts.set((legacy + 1, symbol));
+        });
+        h_floor(value)
+    }
+
+    extern "C" fn floor_symbol_probe(value: f64) -> f64 {
+        FLOOR_COUNTS.with(|counts| {
+            let (legacy, symbol) = counts.get();
+            counts.set((legacy, symbol + 1));
+        });
+        // Never delegate to legacy_nan_probe: the two routes must be distinguishable.
+        value.floor()
+    }
+
+    struct RestoreNanHelper(Option<usize>);
+
+    impl Drop for RestoreNanHelper {
+        fn drop(&mut self) {
+            FLOOR_NAN_HELPER.with(|helper| helper.set(self.0));
+        }
+    }
+
+    fn host_isa() -> OwnedTargetIsa {
+        let mut flags = settings::builder();
+        flags.set("opt_level", "none").unwrap();
+        cranelift_native::builder()
+            .unwrap()
+            .finish(settings::Flags::new(flags))
+            .unwrap()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn controlled_x64_isa(sse41: bool) -> OwnedTargetIsa {
+        let mut flags = settings::builder();
+        flags.set("opt_level", "none").unwrap();
+        let mut builder = cranelift_native::builder_with_options(false).unwrap();
+        builder
+            .set("has_sse41", if sse41 { "true" } else { "false" })
+            .unwrap();
+        builder.set("has_avx", "false").unwrap();
+        let isa = builder.finish(settings::Flags::new(flags)).unwrap();
+        assert_eq!(isa_flag(isa.as_ref(), "has_sse41"), sse41);
+        assert!(!isa_flag(isa.as_ref(), "has_avx"));
+        isa
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn isa_flag(isa: &dyn TargetIsa, name: &str) -> bool {
+        isa.isa_flags()
+            .into_iter()
+            .find(|flag| flag.name == name)
+            .unwrap()
+            .as_bool()
+            .unwrap()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn native_floor_in_isa(isa: &dyn TargetIsa) -> bool {
+        isa_flag(isa, "has_sse41")
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn native_floor_in_isa(_isa: &dyn TargetIsa) -> bool {
+        true
+    }
+
+    fn owner(module: JITModule, ops: usize) -> Box<Jit> {
+        Box::new(Jit {
+            module: Some(module),
+            scratch: None,
+            regions: (0..ops).map(|_| None).collect(),
+            hot: vec![0; ops],
+            terminal_runs: vec![0; ops],
+            next_name: 0,
+            compiles_left: COMPILES_PER_FRAME,
+            timing: None,
+        })
+    }
+
+    fn floor_context(
+        engine: &Engine,
+        conv: CallConv,
+        legacy: bool,
+        probes: bool,
+    ) -> cranelift_codegen::Context {
+        let replacement = probes.then_some(legacy_nan_probe as *const () as usize);
+        let previous = FLOOR_NAN_HELPER.with(|helper| helper.replace(replacement));
+        let _restore = RestoreNanHelper(previous);
+        let mut context = cranelift_codegen::Context::new();
+        context.func.signature = Signature::new(conv);
+        context
+            .func
+            .signature
+            .params
+            .push(AbiParam::new(types::I64));
+        context
+            .func
+            .signature
+            .returns
+            .push(AbiParam::new(types::I64));
+        let mut frontend = FunctionBuilderContext::new();
+        {
+            let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            let raw = builder.block_params(entry)[0];
+            let input = builder.ins().bitcast(types::F64, MemFlags::new(), raw);
+            let pointer = builder.ins().iconst(types::I64, 0);
+            let empty = BTreeSet::new();
+            {
+                let mut generator = Gen {
+                    b: &mut builder,
+                    engine,
+                    ctx: pointer,
+                    conv,
+                    slots: pointer,
+                    locals: pointer,
+                    boxed_slots: &empty,
+                    boxed_locals: &empty,
+                    values: pointer,
+                    local_values: pointer,
+                    none: 0,
+                    returns: &[],
+                    actor_numbers: vec![((0, 0), input)],
+                    unboxed_slots: vec![(false, 0)],
+                };
+                let result = if legacy {
+                    // Frozen old arm, rather than another candidate matcher/emitter.
+                    generator.call1(h_floor as *const () as usize, input)
+                } else {
+                    generator.unary(Unary::Floor, input)
+                };
+                assert_eq!(generator.actor_numbers, [((0, 0), input)]);
+                assert_eq!(generator.unboxed_slots, [(false, 0)]);
+                let bits = generator
+                    .b
+                    .ins()
+                    .bitcast(types::I64, MemFlags::new(), result);
+                generator.b.ins().return_(&[bits]);
+            }
+            let instructions: Vec<_> = builder
+                .func
+                .layout
+                .blocks()
+                .flat_map(|block| builder.func.layout.block_insts(block))
+                .collect();
+            let calls: Vec<_> = instructions
+                .iter()
+                .copied()
+                .filter(|&inst| builder.func.dfg.insts[inst].opcode() == Opcode::CallIndirect)
+                .collect();
+            assert_eq!(calls.len(), 1);
+            let InstructionData::CallIndirect { args, .. } = &builder.func.dfg.insts[calls[0]]
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                args.as_slice(&builder.func.dfg.value_lists)[1],
+                input,
+                "helper must receive untouched a"
+            );
+            if !legacy {
+                assert_eq!(
+                    instructions
+                        .iter()
+                        .filter(|&&inst| builder.func.dfg.insts[inst].opcode() == Opcode::Floor)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    instructions
+                        .iter()
+                        .filter(|&&inst| builder.func.dfg.insts[inst].opcode() == Opcode::Brif)
+                        .count(),
+                    1
+                );
+                assert!(
+                    !instructions
+                        .iter()
+                        .any(|&inst| builder.func.dfg.insts[inst].opcode() == Opcode::Select)
+                );
+            }
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+        cranelift_codegen::verify_function(
+            &context.func,
+            &settings::Flags::new(settings::builder()),
+        )
+        .unwrap();
+        context
+    }
+
+    type BitsFloor = unsafe extern "C" fn(u64) -> u64;
+
+    struct FloorProgram {
+        // Retains the real round4 quiescent module owner until all calls return.
+        _owner: Box<Jit>,
+        candidate: BitsFloor,
+        legacy: BitsFloor,
+        native_floor: bool,
+    }
+
+    impl FloorProgram {
+        fn candidate(&self, bits: u64) -> u64 {
+            // SAFETY: host-generated I64->I64 C ABI; _owner remains live for this call.
+            unsafe { (self.candidate)(bits) }
+        }
+
+        fn legacy(&self, bits: u64) -> u64 {
+            // SAFETY: same signature/owner condition as candidate.
+            unsafe { (self.legacy)(bits) }
+        }
+    }
+
+    fn compile_floor(
+        owner: &mut Jit,
+        engine: &Engine,
+        name: &str,
+        legacy: bool,
+        probes: bool,
+    ) -> BitsFloor {
+        let module = owner.module.as_mut().unwrap();
+        let conv = module.isa().default_call_conv();
+        let mut context = floor_context(engine, conv, legacy, probes);
+        let id = module
+            .declare_function(name, Linkage::Local, &context.func.signature)
+            .unwrap();
+        module.define_function(id, &mut context).unwrap();
+        module.finalize_definitions().unwrap();
+        let address = module.get_finalized_function(id);
+        module.clear_context(&mut context);
+        // SAFETY: this host Function was defined with exactly I64->I64 and C ABI.
+        // The caller keeps owner alive; no function pointer is exposed outside tests.
+        unsafe { std::mem::transmute::<*const u8, BitsFloor>(address) }
+    }
+
+    fn program(isa: OwnedTargetIsa, probes: bool) -> FloorProgram {
+        let native_floor = native_floor_in_isa(isa.as_ref());
+        assert_eq!(
+            isa.flags().libcall_call_conv(),
+            settings::LibcallCallConv::IsaDefault
+        );
+        #[cfg(windows)]
+        assert_eq!(isa.default_call_conv(), CallConv::WindowsFastcall);
+        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+        let symbol = if probes {
+            floor_symbol_probe as *const () as *const u8
+        } else {
+            h_floor as *const () as *const u8
+        };
+        builder.symbol("floor", symbol);
+        builder.symbol_lookup_fn(Box::new(|name| {
+            assert_ne!(name, "floor", "floor escaped the explicit symbol table");
+            None
+        }));
+        let mut owner = owner(JITModule::new(builder), 0);
+        let e = engine(vec![Op::Halt]);
+        let candidate = compile_floor(&mut owner, &e, "floor_candidate", false, probes);
+        let legacy = compile_floor(&mut owner, &e, "floor_legacy", true, false);
+        FloorProgram {
+            _owner: owner,
+            candidate,
+            legacy,
+            native_floor,
+        }
+    }
+
+    fn inputs() -> Vec<u64> {
+        let mut bits = vec![
+            0x7ff0_0000_0000_0001,
+            0xfff0_0000_0000_0001,
+            0x7ff8_0000_0000_0000,
+            0xfff8_0000_0000_0000,
+            0x7ff8_1234_5678_9abc,
+            0xfff8_1234_5678_9abc,
+            0x7fff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0x7ff0_0000_0000_0000,
+            0xfff0_0000_0000_0000,
+            0,
+            0x8000_0000_0000_0000,
+            1,
+            0x8000_0000_0000_0001,
+            0x000f_ffff_ffff_ffff,
+            0x800f_ffff_ffff_ffff,
+            0x0010_0000_0000_0000,
+            0x8010_0000_0000_0000,
+            0x7fef_ffff_ffff_ffff,
+            0xffef_ffff_ffff_ffff,
+        ];
+        for value in [
+            -1.5_f64,
+            -1.0,
+            -0.5,
+            0.5,
+            1.0,
+            1.5,
+            4_503_599_627_370_496.0,
+            9_007_199_254_740_992.0,
+        ] {
+            let raw = value.to_bits();
+            bits.extend([
+                raw - 1,
+                raw,
+                raw + 1,
+                (raw - 1) ^ (1 << 63),
+                raw ^ (1 << 63),
+                (raw + 1) ^ (1 << 63),
+            ]);
+        }
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        for _ in 0..1024 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            bits.push(state);
+        }
+        bits
+    }
+
+    fn check_bits(program: &FloorProgram) {
+        for bits in inputs() {
+            let expected = program.legacy(std::hint::black_box(bits));
+            let actual = program.candidate(std::hint::black_box(bits));
+            assert_eq!(actual, expected, "input bits {bits:016x}");
+        }
+    }
+
+    fn check_routes(program: &FloorProgram) {
+        for bits in inputs() {
+            // Reference runs before reset and uses the real, uncounted old helper.
+            let expected_bits = program.legacy(std::hint::black_box(bits));
+            let is_nan = f64::from_bits(bits).is_nan();
+            FLOOR_COUNTS.with(|counts| counts.set((0, 0)));
+            let actual = program.candidate(std::hint::black_box(bits));
+            let counts = FLOOR_COUNTS.with(|counts| counts.get());
+            assert_eq!(actual, expected_bits, "input bits {bits:016x}");
+            let expected_counts = if is_nan {
+                (1, 0)
+            } else if program.native_floor {
+                (0, 0)
+            } else {
+                (0, 1)
+            };
+            assert_eq!(counts, expected_counts, "route for {bits:016x}");
+        }
+    }
+
+    #[test]
+    fn floor_actual_gen_matches_legacy_bits_host() {
+        check_bits(&program(host_isa(), false));
+    }
+
+    #[test]
+    fn floor_actual_gen_probe_routes_host() {
+        check_routes(&program(host_isa(), true));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn floor_actual_gen_matches_legacy_bits_sse2() {
+        check_bits(&program(controlled_x64_isa(false), false));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn floor_actual_gen_probe_routes_sse2() {
+        check_routes(&program(controlled_x64_isa(false), true));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn floor_actual_gen_probe_routes_sse41_without_avx() {
+        let program = program(controlled_x64_isa(true), true);
+        if std::is_x86_feature_detected!("sse4.1") {
+            check_routes(&program);
+        } else {
+            eprintln!("SSE4.1 route compiled/finalized only; execution skipped on this host");
+        }
+    }
+
+    #[test]
+    fn floor_actual_gen_compiles_aarch64() {
+        let mut flags = settings::builder();
+        flags.set("opt_level", "none").unwrap();
+        let isa = cranelift_codegen::isa::lookup("aarch64-linux-android".parse().unwrap())
+            .unwrap()
+            .finish(settings::Flags::new(flags))
+            .unwrap();
+        let e = engine(vec![Op::Halt]);
+        let mut context = floor_context(&e, isa.default_call_conv(), false, false);
+        let code = context
+            .compile(isa.as_ref(), &mut Default::default())
+            .unwrap();
+        assert!(!code.code_buffer().is_empty());
+        // Code formation only: never execute foreign target bytes on the host.
+    }
+
+    #[test]
+    fn floor_actual_gen_region_uses_native_context_and_keeps_bits() {
+        let mut e = engine(vec![Op::Set(0, Expr { end: 2 }), Op::Halt]);
+        let reference = program(host_isa(), false);
+        e.program.expressions = vec![ExprOp::Slot(1), ExprOp::Unary(Unary::Floor)];
+        e.program.expression_starts = vec![0, 0];
+        e.jit_compile(0);
+        for bits in inputs() {
+            let value = f64::from_bits(bits);
+            let expected = reference.legacy(std::hint::black_box(bits));
+            e.slots[1] = value;
+            assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+            assert_eq!(e.slots[0].to_bits(), expected, "region input {bits:016x}");
+        }
+    }
 }

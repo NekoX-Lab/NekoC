@@ -88,6 +88,10 @@ const OFF_LOCALS: i32 = 16;
 const OFF_FUEL: i32 = 24;
 
 type Entry = unsafe extern "C" fn(*mut NativeContext, u64) -> u64;
+#[cfg(test)]
+std::thread_local! {
+    static FLOOR_NAN_HELPER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
 #[derive(Clone)]
 struct Region {
@@ -217,7 +221,9 @@ impl Jit {
             .ok()?
             .finish(settings::Flags::new(flags))
             .ok()?;
-        let module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+        builder.symbol("floor", h_floor as *const () as *const u8);
+        let module = JITModule::new(builder);
         Some(Box::new(Self {
             module: Some(module),
             scratch: None,
@@ -1317,10 +1323,36 @@ impl Gen<'_, '_> {
         ret: Option<types::Type>,
         args: &[Value],
     ) -> Option<Value> {
-        let mut sig = Signature::new(self.conv);
-        sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
-        sig.returns.extend(ret.map(AbiParam::new));
-        let sig = self.b.import_signature(sig);
+        // Compare borrowed ABI data before constructing Signature's Vecs.
+        // No reference is retained across this Function's clear_context.
+        let cached = self
+            .b
+            .func
+            .dfg
+            .signatures
+            .iter()
+            .find_map(|(sig_ref, sig)| {
+                (sig.call_conv == self.conv
+                    && sig
+                        .params
+                        .iter()
+                        .copied()
+                        .eq(params.iter().copied().map(AbiParam::new))
+                    && sig
+                        .returns
+                        .iter()
+                        .copied()
+                        .eq(ret.into_iter().map(AbiParam::new)))
+                .then_some(sig_ref)
+            });
+        let sig = if let Some(sig) = cached {
+            sig
+        } else {
+            let mut sig = Signature::new(self.conv);
+            sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+            sig.returns.extend(ret.map(AbiParam::new));
+            self.b.import_signature(sig)
+        };
         let callee = self.b.ins().iconst(types::I64, address as i64);
         let call = self.b.ins().call_indirect(sig, callee, args);
         self.b.inst_results(call).first().copied()
@@ -1825,12 +1857,38 @@ impl Gen<'_, '_> {
         }
     }
 
+    fn floor_preserving_nan(&mut self, a: Value) -> Value {
+        let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), a);
+        let magnitude = self.b.ins().band_imm(bits, 0x7fff_ffff_ffff_ffff_i64);
+        let is_nan = self.b.ins().icmp_imm(
+            IntCC::UnsignedGreaterThan,
+            magnitude,
+            0x7ff0_0000_0000_0000_i64,
+        );
+        let fast = self.b.create_block();
+        let nan = self.b.create_block();
+        let merge = self.b.create_block();
+        let result = self.b.append_block_param(merge, types::F64);
+        self.b.ins().brif(is_nan, nan, &[], fast, &[]);
+        self.b.switch_to_block(fast);
+        let rounded = self.b.ins().floor(a);
+        self.b.ins().jump(merge, &[rounded.into()]);
+        self.b.switch_to_block(nan);
+        let helper = h_floor as *const () as usize;
+        #[cfg(test)]
+        let helper = FLOOR_NAN_HELPER.with(|slot| slot.get()).unwrap_or(helper);
+        let rounded = self.call1(helper, a);
+        self.b.ins().jump(merge, &[rounded.into()]);
+        self.b.switch_to_block(merge);
+        result
+    }
+
     fn unary(&mut self, op: Unary, a: Value) -> Value {
         match op {
             Unary::Neg => self.b.ins().fneg(a),
             Unary::Abs => self.b.ins().fabs(a),
             Unary::Sqrt => self.b.ins().sqrt(a),
-            Unary::Floor => self.call1(h_floor as *const () as usize, a),
+            Unary::Floor => self.floor_preserving_nan(a),
             Unary::Ceil => self.call1(h_ceil as *const () as usize, a),
             Unary::Round => {
                 let half = self.b.ins().f64const(0.5);

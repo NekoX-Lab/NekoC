@@ -250,7 +250,7 @@ fn scalar_clone_preserves_bits_handles_and_rope_cache_state() {
 }
 
 #[test]
-fn clone_memo_boundaries_match_tree_oracle_with_shared_distinct_nodes() {
+fn graph_clone_sizes_match_tree_oracle_with_shared_distinct_nodes() {
     for count in [1, 2, 3, 4, 5, 8, 9, 12, 64] {
         let root = list(Vec::new());
         let children: Vec<Cell> = (1..count)
@@ -275,7 +275,7 @@ fn clone_memo_boundaries_match_tree_oracle_with_shared_distinct_nodes() {
 }
 
 #[test]
-fn spilled_memo_releases_unique_root_and_all_multilevel_shared_children() {
+fn graph_memo_releases_unique_root_and_all_multilevel_shared_children() {
     let first = list(vec![Cell::Number(7.0)]);
     let second = list(vec![Cell::Number(11.0)]);
     let shared = Rc::new(RefCell::new(vec![
@@ -291,7 +291,7 @@ fn spilled_memo_releases_unique_root_and_all_multilevel_shared_children() {
         ("second".into(), Cell::List(second.clone())),
         ("left".into(), Cell::List(left.clone())),
     ]));
-    // DFS memo order: root, left, shared, first, second (List spills), right.
+    // DFS memo order: root, left, shared, first, second, right.
     // Every edge points down this DAG; no descendant points to the root.
     let root = list(vec![
         Cell::List(left),
@@ -329,7 +329,7 @@ fn spilled_memo_releases_unique_root_and_all_multilevel_shared_children() {
     // This is the same ownership operation used by the frozen KN helper.
     let actual_items = match Rc::try_unwrap(snapshot) {
         Ok(items) => items.into_inner(),
-        Err(_) => panic!("spilled memo retained an otherwise unique root"),
+        Err(_) => panic!("graph memo retained an otherwise unique root"),
     };
     assert!(root_weak.upgrade().is_none());
     let expected_items = legacy_items(&root);
@@ -344,6 +344,45 @@ fn spilled_memo_releases_unique_root_and_all_multilevel_shared_children() {
     assert!(shared_weak.upgrade().is_none());
     assert!(first_weak.upgrade().is_none());
     assert!(second_weak.upgrade().is_none());
+}
+
+#[test]
+fn borrow_panics_release_partial_graph_owners_at_multiple_depths() {
+    for blocked_index in [1, 3, 5] {
+        let marker: Rc<str> = "partial graph owner marker".into();
+        let children: Vec<_> = (0..6)
+            .map(|_| list(vec![Cell::Costume(marker.clone())]))
+            .collect();
+        let mut items: Vec<_> = children.iter().cloned().map(Cell::List).collect();
+        items.push(Cell::List(children[0].clone()));
+        let root = list(items);
+        let source = Cell::List(root.clone());
+        let before = graph(std::slice::from_ref(&source)).0;
+        let owners_before = Rc::strong_count(&marker);
+        let guard = children[blocked_index].borrow_mut();
+        for legacy in [false, true] {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                if legacy {
+                    legacy_clone(&source)
+                } else {
+                    source.deep_clone()
+                }
+            }));
+            assert!(result.is_err());
+            assert_eq!(Rc::strong_count(&marker), owners_before);
+        }
+        drop(guard);
+        assert_eq!(graph(std::slice::from_ref(&source)).0, before);
+        let actual = check_clone(&source);
+        let Cell::List(snapshot) = actual else {
+            unreachable!()
+        };
+        assert_eq!(Rc::strong_count(&snapshot), 1);
+        let weak = Rc::downgrade(&snapshot);
+        drop(snapshot);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(Rc::strong_count(&marker), owners_before);
+    }
 }
 
 #[test]
@@ -387,7 +426,7 @@ fn nonroot_cycles_and_cross_property_aliases_keep_unique_root() {
 }
 
 #[test]
-fn overflow_then_midi_root_back_reference_keeps_complete_snapshot() {
+fn larger_graph_then_midi_root_back_reference_keeps_complete_snapshot() {
     let root = list(Vec::new());
     let first = list(vec![Cell::Number(1.0)]);
     let second = list(vec![Cell::Number(2.0)]);

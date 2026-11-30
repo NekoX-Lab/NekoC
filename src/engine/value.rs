@@ -31,74 +31,6 @@ pub enum Cell {
     Midi(Rc<Cell>),
 }
 
-type CloneKey = (bool, usize);
-type CloneEntry = (CloneKey, Cell);
-
-// One memo belongs to one complete graph copy. Small graphs need no tree nodes.
-enum CloneSeen {
-    Inline {
-        entries: [Option<CloneEntry>; 4],
-        len: usize,
-    },
-    Tree(BTreeMap<CloneKey, Cell>),
-}
-
-impl Default for CloneSeen {
-    fn default() -> Self {
-        Self::Inline {
-            entries: std::array::from_fn(|_| None),
-            len: 0,
-        }
-    }
-}
-
-impl CloneSeen {
-    fn get(&self, key: &CloneKey) -> Option<&Cell> {
-        match self {
-            Self::Inline { entries, len } => {
-                for (entry_key, value) in entries[..*len].iter().flatten() {
-                    if entry_key == key {
-                        return Some(value);
-                    }
-                }
-                None
-            }
-            Self::Tree(seen) => seen.get(key),
-        }
-    }
-
-    // The caller returns on a get() hit, so every inserted key is new.
-    fn insert_unseen(&mut self, key: CloneKey, value: Cell) {
-        match self {
-            Self::Inline { entries, len } if *len < entries.len() => {
-                entries[*len] = Some((key, value));
-                *len += 1;
-            }
-            Self::Tree(seen) => {
-                seen.insert(key, value);
-            }
-            Self::Inline { .. } => self.spill_and_insert(key, value),
-        }
-    }
-
-    // Keep the moved array out of the recursive graph walk's stack frame.
-    #[cold]
-    #[inline(never)]
-    fn spill_and_insert(&mut self, key: CloneKey, value: Cell) {
-        let previous = std::mem::replace(self, Self::Tree(BTreeMap::new()));
-        let Self::Inline { entries, .. } = previous else {
-            unreachable!("only a full inline memo spills");
-        };
-        let Self::Tree(seen) = self else {
-            unreachable!("memo was replaced with a tree");
-        };
-        for (entry_key, entry_value) in entries.into_iter().flatten() {
-            seen.insert(entry_key, entry_value);
-        }
-        seen.insert(key, value);
-    }
-}
-
 impl Cell {
     /// Strict equality search, with the needle tag dispatched once rather than
     /// once per item. Lists/costumes retain reference identity, NaN never matches.
@@ -345,10 +277,10 @@ impl Cell {
             _ => self.clone(),
         }
     }
-    // Keep the inline memo's storage out of scalar-only callers' stack frames.
+    // Keep graph memo work out of scalar-only callers' stack frames.
     #[inline(never)]
     fn deep_clone_graph(&self) -> Self {
-        fn copy(value: &Cell, seen: &mut CloneSeen) -> Cell {
+        fn copy(value: &Cell, seen: &mut BTreeMap<(bool, usize), Cell>) -> Cell {
             let key = match value {
                 Cell::List(v) => (false, Rc::as_ptr(v) as usize),
                 Cell::Object(v) => (true, Rc::as_ptr(v) as usize),
@@ -362,14 +294,14 @@ impl Cell {
                 Cell::List(v) => {
                     let out = Rc::new(RefCell::new(Vec::new()));
                     let cell = Cell::List(out.clone());
-                    seen.insert_unseen(key, cell.clone());
+                    seen.insert(key, cell.clone());
                     *out.borrow_mut() = v.borrow().iter().map(|v| copy(v, seen)).collect();
                     cell
                 }
                 Cell::Object(v) => {
                     let out = Rc::new(RefCell::new(Vec::new()));
                     let cell = Cell::Object(out.clone());
-                    seen.insert_unseen(key, cell.clone());
+                    seen.insert(key, cell.clone());
                     *out.borrow_mut() = v
                         .borrow()
                         .iter()
@@ -380,7 +312,7 @@ impl Cell {
                 _ => unreachable!(),
             }
         }
-        let mut seen = CloneSeen::default();
+        let mut seen = BTreeMap::new();
         let cloned = copy(self, &mut seen);
         // KN copy_items must observe only graph-owned root references.
         drop(seen);
