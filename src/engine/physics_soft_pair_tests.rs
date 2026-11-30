@@ -8,12 +8,46 @@ struct Observation {
     coincident_comparisons: usize,
     batches: Vec<(usize, usize, bool)>,
     phases: Vec<(u8, Vec<u64>)>,
+    dense_attempts: usize,
+    dense_declines: usize,
+    dense_areas: Vec<(usize, usize)>,
+    dense_completed: usize,
+    dense_fallbacks: Vec<(usize, usize, usize, DenseFallback)>,
+    dense_pairs: Vec<(usize, usize, usize)>,
+    dense_corrections: Vec<(usize, usize, usize)>,
+    dense_epochs: Vec<(usize, usize, usize)>,
+    dense_suffix_pairs: Vec<(usize, usize, usize)>,
+    dense_trace: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DenseFallback {
+    PointMapping,
+    Relocation,
+    RowEndMapping,
+    RowEndCapacity,
 }
 
 std::thread_local! {
+    static DENSE_TRACE_REQUESTED: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
     static OBSERVATION: std::cell::RefCell<Option<Observation>> = const {
         std::cell::RefCell::new(None)
     };
+}
+
+fn with_dense_trace<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DENSE_TRACE_REQUESTED.with(|flag| flag.set(self.0));
+        }
+    }
+    let reset = Reset(DENSE_TRACE_REQUESTED.with(|flag| flag.replace(true)));
+    let result = run();
+    drop(reset);
+    result
 }
 
 fn observe(run: impl FnOnce()) -> Observation {
@@ -25,13 +59,107 @@ fn observe(run: impl FnOnce()) -> Observation {
             });
         }
     }
-    OBSERVATION.with(|slot| assert!(slot.replace(Some(Observation::default())).is_none()));
+    let observation = Observation {
+        dense_trace: DENSE_TRACE_REQUESTED.with(|flag| flag.get()),
+        ..Observation::default()
+    };
+    OBSERVATION.with(|slot| assert!(slot.replace(Some(observation)).is_none()));
     let reset = Reset;
     run();
     let result = OBSERVATION.with(|slot| slot.borrow_mut().take().unwrap());
     drop(reset);
     result
 }
+
+pub(super) fn dense_trace_enabled() -> bool {
+    OBSERVATION.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|state| state.dense_trace)
+    })
+}
+
+pub(super) fn record_dense_attempt() {
+    OBSERVATION.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.dense_attempts += 1;
+        }
+    });
+}
+
+pub(super) fn record_dense_decline() {
+    OBSERVATION.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.dense_declines += 1;
+        }
+    });
+}
+
+pub(super) fn record_dense_prepared(area: usize) {
+    OBSERVATION.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.dense_areas.push((state.dense_attempts - 1, area));
+        }
+    });
+}
+
+pub(super) fn record_dense_completed() {
+    OBSERVATION.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.dense_completed += 1;
+        }
+    });
+}
+
+pub(super) fn record_dense_fallback(a: usize, b: usize, reason: DenseFallback) {
+    OBSERVATION.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state
+                .dense_fallbacks
+                .push((state.dense_attempts - 1, a, b, reason));
+        }
+    });
+}
+
+enum DenseTraceKind {
+    Pair,
+    Correction,
+    Epoch,
+    Suffix,
+}
+
+fn record_dense_trace(a: usize, b: usize, kind: DenseTraceKind) {
+    OBSERVATION.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut().filter(|state| state.dense_trace) {
+            let event = (state.dense_attempts.saturating_sub(1), a, b);
+            match kind {
+                DenseTraceKind::Pair => state.dense_pairs.push(event),
+                DenseTraceKind::Correction => state.dense_corrections.push(event),
+                DenseTraceKind::Epoch => state.dense_epochs.push(event),
+                DenseTraceKind::Suffix => state.dense_suffix_pairs.push(event),
+            }
+        }
+    });
+}
+
+pub(super) fn record_dense_pair(a: usize, b: usize) {
+    record_dense_trace(a, b, DenseTraceKind::Pair);
+}
+
+pub(super) fn record_dense_correction(a: usize, b: usize) {
+    record_dense_trace(a, b, DenseTraceKind::Correction);
+}
+
+pub(super) fn record_dense_epoch(a: usize, cursor: usize) {
+    record_dense_trace(a, cursor, DenseTraceKind::Epoch);
+}
+
+pub(super) fn record_dense_suffix_pair(a: usize, b: usize) {
+    record_dense_trace(a, b, DenseTraceKind::Suffix);
+}
+
+#[path = "physics_soft_dense_tests.rs"]
+mod dense_tests;
 
 #[cfg(target_arch = "x86_64")]
 pub(super) fn record_avx_entry() {

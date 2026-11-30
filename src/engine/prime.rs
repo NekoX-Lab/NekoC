@@ -63,13 +63,45 @@ impl Montgomery {
 
     fn mul(&self, a: u64, b: u64) -> u64 {
         debug_assert!(a < self.n && b < self.n);
-        let t = u128::from(a) * u128::from(b);
-        let m = (t as u64).wrapping_mul(self.negative_inverse);
-        // t < 2^106 and m*n < 2^117, so the sum fits below 2^118.
-        // It is divisible by R=2^64, and the quotient is below
-        // n+n^2/R < 2*n. One subtraction gives a canonical residue.
-        let u = ((t + u128::from(m) * u128::from(self.n)) >> 64) as u64;
-        if u >= self.n { u - self.n } else { u }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let n = self.n;
+            let nprime = self.negative_inverse;
+            let result: u64;
+            // Register-only REDC. Early operands protect every later input;
+            // NEG supplies exactly the carry of tlo + plo.
+            unsafe {
+                core::arch::asm!(
+                    "mul {rhs}",
+                    "mov {rhs}, rax",
+                    "imul rax, {np}",
+                    "mov {np}, rdx",
+                    "mul {modulus}",
+                    "neg {rhs}",
+                    "adc rdx, {np}",
+                    "mov rax, rdx",
+                    "sub rax, {modulus}",
+                    "cmovb rax, rdx",
+                    rhs = inout(reg) b => _,
+                    np = inout(reg) nprime => _,
+                    modulus = in(reg) n,
+                    inout("rax") a => result,
+                    out("rdx") _,
+                    options(nomem, nostack),
+                );
+            }
+            result
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let t = u128::from(a) * u128::from(b);
+            let m = (t as u64).wrapping_mul(self.negative_inverse);
+            // t < 2^106 and m*n < 2^117, so the sum fits below 2^118.
+            // It is divisible by R=2^64, and the quotient is below
+            // n+n^2/R < 2*n. One subtraction gives a canonical residue.
+            let u = ((t + u128::from(m) * u128::from(self.n)) >> 64) as u64;
+            if u >= self.n { u - self.n } else { u }
+        }
     }
 
     fn encode(&self, a: u64) -> u64 {
@@ -613,3 +645,7 @@ mod tests {
         Montgomery::new(3_825_123_056_546_413_051);
     }
 }
+
+#[cfg(test)]
+#[path = "prime_r8_montgomery_tests.rs"]
+mod r8_montgomery_tests;

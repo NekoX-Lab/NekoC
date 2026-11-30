@@ -1225,6 +1225,8 @@ struct Gen<'a, 'b> {
     engine: &'a Engine,
     ctx: Value,
     conv: CallConv,
+    /// Configured target capability; never infer this from the executing host.
+    native_floor: bool,
     slots: Value,
     locals: Value,
     boxed_slots: &'a BTreeSet<usize>,
@@ -1858,6 +1860,14 @@ impl Gen<'_, '_> {
     }
 
     fn floor_preserving_nan(&mut self, a: Value) -> Value {
+        let helper = h_floor as *const () as usize;
+        #[cfg(test)]
+        let helper = FLOOR_NAN_HELPER.with(|slot| slot.get()).unwrap_or(helper);
+        // A target without native rounding would turn floor into a libcall.
+        // Keep the original helper call, without adding the NaN guard/CFG.
+        if !self.native_floor {
+            return self.call1(helper, a);
+        }
         let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), a);
         let magnitude = self.b.ins().band_imm(bits, 0x7fff_ffff_ffff_ffff_i64);
         let is_nan = self.b.ins().icmp_imm(
@@ -1874,13 +1884,60 @@ impl Gen<'_, '_> {
         let rounded = self.b.ins().floor(a);
         self.b.ins().jump(merge, &[rounded.into()]);
         self.b.switch_to_block(nan);
-        let helper = h_floor as *const () as usize;
-        #[cfg(test)]
-        let helper = FLOOR_NAN_HELPER.with(|slot| slot.get()).unwrap_or(helper);
         let rounded = self.call1(helper, a);
         self.b.ins().jump(merge, &[rounded.into()]);
         self.b.switch_to_block(merge);
         result
+    }
+
+    /// Unary::Whole accepts finite integers only. ValueExpr::Whole has a
+    /// different typed contract (including +/-Infinity) and must not use this.
+    fn whole_number(&mut self, a: Value) -> Value {
+        let bits = self.b.ins().bitcast(types::I64, MemFlags::new(), a);
+        let magnitude = self.b.ins().band_imm(bits, 0x7fff_ffff_ffff_ffff_i64);
+        let exponent = self.b.ins().ushr_imm(magnitude, 52);
+        let large = self.b.create_block();
+        let small = self.b.create_block();
+        let subunit = self.b.create_block();
+        let fractional = self.b.create_block();
+        let merge = self.b.create_block();
+        let flag = self.b.append_block_param(merge, types::I8);
+
+        let high = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, exponent, 1075);
+        self.b.ins().brif(high, large, &[], small, &[]);
+        self.b.switch_to_block(large);
+        // All finite f64s of magnitude >= 2^52 are integral; exponent 2047
+        // includes both infinities and every quiet/signaling NaN payload.
+        let finite = self.b.ins().icmp_imm(IntCC::NotEqual, exponent, 2047);
+        self.b.ins().jump(merge, &[finite.into()]);
+
+        self.b.switch_to_block(small);
+        let below_one = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, exponent, 1023);
+        self.b.ins().brif(below_one, subunit, &[], fractional, &[]);
+        self.b.switch_to_block(subunit);
+        let zero = self.b.ins().icmp_imm(IntCC::Equal, magnitude, 0);
+        self.b.ins().jump(merge, &[zero.into()]);
+
+        self.b.switch_to_block(fractional);
+        // Dominated by exponent <1075 and >=1023: shift is exactly 1..=52.
+        // Never compute this shift eagerly on either other path.
+        let limit = self.b.ins().iconst(types::I64, 1075);
+        let shift = self.b.ins().isub(limit, exponent);
+        let one = self.b.ins().iconst(types::I64, 1);
+        let upper_bit = self.b.ins().ishl(one, shift);
+        let mask = self.b.ins().iadd_imm(upper_bit, -1);
+        let fraction = self.b.ins().band(magnitude, mask);
+        let integral = self.b.ins().icmp_imm(IntCC::Equal, fraction, 0);
+        self.b.ins().jump(merge, &[integral.into()]);
+
+        self.b.switch_to_block(merge);
+        self.number(flag)
     }
 
     fn unary(&mut self, op: Unary, a: Value) -> Value {
@@ -1894,6 +1951,17 @@ impl Gen<'_, '_> {
                 let half = self.b.ins().f64const(0.5);
                 let v = self.b.ins().fadd(a, half);
                 self.call1(h_floor as *const () as usize, v)
+            }
+            Unary::Whole => self.whole_number(a),
+            Unary::Positive => {
+                let zero = self.b.ins().f64const(0.0);
+                let flag = self.b.ins().fcmp(FloatCC::GreaterThan, a, zero);
+                self.number(flag)
+            }
+            Unary::Negative => {
+                let zero = self.b.ins().f64const(0.0);
+                let flag = self.b.ins().fcmp(FloatCC::LessThan, a, zero);
+                self.number(flag)
             }
             Unary::Not => {
                 let t = self.truth(a);
@@ -2546,7 +2614,9 @@ struct BuiltRegion {
 }
 
 // Keep IR generation independent of executable memory so other backends can be
-// checked on the CI host without ever executing foreign machine code.
+// checked on the CI host without ever executing foreign machine code. This
+// ABI-only wrapper conservatively uses helpers; ISA-specific tests below pass
+// the configured target's rounding capability explicitly.
 #[cfg(test)]
 fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRegion> {
     let mut context = cranelift_codegen::Context::new();
@@ -2556,7 +2626,15 @@ fn build_region(engine: &Engine, entry: usize, conv: CallConv) -> Option<BuiltRe
         entries,
         written_slots,
         written_locals,
-    } = build_region_into(engine, entry, conv, &mut context, &mut frontend, &analysis)?;
+    } = build_region_into(
+        engine,
+        entry,
+        conv,
+        false,
+        &mut context,
+        &mut frontend,
+        &analysis,
+    )?;
     Some(BuiltRegion {
         context,
         entries,
@@ -2569,6 +2647,7 @@ fn build_region_into(
     engine: &Engine,
     entry: usize,
     conv: CallConv,
+    native_floor: bool,
     context: &mut cranelift_codegen::Context,
     frontend: &mut FunctionBuilderContext,
     analysis: &analysis::Analysis<'_>,
@@ -2686,6 +2765,7 @@ fn build_region_into(
             engine,
             ctx,
             conv,
+            native_floor,
             slots,
             locals,
             boxed_slots: &boxed_slots,
@@ -2755,6 +2835,7 @@ fn compile(jit: &mut Jit, engine: &Engine, entry: usize) -> Option<(Region, Vec<
             engine,
             entry,
             module.isa().default_call_conv(),
+            module.isa().has_round(),
             &mut scratch.context,
             &mut scratch.frontend,
             &analysis,
@@ -3171,6 +3252,7 @@ mod tests {
             engine,
             ctx: a,
             conv,
+            native_floor: false,
             slots: a,
             locals: a,
             boxed_slots: &empty,

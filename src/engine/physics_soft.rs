@@ -9,6 +9,9 @@ const STRIDE_SQUARED: f64 = STRIDE * STRIDE;
 const RADIUS: f64 = 1.2;
 const COINCIDENT_MIN_POINTS: usize = 32;
 
+#[path = "physics_soft_dense.rs"]
+mod dense;
+
 /// Rest topology is generated from the decoded costume, never oracle points.
 /// The regular alpha lattice and local triangle projections deliberately do not
 /// claim to reproduce the player's contour/Voronoi/pressure solver.
@@ -261,6 +264,9 @@ fn separate(points: &mut [Vector<f64>]) {
             pair_tests::record_coincident_skip();
             return;
         }
+    }
+    if matches!(dense::try_dense(points), dense::Attempt::Finished) {
+        return;
     }
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx") {

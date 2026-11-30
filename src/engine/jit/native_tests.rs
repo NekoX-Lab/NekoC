@@ -104,6 +104,7 @@ mod signature_reuse {
                 engine,
                 ctx: pointer,
                 conv: CallConv::SystemV,
+                native_floor: false,
                 slots: pointer,
                 locals: pointer,
                 boxed_slots: &empty,
@@ -733,6 +734,7 @@ fn compile_scratch_clears_state_and_matches_fresh_region_ir() {
                 &e,
                 pc,
                 conv,
+                false,
                 &mut scratch.context,
                 &mut scratch.frontend,
                 &analysis,
@@ -2469,6 +2471,7 @@ mod floor_native {
         static FLOOR_COUNTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     }
 
+    // Counts both the native path's NaN helper and the direct non-native fallback.
     extern "C" fn legacy_nan_probe(value: f64) -> f64 {
         FLOOR_COUNTS.with(|counts| {
             let (legacy, symbol) = counts.get();
@@ -2513,6 +2516,7 @@ mod floor_native {
             .unwrap();
         builder.set("has_avx", "false").unwrap();
         let isa = builder.finish(settings::Flags::new(flags)).unwrap();
+        assert_eq!(isa.has_round(), sse41);
         assert_eq!(isa_flag(isa.as_ref(), "has_sse41"), sse41);
         assert!(!isa_flag(isa.as_ref(), "has_avx"));
         isa
@@ -2526,16 +2530,6 @@ mod floor_native {
             .unwrap()
             .as_bool()
             .unwrap()
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    fn native_floor_in_isa(isa: &dyn TargetIsa) -> bool {
-        isa_flag(isa, "has_sse41")
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    fn native_floor_in_isa(_isa: &dyn TargetIsa) -> bool {
-        true
     }
 
     fn owner(module: JITModule, ops: usize) -> Box<Jit> {
@@ -2553,10 +2547,12 @@ mod floor_native {
 
     fn floor_context(
         engine: &Engine,
-        conv: CallConv,
+        isa: &dyn TargetIsa,
         legacy: bool,
         probes: bool,
     ) -> cranelift_codegen::Context {
+        let conv = isa.default_call_conv();
+        let native_floor = isa.has_round();
         let replacement = probes.then_some(legacy_nan_probe as *const () as usize);
         let previous = FLOOR_NAN_HELPER.with(|helper| helper.replace(replacement));
         let _restore = RestoreNanHelper(previous);
@@ -2588,6 +2584,7 @@ mod floor_native {
                     engine,
                     ctx: pointer,
                     conv,
+                    native_floor,
                     slots: pointer,
                     locals: pointer,
                     boxed_slots: &empty,
@@ -2634,20 +2631,21 @@ mod floor_native {
                 input,
                 "helper must receive untouched a"
             );
-            if !legacy {
+            {
+                let expected_native = usize::from(!legacy && native_floor);
                 assert_eq!(
                     instructions
                         .iter()
                         .filter(|&&inst| builder.func.dfg.insts[inst].opcode() == Opcode::Floor)
                         .count(),
-                    1
+                    expected_native
                 );
                 assert_eq!(
                     instructions
                         .iter()
                         .filter(|&&inst| builder.func.dfg.insts[inst].opcode() == Opcode::Brif)
                         .count(),
-                    1
+                    expected_native
                 );
                 assert!(
                     !instructions
@@ -2696,8 +2694,7 @@ mod floor_native {
         probes: bool,
     ) -> BitsFloor {
         let module = owner.module.as_mut().unwrap();
-        let conv = module.isa().default_call_conv();
-        let mut context = floor_context(engine, conv, legacy, probes);
+        let mut context = floor_context(engine, module.isa(), legacy, probes);
         let id = module
             .declare_function(name, Linkage::Local, &context.func.signature)
             .unwrap();
@@ -2711,7 +2708,7 @@ mod floor_native {
     }
 
     fn program(isa: OwnedTargetIsa, probes: bool) -> FloorProgram {
-        let native_floor = native_floor_in_isa(isa.as_ref());
+        let native_floor = isa.has_round();
         assert_eq!(
             isa.flags().libcall_call_conv(),
             settings::LibcallCallConv::IsaDefault
@@ -2811,12 +2808,10 @@ mod floor_native {
             let actual = program.candidate(std::hint::black_box(bits));
             let counts = FLOOR_COUNTS.with(|counts| counts.get());
             assert_eq!(actual, expected_bits, "input bits {bits:016x}");
-            let expected_counts = if is_nan {
+            let expected_counts = if is_nan || !program.native_floor {
                 (1, 0)
-            } else if program.native_floor {
-                (0, 0)
             } else {
-                (0, 1)
+                (0, 0)
             };
             assert_eq!(counts, expected_counts, "route for {bits:016x}");
         }
@@ -2864,12 +2859,40 @@ mod floor_native {
             .finish(settings::Flags::new(flags))
             .unwrap();
         let e = engine(vec![Op::Halt]);
-        let mut context = floor_context(&e, isa.default_call_conv(), false, false);
+        assert!(isa.has_round(), "AArch64 must retain the native Floor path");
+        let mut context = floor_context(&e, isa.as_ref(), false, false);
         let code = context
             .compile(isa.as_ref(), &mut Default::default())
             .unwrap();
         assert!(!code.code_buffer().is_empty());
         // Code formation only: never execute foreign target bytes on the host.
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn floor_region_sse2_uses_direct_helper_without_libcall() {
+        let mut e = engine(vec![Op::Set(0, Expr { end: 2 }), Op::Halt]);
+        let reference = program(controlled_x64_isa(false), false);
+        e.program.expressions = vec![ExprOp::Slot(1), ExprOp::Unary(Unary::Floor)];
+        e.program.expression_starts = vec![0, 0];
+        let mut builder = JITBuilder::with_isa(controlled_x64_isa(false), default_libcall_names());
+        builder.symbol("floor", floor_symbol_probe as *const () as *const u8);
+        builder.symbol_lookup_fn(Box::new(|name| panic!("unexpected symbol lookup: {name}")));
+        e.jit = Some(owner(JITModule::new(builder), e.program.ops.len()));
+        let previous = FLOOR_NAN_HELPER
+            .with(|helper| helper.replace(Some(legacy_nan_probe as *const () as usize)));
+        let _restore = RestoreNanHelper(previous);
+        // Exercise compile -> build_region_into -> Gen capability propagation.
+        e.jit_compile(0);
+        for bits in inputs() {
+            let value = f64::from_bits(bits);
+            let expected = reference.legacy(std::hint::black_box(bits));
+            e.slots[1] = value;
+            FLOOR_COUNTS.with(|counts| counts.set((0, 0)));
+            assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+            assert_eq!(e.slots[0].to_bits(), expected, "region input {bits:016x}");
+            assert_eq!(FLOOR_COUNTS.with(|counts| counts.get()), (1, 0));
+        }
     }
 
     #[test]
@@ -2885,6 +2908,1110 @@ mod floor_native {
             e.slots[1] = value;
             assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
             assert_eq!(e.slots[0].to_bits(), expected, "region input {bits:016x}");
+        }
+    }
+    // UNAPPLIED: insert as a child of the existing native_tests::floor_native
+    // module to reuse its verified ISA builders and quiescent Jit owner helper.
+    // This module tests Whole; no Floor emitter is used as the candidate/oracle.
+    mod whole_candidate {
+        use super::*;
+
+        fn whole_context(
+            engine: &Engine,
+            conv: CallConv,
+            legacy: bool,
+        ) -> cranelift_codegen::Context {
+            let mut context = cranelift_codegen::Context::new();
+            context.func.signature = Signature::new(conv);
+            context
+                .func
+                .signature
+                .params
+                .push(AbiParam::new(types::I64));
+            context
+                .func
+                .signature
+                .returns
+                .push(AbiParam::new(types::I64));
+            let mut frontend = FunctionBuilderContext::new();
+            {
+                let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+                let entry = builder.create_block();
+                builder.append_block_params_for_function_params(entry);
+                builder.switch_to_block(entry);
+                let raw = builder.block_params(entry)[0];
+                let input = builder.ins().bitcast(types::F64, MemFlags::new(), raw);
+                let pointer = builder.ins().iconst(types::I64, 0);
+                let empty = BTreeSet::new();
+                {
+                    let mut generator = Gen {
+                        b: &mut builder,
+                        engine,
+                        ctx: pointer,
+                        conv,
+                        native_floor: false,
+                        slots: pointer,
+                        locals: pointer,
+                        boxed_slots: &empty,
+                        boxed_locals: &empty,
+                        values: pointer,
+                        local_values: pointer,
+                        none: 0,
+                        returns: &[],
+                        actor_numbers: vec![((0, 0), input)],
+                        unboxed_slots: vec![(false, 0)],
+                    };
+                    let result = if legacy {
+                        // Exact frozen generic arm: static Unary pointer plus the
+                        // original f64 passed to the real h_unary -> Unary::apply.
+                        let op = static_unary(Unary::Whole);
+                        let at = generator
+                            .b
+                            .ins()
+                            .iconst(types::I64, op as *const Unary as i64);
+                        generator
+                            .call_actor_readonly(
+                                h_unary as *const () as usize,
+                                &[types::I64, types::F64],
+                                Some(types::F64),
+                                &[at, input],
+                            )
+                            .unwrap()
+                    } else {
+                        generator.unary(Unary::Whole, input)
+                    };
+                    assert_eq!(generator.actor_numbers, [((0, 0), input)]);
+                    assert_eq!(generator.unboxed_slots, [(false, 0)]);
+                    let output = generator
+                        .b
+                        .ins()
+                        .bitcast(types::I64, MemFlags::new(), result);
+                    generator.b.ins().return_(&[output]);
+                }
+                let instructions: Vec<_> = builder
+                    .func
+                    .layout
+                    .blocks()
+                    .flat_map(|block| builder.func.layout.block_insts(block))
+                    .collect();
+                let count = |opcode| {
+                    instructions
+                        .iter()
+                        .filter(|&&inst| builder.func.dfg.insts[inst].opcode() == opcode)
+                        .count()
+                };
+                assert_eq!(count(Opcode::CallIndirect), usize::from(legacy));
+                assert_eq!(count(Opcode::Call), 0);
+                assert_eq!(count(Opcode::Ishl), usize::from(!legacy));
+                assert_eq!(count(Opcode::Brif), if legacy { 0 } else { 2 });
+                if legacy {
+                    let call = instructions
+                        .iter()
+                        .copied()
+                        .find(|&inst| builder.func.dfg.insts[inst].opcode() == Opcode::CallIndirect)
+                        .unwrap();
+                    let InstructionData::CallIndirect { args, .. } = &builder.func.dfg.insts[call]
+                    else {
+                        unreachable!()
+                    };
+                    let arguments = args.as_slice(&builder.func.dfg.value_lists);
+                    assert_eq!(arguments.len(), 3);
+                    assert_eq!(arguments[2], input, "legacy must receive original bits");
+                }
+                builder.seal_all_blocks();
+                builder.finalize();
+            }
+            cranelift_codegen::verify_function(
+                &context.func,
+                &settings::Flags::new(settings::builder()),
+            )
+            .unwrap();
+            context
+        }
+
+        struct WholeProgram {
+            _owner: Box<Jit>,
+            candidate: BitsFloor,
+            legacy: BitsFloor,
+        }
+
+        impl WholeProgram {
+            fn candidate(&self, bits: u64) -> u64 {
+                // SAFETY: host ISA, exact raw-I64 C ABI and live owning Jit.
+                unsafe { (self.candidate)(bits) }
+            }
+            fn legacy(&self, bits: u64) -> u64 {
+                // SAFETY: same signature and owner lifetime as candidate.
+                unsafe { (self.legacy)(bits) }
+            }
+        }
+
+        fn compile_whole(owner: &mut Jit, e: &Engine, name: &str, legacy: bool) -> BitsFloor {
+            let module = owner.module.as_mut().unwrap();
+            let mut context = whole_context(e, module.isa().default_call_conv(), legacy);
+            let id = module
+                .declare_function(name, Linkage::Local, &context.func.signature)
+                .unwrap();
+            module.define_function(id, &mut context).unwrap();
+            module.finalize_definitions().unwrap();
+            let address = module.get_finalized_function(id);
+            module.clear_context(&mut context);
+            // SAFETY: signature I64->I64 with the host's C ABI; owner outlives calls.
+            unsafe { std::mem::transmute::<*const u8, BitsFloor>(address) }
+        }
+
+        fn program(isa: OwnedTargetIsa) -> WholeProgram {
+            let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+            builder.symbol_lookup_fn(Box::new(|name| {
+                panic!("Whole unexpectedly needs symbol {name}")
+            }));
+            let mut owner = owner(JITModule::new(builder), 0);
+            let e = engine(vec![Op::Halt]);
+            let candidate = compile_whole(&mut owner, &e, "whole_candidate", false);
+            let legacy = compile_whole(&mut owner, &e, "whole_legacy", true);
+            WholeProgram {
+                _owner: owner,
+                candidate,
+                legacy,
+            }
+        }
+
+        fn whole_inputs() -> Vec<u64> {
+            let mantissas = [
+                0,
+                1,
+                2,
+                3,
+                0x0000_0000_ffff_ffff,
+                0x0007_ffff_ffff_ffff,
+                0x0008_0000_0000_0000,
+                0x000f_ffff_ffff_fffe,
+                0x000f_ffff_ffff_ffff,
+            ];
+            let mut inputs = Vec::new();
+            for exponent in 0..=2047_u64 {
+                for mantissa in mantissas {
+                    for sign in [0, 1_u64 << 63] {
+                        inputs.push(sign | (exponent << 52) | mantissa);
+                    }
+                }
+            }
+            // Every fractional-bit boundary, including integer 3 where a
+            // nonzero mantissa alone must NOT mean nonintegral.
+            for exponent in 1023..1075_u64 {
+                let shift = 1075 - exponent;
+                for mantissa in [
+                    0,
+                    (1_u64 << shift) - 1,
+                    1_u64 << shift,
+                    (1_u64 << shift) + 1,
+                ] {
+                    // At exponent 1023, 1<<52 is the implicit bit, not a stored
+                    // mantissa. Mask it back to the fraction field for raw inputs.
+                    for sign in [0, 1_u64 << 63] {
+                        inputs.push(sign | (exponent << 52) | (mantissa & 0x000f_ffff_ffff_ffff));
+                    }
+                }
+            }
+            let mut random = 0x6a09_e667_f3bc_c909_u64;
+            for _ in 0..4096 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                inputs.push(random);
+            }
+            inputs
+        }
+
+        fn check(program: &WholeProgram) {
+            for bits in whole_inputs() {
+                let expected = program.legacy(std::hint::black_box(bits));
+                assert!(
+                    expected == 0 || expected == 1.0_f64.to_bits(),
+                    "old Whole returned noncanonical bool"
+                );
+                assert_eq!(expected, Unary::Whole.apply(f64::from_bits(bits)).to_bits());
+                assert_eq!(
+                    program.candidate(std::hint::black_box(bits)),
+                    expected,
+                    "Whole {bits:016x}"
+                );
+            }
+        }
+
+        #[test]
+        fn whole_actual_gen_matches_old_helper_host() {
+            check(&program(host_isa()));
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn whole_actual_gen_matches_old_helper_minimum_sse2() {
+            check(&program(controlled_x64_isa(false)));
+        }
+
+        #[test]
+        fn whole_actual_gen_compiles_aarch64() {
+            let mut flags = settings::builder();
+            flags.set("opt_level", "none").unwrap();
+            let isa = cranelift_codegen::isa::lookup("aarch64-linux-android".parse().unwrap())
+                .unwrap()
+                .finish(settings::Flags::new(flags))
+                .unwrap();
+            let e = engine(vec![Op::Halt]);
+            let mut context = whole_context(&e, isa.default_call_conv(), false);
+            let code = context
+                .compile(isa.as_ref(), &mut Default::default())
+                .unwrap();
+            assert!(!code.code_buffer().is_empty());
+            // Formation only; never call foreign target bytes on this host.
+        }
+
+        #[test]
+        fn whole_region_preserves_rawbits_and_value_whole_infinity_contract() {
+            let mut e = engine(vec![Op::Set(0, Expr { end: 2 }), Op::Halt]);
+            e.program.expressions = vec![ExprOp::Slot(1), ExprOp::Unary(Unary::Whole)];
+            e.program.expression_starts = vec![0, 0];
+            e.program.values = vec![ValueExpr::Global(1), ValueExpr::Whole(0)];
+            e.jit_compile(0);
+            for bits in whole_inputs() {
+                let value = f64::from_bits(bits);
+                e.slots[1] = value;
+                e.values[1] = None;
+                assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+                assert_eq!(
+                    e.slots[0].to_bits(),
+                    Unary::Whole.apply(value).to_bits(),
+                    "region {bits:016x}"
+                );
+                assert_eq!(
+                    e.slots[1].to_bits(),
+                    bits,
+                    "Whole must not mutate the input slot"
+                );
+            }
+            for value in [f64::INFINITY, f64::NEG_INFINITY] {
+                e.slots[1] = value;
+                e.values[1] = None;
+                assert_eq!(Unary::Whole.apply(value).to_bits(), 0);
+                assert!(
+                    matches!(e.eval_value(1, 1), Cell::Bool(true)),
+                    "ValueExpr Whole must still accept Infinity"
+                );
+            }
+        }
+
+        #[test]
+        fn whole_kn_public_parser_produces_real_native_unary() {
+            let mut project = crate::studio::document::Document::blank().value().clone();
+            let actor_key = project["actors"]["actorsDict"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            let actor_id = project["actors"]["actorsDict"][&actor_key]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            project["variables"]["variablesDict"] = serde_json::json!({
+                "whole-in": { "id":"whole-in", "name":"whole-in", "value":3.5,
+                    "type":"any", "isGlobal":true, "currentEntityId":actor_id,
+                    "visible":false, "position":{"x":0,"y":0} },
+                "whole-out": { "id":"whole-out", "name":"whole-out", "value":0,
+                    "type":"any", "isGlobal":true, "currentEntityId":actor_id,
+                    "visible":false, "position":{"x":0,"y":0} }
+            });
+            project["actors"]["actorsDict"][&actor_key]["nekoBlockJsonList"] = serde_json::json!([{
+                "id":"whole-live-start", "type":"on_running_group_activated", "next":{
+                    "id":"whole-live-store", "type":"variables_set", "fields":{"variable":"whole-out"},
+                    "inputs":{"value":{
+                        "id":"whole-live-predicate", "type":"math_number_property", "fields":{"type":"integer"},
+                        "inputs":{"num":{
+                            "id":"whole-live-read", "type":"variables_get", "fields":{"variable":"whole-in"}
+                        }}
+                    }}
+                }
+            }]);
+            let program = Program::compile(&project).unwrap();
+            assert!(matches!(program.semantics, RuntimeSemantics::KnCurrent));
+            assert!(
+                program
+                    .expressions
+                    .iter()
+                    .any(|op| matches!(op, ExprOp::Unary(Unary::Whole))),
+                "must reach the production Unary through the real KN parser"
+            );
+            assert!(
+                !program
+                    .values
+                    .iter()
+                    .any(|value| matches!(value, ValueExpr::Whole(_))),
+                "this fixture must not substitute the distinct Kitten4 typed Whole"
+            );
+            assert_eq!(program.scripts.len(), 1);
+            let entry = program.scripts[0].start;
+            let input_slot = program
+                .variable_names
+                .iter()
+                .position(|name| name == "whole-in")
+                .unwrap();
+            let output_slot = program
+                .variable_names
+                .iter()
+                .position(|name| name == "whole-out")
+                .unwrap();
+            let mut native = Engine::new(program);
+            native.use_virtual_clock();
+            native.start();
+            assert!(!native.tasks.is_empty());
+            let actor = native.tasks[0].actor;
+            native.current_task = 0;
+            native.enable_jit_profile();
+            assert!(matches!(native.program.ops[entry], Op::SetValue(_, _)));
+            native.jit_compile(entry);
+            for bits in [
+                0,
+                1_u64 << 63,
+                1,
+                0x3fe0_0000_0000_0000,
+                0x3ff0_0000_0000_0000,
+                0x3ff8_0000_0000_0000,
+                0x4330_0000_0000_0000,
+                0x7fef_ffff_ffff_ffff,
+                0x7ff0_0000_0000_0000,
+                0xfff0_0000_0000_0000,
+                0x7ff0_0000_0000_0001,
+                0xfff8_1234_5678_9abc,
+            ] {
+                let value = f64::from_bits(bits);
+                native.slots[input_slot] = value;
+                native.values[input_slot] = None;
+                assert_eq!(native.jit_run(0, entry, actor, 1), Some(1));
+                let Cell::Number(actual) = native.global_value(output_slot) else {
+                    panic!("KN Unary output must remain a Number");
+                };
+                assert_eq!(
+                    actual.to_bits(),
+                    Unary::Whole.apply(value).to_bits(),
+                    "public KN {bits:016x}"
+                );
+            }
+            assert_eq!(native.jit_profile()["delegated_ops"], 0);
+            assert_eq!(native.jit_profile()["node_calls"], 0);
+        }
+    }
+    // UNAPPLIED: insert as a child of the existing native_tests::floor_native
+    // module to reuse its verified ISA builders and quiescent Jit owner helper.
+    // This module tests Positive; no Floor emitter is used as the candidate/oracle.
+    mod positive_candidate {
+        use super::*;
+
+        fn positive_context(
+            engine: &Engine,
+            conv: CallConv,
+            legacy: bool,
+        ) -> cranelift_codegen::Context {
+            let mut context = cranelift_codegen::Context::new();
+            context.func.signature = Signature::new(conv);
+            context
+                .func
+                .signature
+                .params
+                .push(AbiParam::new(types::I64));
+            context
+                .func
+                .signature
+                .returns
+                .push(AbiParam::new(types::I64));
+            let mut frontend = FunctionBuilderContext::new();
+            {
+                let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+                let entry = builder.create_block();
+                builder.append_block_params_for_function_params(entry);
+                builder.switch_to_block(entry);
+                let raw = builder.block_params(entry)[0];
+                let input = builder.ins().bitcast(types::F64, MemFlags::new(), raw);
+                let pointer = builder.ins().iconst(types::I64, 0);
+                let empty = BTreeSet::new();
+                {
+                    let mut generator = Gen {
+                        b: &mut builder,
+                        engine,
+                        ctx: pointer,
+                        conv,
+                        native_floor: false,
+                        slots: pointer,
+                        locals: pointer,
+                        boxed_slots: &empty,
+                        boxed_locals: &empty,
+                        values: pointer,
+                        local_values: pointer,
+                        none: 0,
+                        returns: &[],
+                        actor_numbers: vec![((0, 0), input)],
+                        unboxed_slots: vec![(false, 0)],
+                    };
+                    let result = if legacy {
+                        // Exact frozen generic arm: static Unary pointer plus the
+                        // original f64 passed to the real h_unary -> Unary::apply.
+                        let op = static_unary(Unary::Positive);
+                        let at = generator
+                            .b
+                            .ins()
+                            .iconst(types::I64, op as *const Unary as i64);
+                        generator
+                            .call_actor_readonly(
+                                h_unary as *const () as usize,
+                                &[types::I64, types::F64],
+                                Some(types::F64),
+                                &[at, input],
+                            )
+                            .unwrap()
+                    } else {
+                        generator.unary(Unary::Positive, input)
+                    };
+                    assert_eq!(generator.actor_numbers, [((0, 0), input)]);
+                    assert_eq!(generator.unboxed_slots, [(false, 0)]);
+                    let output = generator
+                        .b
+                        .ins()
+                        .bitcast(types::I64, MemFlags::new(), result);
+                    generator.b.ins().return_(&[output]);
+                }
+                let instructions: Vec<_> = builder
+                    .func
+                    .layout
+                    .blocks()
+                    .flat_map(|block| builder.func.layout.block_insts(block))
+                    .collect();
+                let count = |opcode| {
+                    instructions
+                        .iter()
+                        .filter(|&&inst| builder.func.dfg.insts[inst].opcode() == opcode)
+                        .count()
+                };
+                assert_eq!(count(Opcode::CallIndirect), usize::from(legacy));
+                assert_eq!(count(Opcode::Call), 0);
+                assert_eq!(count(Opcode::Ishl), 0);
+                assert_eq!(count(Opcode::Brif), 0);
+                assert_eq!(count(Opcode::Fcmp), usize::from(!legacy));
+                assert_eq!(count(Opcode::Fabs), 0);
+                if legacy {
+                    let call = instructions
+                        .iter()
+                        .copied()
+                        .find(|&inst| builder.func.dfg.insts[inst].opcode() == Opcode::CallIndirect)
+                        .unwrap();
+                    let InstructionData::CallIndirect { args, .. } = &builder.func.dfg.insts[call]
+                    else {
+                        unreachable!()
+                    };
+                    let arguments = args.as_slice(&builder.func.dfg.value_lists);
+                    assert_eq!(arguments.len(), 3);
+                    assert_eq!(arguments[2], input, "legacy must receive original bits");
+                }
+                builder.seal_all_blocks();
+                builder.finalize();
+            }
+            cranelift_codegen::verify_function(
+                &context.func,
+                &settings::Flags::new(settings::builder()),
+            )
+            .unwrap();
+            context
+        }
+
+        struct PositiveProgram {
+            _owner: Box<Jit>,
+            candidate: BitsFloor,
+            legacy: BitsFloor,
+        }
+
+        impl PositiveProgram {
+            fn candidate(&self, bits: u64) -> u64 {
+                // SAFETY: host ISA, exact raw-I64 C ABI and live owning Jit.
+                unsafe { (self.candidate)(bits) }
+            }
+            fn legacy(&self, bits: u64) -> u64 {
+                // SAFETY: same signature and owner lifetime as candidate.
+                unsafe { (self.legacy)(bits) }
+            }
+        }
+
+        fn compile_positive(owner: &mut Jit, e: &Engine, name: &str, legacy: bool) -> BitsFloor {
+            let module = owner.module.as_mut().unwrap();
+            let mut context = positive_context(e, module.isa().default_call_conv(), legacy);
+            let id = module
+                .declare_function(name, Linkage::Local, &context.func.signature)
+                .unwrap();
+            module.define_function(id, &mut context).unwrap();
+            module.finalize_definitions().unwrap();
+            let address = module.get_finalized_function(id);
+            module.clear_context(&mut context);
+            // SAFETY: signature I64->I64 with the host's C ABI; owner outlives calls.
+            unsafe { std::mem::transmute::<*const u8, BitsFloor>(address) }
+        }
+
+        fn program(isa: OwnedTargetIsa) -> PositiveProgram {
+            let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+            builder.symbol_lookup_fn(Box::new(|name| {
+                panic!("Positive unexpectedly needs symbol {name}")
+            }));
+            let mut owner = owner(JITModule::new(builder), 0);
+            let e = engine(vec![Op::Halt]);
+            let candidate = compile_positive(&mut owner, &e, "positive_candidate", false);
+            let legacy = compile_positive(&mut owner, &e, "positive_legacy", true);
+            PositiveProgram {
+                _owner: owner,
+                candidate,
+                legacy,
+            }
+        }
+
+        fn positive_inputs() -> Vec<u64> {
+            // Parent inputs cover signed q/s NaNs, infinities, zeros,
+            // subnormals, finite boundaries and deterministic raw random values.
+            let mut bits = super::inputs();
+            bits.extend([
+                0x0000_0000_0000_0001,
+                0x8000_0000_0000_0001,
+                0x0010_0000_0000_0000,
+                0x8010_0000_0000_0000,
+                0x3ff0_0000_0000_0000,
+                0xbff0_0000_0000_0000,
+                0x7fef_ffff_ffff_ffff,
+                0xffef_ffff_ffff_ffff,
+            ]);
+            bits
+        }
+        fn check(program: &PositiveProgram) {
+            for bits in positive_inputs() {
+                let expected = program.legacy(std::hint::black_box(bits));
+                assert!(
+                    expected == 0 || expected == 1.0_f64.to_bits(),
+                    "old Positive returned noncanonical bool"
+                );
+                assert_eq!(
+                    expected,
+                    Unary::Positive.apply(f64::from_bits(bits)).to_bits()
+                );
+                assert_eq!(
+                    program.candidate(std::hint::black_box(bits)),
+                    expected,
+                    "Positive {bits:016x}"
+                );
+            }
+        }
+
+        #[test]
+        fn positive_actual_gen_matches_old_helper_host() {
+            check(&program(host_isa()));
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn positive_actual_gen_matches_old_helper_minimum_sse2() {
+            check(&program(controlled_x64_isa(false)));
+        }
+
+        #[test]
+        fn positive_actual_gen_compiles_aarch64() {
+            let mut flags = settings::builder();
+            flags.set("opt_level", "none").unwrap();
+            let isa = cranelift_codegen::isa::lookup("aarch64-linux-android".parse().unwrap())
+                .unwrap()
+                .finish(settings::Flags::new(flags))
+                .unwrap();
+            let e = engine(vec![Op::Halt]);
+            let mut context = positive_context(&e, isa.default_call_conv(), false);
+            let code = context
+                .compile(isa.as_ref(), &mut Default::default())
+                .unwrap();
+            assert!(!code.code_buffer().is_empty());
+            // Formation only; never call foreign target bytes on this host.
+        }
+
+        #[test]
+        fn positive_region_preserves_rawbits() {
+            let mut e = engine(vec![Op::Set(0, Expr { end: 2 }), Op::Halt]);
+            e.program.expressions = vec![ExprOp::Slot(1), ExprOp::Unary(Unary::Positive)];
+            e.program.expression_starts = vec![0, 0];
+            e.jit_compile(0);
+            for bits in positive_inputs() {
+                let value = f64::from_bits(bits);
+                e.slots[1] = value;
+                e.values[1] = None;
+                assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+                assert_eq!(
+                    e.slots[0].to_bits(),
+                    Unary::Positive.apply(value).to_bits(),
+                    "region {bits:016x}"
+                );
+                assert_eq!(
+                    e.slots[1].to_bits(),
+                    bits,
+                    "Positive must not mutate the input slot"
+                );
+            }
+        }
+
+        #[test]
+        fn positive_kn_public_parser_produces_real_native_unary() {
+            let mut project = crate::studio::document::Document::blank().value().clone();
+            let actor_key = project["actors"]["actorsDict"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            let actor_id = project["actors"]["actorsDict"][&actor_key]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            project["variables"]["variablesDict"] = serde_json::json!({
+                "positive-in": { "id":"positive-in", "name":"positive-in", "value":3.5,
+                    "type":"any", "isGlobal":true, "currentEntityId":actor_id,
+                    "visible":false, "position":{"x":0,"y":0} },
+                "positive-out": { "id":"positive-out", "name":"positive-out", "value":0,
+                    "type":"any", "isGlobal":true, "currentEntityId":actor_id,
+                    "visible":false, "position":{"x":0,"y":0} }
+            });
+            project["actors"]["actorsDict"][&actor_key]["nekoBlockJsonList"] = serde_json::json!([{
+                "id":"positive-live-start", "type":"on_running_group_activated", "next":{
+                    "id":"positive-live-store", "type":"variables_set", "fields":{"variable":"positive-out"},
+                    "inputs":{"value":{
+                        "id":"positive-live-predicate", "type":"math_number_property", "fields":{"type":"positive"},
+                        "inputs":{"num":{
+                            "id":"positive-live-read", "type":"variables_get", "fields":{"variable":"positive-in"}
+                        }}
+                    }}
+                }
+            }]);
+            let program = Program::compile(&project).unwrap();
+            assert!(matches!(program.semantics, RuntimeSemantics::KnCurrent));
+            assert!(
+                program
+                    .expressions
+                    .iter()
+                    .any(|op| matches!(op, ExprOp::Unary(Unary::Positive))),
+                "must reach the production Unary through the real KN parser"
+            );
+            assert!(
+                !program
+                    .values
+                    .iter()
+                    .any(|value| matches!(value, ValueExpr::Whole(_))),
+                "this fixture must not substitute the distinct Kitten4 typed Whole"
+            );
+            assert_eq!(program.scripts.len(), 1);
+            let entry = program.scripts[0].start;
+            let input_slot = program
+                .variable_names
+                .iter()
+                .position(|name| name == "positive-in")
+                .unwrap();
+            let output_slot = program
+                .variable_names
+                .iter()
+                .position(|name| name == "positive-out")
+                .unwrap();
+            let mut native = Engine::new(program);
+            native.use_virtual_clock();
+            native.start();
+            assert!(!native.tasks.is_empty());
+            let actor = native.tasks[0].actor;
+            native.current_task = 0;
+            native.enable_jit_profile();
+            assert!(matches!(native.program.ops[entry], Op::SetValue(_, _)));
+            native.jit_compile(entry);
+            for bits in [
+                0,
+                1_u64 << 63,
+                1,
+                0x3fe0_0000_0000_0000,
+                0x3ff0_0000_0000_0000,
+                0x3ff8_0000_0000_0000,
+                0x4330_0000_0000_0000,
+                0x7fef_ffff_ffff_ffff,
+                0x7ff0_0000_0000_0000,
+                0xfff0_0000_0000_0000,
+                0x7ff0_0000_0000_0001,
+                0xfff8_1234_5678_9abc,
+            ] {
+                let value = f64::from_bits(bits);
+                native.slots[input_slot] = value;
+                native.values[input_slot] = None;
+                assert_eq!(native.jit_run(0, entry, actor, 1), Some(1));
+                let Cell::Number(actual) = native.global_value(output_slot) else {
+                    panic!("KN Unary output must remain a Number");
+                };
+                assert_eq!(
+                    actual.to_bits(),
+                    Unary::Positive.apply(value).to_bits(),
+                    "public KN {bits:016x}"
+                );
+            }
+            assert_eq!(native.jit_profile()["delegated_ops"], 0);
+            assert_eq!(native.jit_profile()["node_calls"], 0);
+        }
+    }
+    // UNAPPLIED: insert as a child of the existing native_tests::floor_native
+    // module to reuse its verified ISA builders and quiescent Jit owner helper.
+    // This module tests Negative; no Floor emitter is used as the candidate/oracle.
+    mod negative_candidate {
+        use super::*;
+
+        fn negative_context(
+            engine: &Engine,
+            conv: CallConv,
+            legacy: bool,
+        ) -> cranelift_codegen::Context {
+            let mut context = cranelift_codegen::Context::new();
+            context.func.signature = Signature::new(conv);
+            context
+                .func
+                .signature
+                .params
+                .push(AbiParam::new(types::I64));
+            context
+                .func
+                .signature
+                .returns
+                .push(AbiParam::new(types::I64));
+            let mut frontend = FunctionBuilderContext::new();
+            {
+                let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+                let entry = builder.create_block();
+                builder.append_block_params_for_function_params(entry);
+                builder.switch_to_block(entry);
+                let raw = builder.block_params(entry)[0];
+                let input = builder.ins().bitcast(types::F64, MemFlags::new(), raw);
+                let pointer = builder.ins().iconst(types::I64, 0);
+                let empty = BTreeSet::new();
+                {
+                    let mut generator = Gen {
+                        b: &mut builder,
+                        engine,
+                        ctx: pointer,
+                        conv,
+                        native_floor: false,
+                        slots: pointer,
+                        locals: pointer,
+                        boxed_slots: &empty,
+                        boxed_locals: &empty,
+                        values: pointer,
+                        local_values: pointer,
+                        none: 0,
+                        returns: &[],
+                        actor_numbers: vec![((0, 0), input)],
+                        unboxed_slots: vec![(false, 0)],
+                    };
+                    let result = if legacy {
+                        // Exact frozen generic arm: static Unary pointer plus the
+                        // original f64 passed to the real h_unary -> Unary::apply.
+                        let op = static_unary(Unary::Negative);
+                        let at = generator
+                            .b
+                            .ins()
+                            .iconst(types::I64, op as *const Unary as i64);
+                        generator
+                            .call_actor_readonly(
+                                h_unary as *const () as usize,
+                                &[types::I64, types::F64],
+                                Some(types::F64),
+                                &[at, input],
+                            )
+                            .unwrap()
+                    } else {
+                        generator.unary(Unary::Negative, input)
+                    };
+                    assert_eq!(generator.actor_numbers, [((0, 0), input)]);
+                    assert_eq!(generator.unboxed_slots, [(false, 0)]);
+                    let output = generator
+                        .b
+                        .ins()
+                        .bitcast(types::I64, MemFlags::new(), result);
+                    generator.b.ins().return_(&[output]);
+                }
+                let instructions: Vec<_> = builder
+                    .func
+                    .layout
+                    .blocks()
+                    .flat_map(|block| builder.func.layout.block_insts(block))
+                    .collect();
+                let count = |opcode| {
+                    instructions
+                        .iter()
+                        .filter(|&&inst| builder.func.dfg.insts[inst].opcode() == opcode)
+                        .count()
+                };
+                assert_eq!(count(Opcode::CallIndirect), usize::from(legacy));
+                assert_eq!(count(Opcode::Call), 0);
+                assert_eq!(count(Opcode::Ishl), 0);
+                assert_eq!(count(Opcode::Brif), 0);
+                assert_eq!(count(Opcode::Fcmp), usize::from(!legacy));
+                assert_eq!(count(Opcode::Fabs), 0);
+                if legacy {
+                    let call = instructions
+                        .iter()
+                        .copied()
+                        .find(|&inst| builder.func.dfg.insts[inst].opcode() == Opcode::CallIndirect)
+                        .unwrap();
+                    let InstructionData::CallIndirect { args, .. } = &builder.func.dfg.insts[call]
+                    else {
+                        unreachable!()
+                    };
+                    let arguments = args.as_slice(&builder.func.dfg.value_lists);
+                    assert_eq!(arguments.len(), 3);
+                    assert_eq!(arguments[2], input, "legacy must receive original bits");
+                }
+                builder.seal_all_blocks();
+                builder.finalize();
+            }
+            cranelift_codegen::verify_function(
+                &context.func,
+                &settings::Flags::new(settings::builder()),
+            )
+            .unwrap();
+            context
+        }
+
+        struct NegativeProgram {
+            _owner: Box<Jit>,
+            candidate: BitsFloor,
+            legacy: BitsFloor,
+        }
+
+        impl NegativeProgram {
+            fn candidate(&self, bits: u64) -> u64 {
+                // SAFETY: host ISA, exact raw-I64 C ABI and live owning Jit.
+                unsafe { (self.candidate)(bits) }
+            }
+            fn legacy(&self, bits: u64) -> u64 {
+                // SAFETY: same signature and owner lifetime as candidate.
+                unsafe { (self.legacy)(bits) }
+            }
+        }
+
+        fn compile_negative(owner: &mut Jit, e: &Engine, name: &str, legacy: bool) -> BitsFloor {
+            let module = owner.module.as_mut().unwrap();
+            let mut context = negative_context(e, module.isa().default_call_conv(), legacy);
+            let id = module
+                .declare_function(name, Linkage::Local, &context.func.signature)
+                .unwrap();
+            module.define_function(id, &mut context).unwrap();
+            module.finalize_definitions().unwrap();
+            let address = module.get_finalized_function(id);
+            module.clear_context(&mut context);
+            // SAFETY: signature I64->I64 with the host's C ABI; owner outlives calls.
+            unsafe { std::mem::transmute::<*const u8, BitsFloor>(address) }
+        }
+
+        fn program(isa: OwnedTargetIsa) -> NegativeProgram {
+            let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+            builder.symbol_lookup_fn(Box::new(|name| {
+                panic!("Negative unexpectedly needs symbol {name}")
+            }));
+            let mut owner = owner(JITModule::new(builder), 0);
+            let e = engine(vec![Op::Halt]);
+            let candidate = compile_negative(&mut owner, &e, "negative_candidate", false);
+            let legacy = compile_negative(&mut owner, &e, "negative_legacy", true);
+            NegativeProgram {
+                _owner: owner,
+                candidate,
+                legacy,
+            }
+        }
+
+        fn negative_inputs() -> Vec<u64> {
+            // Parent inputs cover signed q/s NaNs, infinities, zeros,
+            // subnormals, finite boundaries and deterministic raw random values.
+            let mut bits = super::inputs();
+            bits.extend([
+                0x0000_0000_0000_0001,
+                0x8000_0000_0000_0001,
+                0x0010_0000_0000_0000,
+                0x8010_0000_0000_0000,
+                0x3ff0_0000_0000_0000,
+                0xbff0_0000_0000_0000,
+                0x7fef_ffff_ffff_ffff,
+                0xffef_ffff_ffff_ffff,
+            ]);
+            bits
+        }
+        fn check(program: &NegativeProgram) {
+            for bits in negative_inputs() {
+                let expected = program.legacy(std::hint::black_box(bits));
+                assert!(
+                    expected == 0 || expected == 1.0_f64.to_bits(),
+                    "old Negative returned noncanonical bool"
+                );
+                assert_eq!(
+                    expected,
+                    Unary::Negative.apply(f64::from_bits(bits)).to_bits()
+                );
+                assert_eq!(
+                    program.candidate(std::hint::black_box(bits)),
+                    expected,
+                    "Negative {bits:016x}"
+                );
+            }
+        }
+
+        #[test]
+        fn negative_actual_gen_matches_old_helper_host() {
+            check(&program(host_isa()));
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn negative_actual_gen_matches_old_helper_minimum_sse2() {
+            check(&program(controlled_x64_isa(false)));
+        }
+
+        #[test]
+        fn negative_actual_gen_compiles_aarch64() {
+            let mut flags = settings::builder();
+            flags.set("opt_level", "none").unwrap();
+            let isa = cranelift_codegen::isa::lookup("aarch64-linux-android".parse().unwrap())
+                .unwrap()
+                .finish(settings::Flags::new(flags))
+                .unwrap();
+            let e = engine(vec![Op::Halt]);
+            let mut context = negative_context(&e, isa.default_call_conv(), false);
+            let code = context
+                .compile(isa.as_ref(), &mut Default::default())
+                .unwrap();
+            assert!(!code.code_buffer().is_empty());
+            // Formation only; never call foreign target bytes on this host.
+        }
+
+        #[test]
+        fn negative_region_preserves_rawbits() {
+            let mut e = engine(vec![Op::Set(0, Expr { end: 2 }), Op::Halt]);
+            e.program.expressions = vec![ExprOp::Slot(1), ExprOp::Unary(Unary::Negative)];
+            e.program.expression_starts = vec![0, 0];
+            e.jit_compile(0);
+            for bits in negative_inputs() {
+                let value = f64::from_bits(bits);
+                e.slots[1] = value;
+                e.values[1] = None;
+                assert_eq!(e.jit_run(0, 0, 1, 1), Some(1));
+                assert_eq!(
+                    e.slots[0].to_bits(),
+                    Unary::Negative.apply(value).to_bits(),
+                    "region {bits:016x}"
+                );
+                assert_eq!(
+                    e.slots[1].to_bits(),
+                    bits,
+                    "Negative must not mutate the input slot"
+                );
+            }
+        }
+
+        #[test]
+        fn negative_kn_public_parser_produces_real_native_unary() {
+            let mut project = crate::studio::document::Document::blank().value().clone();
+            let actor_key = project["actors"]["actorsDict"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            let actor_id = project["actors"]["actorsDict"][&actor_key]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            project["variables"]["variablesDict"] = serde_json::json!({
+                "negative-in": { "id":"negative-in", "name":"negative-in", "value":3.5,
+                    "type":"any", "isGlobal":true, "currentEntityId":actor_id,
+                    "visible":false, "position":{"x":0,"y":0} },
+                "negative-out": { "id":"negative-out", "name":"negative-out", "value":0,
+                    "type":"any", "isGlobal":true, "currentEntityId":actor_id,
+                    "visible":false, "position":{"x":0,"y":0} }
+            });
+            project["actors"]["actorsDict"][&actor_key]["nekoBlockJsonList"] = serde_json::json!([{
+                "id":"negative-live-start", "type":"on_running_group_activated", "next":{
+                    "id":"negative-live-store", "type":"variables_set", "fields":{"variable":"negative-out"},
+                    "inputs":{"value":{
+                        "id":"negative-live-predicate", "type":"math_number_property", "fields":{"type":"negative"},
+                        "inputs":{"num":{
+                            "id":"negative-live-read", "type":"variables_get", "fields":{"variable":"negative-in"}
+                        }}
+                    }}
+                }
+            }]);
+            let program = Program::compile(&project).unwrap();
+            assert!(matches!(program.semantics, RuntimeSemantics::KnCurrent));
+            assert!(
+                program
+                    .expressions
+                    .iter()
+                    .any(|op| matches!(op, ExprOp::Unary(Unary::Negative))),
+                "must reach the production Unary through the real KN parser"
+            );
+            assert!(
+                !program
+                    .values
+                    .iter()
+                    .any(|value| matches!(value, ValueExpr::Whole(_))),
+                "this fixture must not substitute the distinct Kitten4 typed Whole"
+            );
+            assert_eq!(program.scripts.len(), 1);
+            let entry = program.scripts[0].start;
+            let input_slot = program
+                .variable_names
+                .iter()
+                .position(|name| name == "negative-in")
+                .unwrap();
+            let output_slot = program
+                .variable_names
+                .iter()
+                .position(|name| name == "negative-out")
+                .unwrap();
+            let mut native = Engine::new(program);
+            native.use_virtual_clock();
+            native.start();
+            assert!(!native.tasks.is_empty());
+            let actor = native.tasks[0].actor;
+            native.current_task = 0;
+            native.enable_jit_profile();
+            assert!(matches!(native.program.ops[entry], Op::SetValue(_, _)));
+            native.jit_compile(entry);
+            for bits in [
+                0,
+                1_u64 << 63,
+                1,
+                0x3fe0_0000_0000_0000,
+                0x3ff0_0000_0000_0000,
+                0x3ff8_0000_0000_0000,
+                0x4330_0000_0000_0000,
+                0x7fef_ffff_ffff_ffff,
+                0x7ff0_0000_0000_0000,
+                0xfff0_0000_0000_0000,
+                0x7ff0_0000_0000_0001,
+                0xfff8_1234_5678_9abc,
+            ] {
+                let value = f64::from_bits(bits);
+                native.slots[input_slot] = value;
+                native.values[input_slot] = None;
+                assert_eq!(native.jit_run(0, entry, actor, 1), Some(1));
+                let Cell::Number(actual) = native.global_value(output_slot) else {
+                    panic!("KN Unary output must remain a Number");
+                };
+                assert_eq!(
+                    actual.to_bits(),
+                    Unary::Negative.apply(value).to_bits(),
+                    "public KN {bits:016x}"
+                );
+            }
+            assert_eq!(native.jit_profile()["delegated_ops"], 0);
+            assert_eq!(native.jit_profile()["node_calls"], 0);
         }
     }
 }
