@@ -9,7 +9,9 @@ use super::pair_tests;
 #[path = "physics_soft_dense_suffix.rs"]
 mod baseline_suffix;
 
-const MIN_POINTS: usize = 64; // Unmeasured crossover, deliberately provisional.
+// Keep the verified internal 64-point domain for direct kernel coverage.
+// Production dispatch requires at least 256 points after the R8 small-mesh regression.
+const MIN_POINTS: usize = 64;
 const MAX_POINTS: usize = 1024;
 const COORDINATE_LIMIT: f64 = 1_099_511_627_776.0; // Exactly 2^40.
 const CAPACITY: usize = 8;

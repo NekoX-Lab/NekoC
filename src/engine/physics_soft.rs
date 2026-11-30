@@ -8,6 +8,10 @@ const STRIDE: f64 = 1.8;
 const STRIDE_SQUARED: f64 = STRIDE * STRIDE;
 const RADIUS: f64 = 1.2;
 const COINCIDENT_MIN_POINTS: usize = 32;
+// R8 public Player: the 1024-point grid took about 36% less time, but the
+// 64-point moving/JIT case took about 74% more. Keep smaller meshes on the
+// baseline kernel; 256 is a conservative production floor, not a measured optimum.
+const DENSE_MIN_POINTS: usize = 256;
 
 #[path = "physics_soft_dense.rs"]
 mod dense;
@@ -265,7 +269,9 @@ fn separate(points: &mut [Vector<f64>]) {
             return;
         }
     }
-    if matches!(dense::try_dense(points), dense::Attempt::Finished) {
+    if points.len() >= DENSE_MIN_POINTS
+        && matches!(dense::try_dense(points), dense::Attempt::Finished)
+    {
         return;
     }
     #[cfg(target_arch = "x86_64")]
