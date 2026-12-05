@@ -15,6 +15,7 @@ mod audio_aliases;
 mod common;
 mod devices;
 mod effects;
+mod kn_export;
 mod media_devices;
 mod third;
 
@@ -2672,10 +2673,17 @@ fn export_block(block: &Value, originals: Option<&Value>, depth: usize) -> Resul
                         result["id"]
                     );
                     result["type"] = json!(native);
+                } else if kind == "on_running_group_activated" && originals.is_none() {
+                    // An owner with no native workspace (a Kitten N work, or an owner
+                    // added after import) has no StartHats provenance, so the VM runs
+                    // this hat with the scene-bound policy (ScriptEvent::Start). That
+                    // is native on_running_group_activated, not start_on_click, which
+                    // fires once at Start and never on a later scene switch.
                 } else {
                     ensure!(
                         translate(&mut result, true)
-                            .with_context(|| format!("block {kind} ({})", result["id"]))?,
+                            .with_context(|| format!("block {kind} ({})", result["id"]))?
+                            || kn_export::export_kn_only(&mut result),
                         "unsupported new KN block {kind} ({}) for Kitten 4 export",
                         result["id"]
                     );
