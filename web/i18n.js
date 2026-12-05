@@ -123,6 +123,7 @@ export const messages={
   exitFullscreen:['退出全屏','Exit fullscreen'],
   selectProject:['选择作品，开始游玩','Choose a project to start playing'],
   keyboardHint:['触摸画面，或聚焦舞台使用键盘 / 虚拟按键游玩；Tab 可移出舞台','Touch the stage, or focus to play with keyboard / virtual controls; press Tab to leave'],
+  sidebar:['播放器控制与设置','Player controls and settings'],
   webglHint:['需要 WebGL 2；浏览器内运行重作品会占用较多内存，请等待加载完成后开始。','Requires WebGL 2; large projects use more browser memory. Wait for loading to finish before playing.'],
   virtualControls:['虚拟游戏按键','Virtual game controls'],
   showVirtualControls:['显示虚拟按键','Show virtual controls'],
