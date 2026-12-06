@@ -14,9 +14,10 @@ pub const MAX_BLOCK_DEPTH: usize = 10_000;
 pub const MAX_BLOCK_PATH: usize = 20_000;
 // A comma/colon starts another element/member. Counting them conservatively
 // bounds wide trees too (64 MiB of tiny numbers can otherwise allocate GBs).
-// Largest regression corpus work uses 1,566,138 tokens; allow its canonical
-// browser echo (which also retains the native source), with headroom.
-pub const MAX_TOKENS: usize = 4_000_000;
+// Real large works (e.g. emulators with big byte lists) reach ~4M tokens at
+// ~20 MB, so the budget scales with MAX_BYTES at that density while still
+// keeping the worst-case Value allocation around 1 GB.
+pub const MAX_TOKENS: usize = 16_000_000;
 
 /// Unlike bare Value, dropping this owner never recurses through a project tree.
 #[derive(Debug, Default, Serialize)]
