@@ -57,20 +57,20 @@ pub(super) fn export_kn_only(block: &mut Value) -> bool {
         "set_screen_transition"
             if matches!(field(block, "direction"), "up" | "down" | "left" | "right") =>
         {
+            // The Kitten N editor's options are slide/bounce/none/fade_in_out/distort
+            // (fadeInOut, distrot and twist load as "?"); Kitten 4 spells two of them
+            // fadeInOut and distrot. k4_drawing treats each pair as one effect.
             let transition = match block["fields"]
                 .get("type")
                 .or_else(|| block["fields"].get("transition"))
+                .and_then(Value::as_str)
             {
-                Some(Value::String(t))
-                    if matches!(
-                        t.as_str(),
-                        "slide" | "bounce" | "fadeInOut" | "distrot" | "none"
-                    ) =>
-                {
-                    t.clone()
-                }
+                Some("fade_in_out" | "fadeInOut") => "fadeInOut",
+                Some("distort" | "distrot") => "distrot",
+                Some(t @ ("slide" | "bounce" | "none")) => t,
                 _ => return false,
-            };
+            }
+            .to_owned();
             remove(&mut block["fields"], "type");
             put_field(block, "transition", &transition);
             block["type"] = json!("set_scene_transition");

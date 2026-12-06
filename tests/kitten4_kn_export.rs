@@ -45,7 +45,9 @@ fn kn_only_blocks_export_to_their_kitten4_counterparts() {
         json!({"id": "fx2", "type": "self_change_effect", "fields": {"scope": "1"},
             "inputs": {"value": num("fx2-v", "5")}}),
         json!({"id": "tr", "type": "set_screen_transition",
-            "fields": {"direction": "left", "type": "fadeInOut"}}),
+            "fields": {"direction": "left", "type": "fade_in_out"}}),
+        json!({"id": "tr2", "type": "set_screen_transition",
+            "fields": {"direction": "up", "type": "distort"}}),
         json!({"id": "sw", "type": "switch_to_screen", "inputs": {"screen_id":
             {"id": "sw-v", "type": "get_screens", "fields": {"screen_id": SCENE}}}}),
         json!({"id": "cl", "type": "mirror", "fields": {"sprite": "--self"}}),
@@ -67,6 +69,7 @@ fn kn_only_blocks_export_to_their_kitten4_counterparts() {
     assert_eq!(get("fx2")["fields"]["increase"], "increase");
     assert_eq!(get("tr")["type"], "set_scene_transition");
     assert_eq!(get("tr")["fields"]["transition"], "fadeInOut");
+    assert_eq!(get("tr2")["fields"]["transition"], "distrot");
     assert_eq!(get("sw")["type"], "switch_to_screen");
     assert_eq!(get("sw-v-screen")["fields"]["TEXT"], SCENE);
     assert_eq!(get("cl")["fields"]["sprite"], "__self");
