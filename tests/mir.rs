@@ -9,7 +9,9 @@ fn workspaces(value: &Value, out: &mut Vec<Value>) {
             if let Some(data) = map.get("workspaceData") {
                 out.push(data.clone());
             }
-            map.iter().filter(|(k, _)| *k != "workspaceData").for_each(|(_, v)| workspaces(v, out));
+            map.iter()
+                .filter(|(k, _)| *k != "workspaceData")
+                .for_each(|(_, v)| workspaces(v, out));
         }
         Value::Array(items) => items.iter().for_each(|v| workspaces(v, out)),
         _ => {}
@@ -34,7 +36,8 @@ fn lift_then_lower_is_byte_identical_for_compiled_samples() {
         let mut found = Vec::new();
         workspaces(&report, &mut found);
         for workspace in found {
-            let graph = Graph::lift(&workspace).unwrap_or_else(|| panic!("lift failed: {}", path.display()));
+            let graph = Graph::lift(&workspace)
+                .unwrap_or_else(|| panic!("lift failed: {}", path.display()));
             let lowered = graph.lower(&workspace);
             assert_eq!(
                 serde_json::to_string(&lowered).unwrap(),
@@ -49,11 +52,17 @@ fn lift_then_lower_is_byte_identical_for_compiled_samples() {
 }
 
 fn num(id: &str, parent: &str, n: &str) -> (String, Value) {
-    (id.into(), json!({"id": id, "type": "math_number", "parent_id": parent, "fields": {"NUM": n}, "is_output": true}))
+    (
+        id.into(),
+        json!({"id": id, "type": "math_number", "parent_id": parent, "fields": {"NUM": n}, "is_output": true}),
+    )
 }
 
 fn block(id: &str, parent: &str, kind: &str, fields: Value, output: bool) -> (String, Value) {
-    (id.into(), json!({"id": id, "type": kind, "parent_id": parent, "fields": fields, "is_output": output}))
+    (
+        id.into(),
+        json!({"id": id, "type": kind, "parent_id": parent, "fields": fields, "is_output": output}),
+    )
 }
 
 fn input(name: &str) -> Value {
@@ -76,13 +85,37 @@ fn if_workspace(op: &str, else_mutation: &str) -> Value {
         block("cmp", "if", "logic_compare", json!({"OP": op}), true),
         num("c1", "cmp", "1"),
         num("c2", "cmp", "2"),
-        block("setx", "if", "variables_set", json!({"variable": "x"}), false),
-        block("mul", "setx", "math_arithmetic", json!({"type": "multiply"}), true),
+        block(
+            "setx",
+            "if",
+            "variables_set",
+            json!({"variable": "x"}),
+            false,
+        ),
+        block(
+            "mul",
+            "setx",
+            "math_arithmetic",
+            json!({"type": "multiply"}),
+            true,
+        ),
         num("m1", "mul", "2"),
         num("m2", "mul", "3"),
-        block("setx0", "if", "variables_set", json!({"variable": "x"}), false),
+        block(
+            "setx0",
+            "if",
+            "variables_set",
+            json!({"variable": "x"}),
+            false,
+        ),
         num("zero", "setx0", "0"),
-        block("sety", "if", "variables_set", json!({"variable": "y"}), false),
+        block(
+            "sety",
+            "if",
+            "variables_set",
+            json!({"variable": "y"}),
+            false,
+        ),
         num("one", "sety", "1"),
     ]
     .into_iter()
@@ -104,7 +137,8 @@ fn if_workspace(op: &str, else_mutation: &str) -> Value {
 
 #[test]
 fn constant_if_is_replaced_by_the_taken_branch() {
-    let (out, stats) = mir::optimize_workspace(&if_workspace("LT", "<mutation else=\"1\"></mutation>"));
+    let (out, stats) =
+        mir::optimize_workspace(&if_workspace("LT", "<mutation else=\"1\"></mutation>"));
     let graph = Graph::lift(&out).unwrap();
     // 帽子 → x = 6 → y = 1，if 和 else 分支都被删掉。
     assert_eq!(graph.next("hat"), Some("setx"));
@@ -129,7 +163,10 @@ fn constant_if_is_replaced_by_the_taken_branch() {
 #[test]
 fn false_if_without_else_disappears() {
     let mut workspace = if_workspace("EQ", "");
-    workspace["connections"]["if"].as_object_mut().unwrap().remove("setx0");
+    workspace["connections"]["if"]
+        .as_object_mut()
+        .unwrap()
+        .remove("setx0");
     let (out, _) = mir::optimize_workspace(&workspace);
     let graph = Graph::lift(&out).unwrap();
     assert_eq!(graph.next("hat"), Some("sety"));
@@ -140,7 +177,10 @@ fn false_if_without_else_disappears() {
 fn non_constant_or_elseif_conditions_are_kept() {
     let mut workspace = if_workspace("LT", "<mutation elseif=\"1\" else=\"1\"></mutation>");
     let (out, _) = mir::optimize_workspace(&workspace);
-    assert!(Graph::lift(&out).unwrap().block("if").is_some(), "elseif chain must stay");
+    assert!(
+        Graph::lift(&out).unwrap().block("if").is_some(),
+        "elseif chain must stay"
+    );
 
     workspace = if_workspace("LT", "");
     workspace["blocks"]["c1"] = json!({"id": "c1", "type": "variables_get", "parent_id": "cmp", "fields": {"variable": "v"}, "is_output": true});
@@ -154,9 +194,21 @@ fn non_constant_or_elseif_conditions_are_kept() {
 fn logic_and_negate_fold_only_boolean_literals() {
     let blocks: serde_json::Map<String, Value> = [
         block("hat", "", "on_running_group_activated", json!({}), false),
-        block("set", "hat", "variables_set", json!({"variable": "b"}), false),
+        block(
+            "set",
+            "hat",
+            "variables_set",
+            json!({"variable": "b"}),
+            false,
+        ),
         block("not", "set", "logic_negate", json!({}), true),
-        block("and", "not", "logic_operation", json!({"type": "and"}), true),
+        block(
+            "and",
+            "not",
+            "logic_operation",
+            json!({"type": "and"}),
+            true,
+        ),
         block("t", "and", "logic_boolean", json!({"BOOL": "true"}), true),
         block("f", "and", "logic_boolean", json!({"BOOL": "false"}), true),
     ]
@@ -180,12 +232,36 @@ fn logic_and_negate_fold_only_boolean_literals() {
 fn division_by_zero_and_identity_on_non_numbers_are_left_alone() {
     let blocks: serde_json::Map<String, Value> = [
         block("hat", "", "on_running_group_activated", json!({}), false),
-        block("set", "hat", "variables_set", json!({"variable": "a"}), false),
-        block("div", "set", "math_arithmetic", json!({"type": "divide"}), true),
+        block(
+            "set",
+            "hat",
+            "variables_set",
+            json!({"variable": "a"}),
+            false,
+        ),
+        block(
+            "div",
+            "set",
+            "math_arithmetic",
+            json!({"type": "divide"}),
+            true,
+        ),
         num("n", "div", "1"),
         num("z", "div", "0"),
-        block("set2", "set", "variables_set", json!({"variable": "b"}), false),
-        block("mul", "set2", "math_arithmetic", json!({"type": "multiply"}), true),
+        block(
+            "set2",
+            "set",
+            "variables_set",
+            json!({"variable": "b"}),
+            false,
+        ),
+        block(
+            "mul",
+            "set2",
+            "math_arithmetic",
+            json!({"type": "multiply"}),
+            true,
+        ),
         block("v", "mul", "variables_get", json!({"variable": "s"}), true),
         num("o", "mul", "1"),
     ]
@@ -208,7 +284,10 @@ fn branch_ending_in_a_terminal_block_is_not_spliced_before_following_code() {
     let mut workspace = if_workspace("LT", "<mutation else=\"1\"></mutation>");
     // then 分支末尾是删除克隆（Kitten N 里没有 next 接口），if 后面还有 y = 1。
     workspace["blocks"]["setx"] = json!({"id": "setx", "type": "dispose_clone", "parent_id": "if", "fields": {}, "is_output": false});
-    workspace["connections"].as_object_mut().unwrap().remove("setx");
+    workspace["connections"]
+        .as_object_mut()
+        .unwrap()
+        .remove("setx");
     let (out, _) = mir::optimize_workspace(&workspace);
     let graph = Graph::lift(&out).unwrap();
     assert_eq!(graph.next("hat"), Some("if"));

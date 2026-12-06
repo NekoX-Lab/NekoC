@@ -15,7 +15,9 @@ fn literal(graph: &Graph, id: &str) -> Option<Literal> {
     match graph.kind(id) {
         "math_number" => {
             let value = graph.block(id)?.get("fields")?.get("NUM")?;
-            let n = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok())?;
+            let n = value
+                .as_f64()
+                .or_else(|| value.as_str()?.trim().parse().ok())?;
             n.is_finite().then_some(Literal::Num(n))
         }
         "logic_boolean" => match graph.field(id, "BOOL").to_ascii_lowercase().as_str() {
@@ -72,12 +74,18 @@ fn set_number(graph: &mut Graph, id: &str, n: f64) {
 }
 
 fn set_bool(graph: &mut Graph, id: &str, b: bool) {
-    graph.replace_with_literal(id, "logic_boolean", json!({"BOOL": if b { "true" } else { "false" }}));
+    graph.replace_with_literal(
+        id,
+        "logic_boolean",
+        json!({"BOOL": if b { "true" } else { "false" }}),
+    );
 }
 
 /// 用操作数 `keep` 顶替表达式 `id`：保留 id（父边、源码位置不变），接管 keep 的内容和子边。
 fn adopt(graph: &mut Graph, id: &str, keep: &str) {
-    let Some(mut replacement) = graph.block(keep).cloned() else { return };
+    let Some(mut replacement) = graph.block(keep).cloned() else {
+        return;
+    };
     let original = graph.block(id).cloned().unwrap_or_default();
     replacement.insert("id".into(), json!(id));
     if let Some(parent) = original.get("parent_id") {
@@ -107,9 +115,12 @@ fn fold_expression(graph: &mut Graph, id: &str, stats: &mut Stats) -> bool {
     let operands = |name: &str| graph.input(id, name).map(str::to_owned);
     match graph.kind(id) {
         "math_arithmetic" => {
-            let (Some(a), Some(b)) = (operands("A"), operands("B")) else { return false };
+            let (Some(a), Some(b)) = (operands("A"), operands("B")) else {
+                return false;
+            };
             let op = graph.field(id, "type").to_owned();
-            if let (Some(Literal::Num(x)), Some(Literal::Num(y))) = (literal(graph, &a), literal(graph, &b))
+            if let (Some(Literal::Num(x)), Some(Literal::Num(y))) =
+                (literal(graph, &a), literal(graph, &b))
                 && let Some(n) = arithmetic(&op, x, y)
             {
                 set_number(graph, id, n);
@@ -120,7 +131,9 @@ fn fold_expression(graph: &mut Graph, id: &str, stats: &mut Stats) -> bool {
             let one = |v: &str| literal(graph, v) == Some(Literal::Num(1.0));
             let keep = match op.as_str() {
                 "multiply" if one(&a) && numeric_reporter(graph, &b) => Some(b),
-                "multiply" | "divide" | "power" if one(&b) && numeric_reporter(graph, &a) => Some(a),
+                "multiply" | "divide" | "power" if one(&b) && numeric_reporter(graph, &a) => {
+                    Some(a)
+                }
                 _ => None,
             };
             if let Some(keep) = keep {
@@ -132,18 +145,28 @@ fn fold_expression(graph: &mut Graph, id: &str, stats: &mut Stats) -> bool {
             false
         }
         "logic_compare" => {
-            let (Some(a), Some(b)) = (operands("A"), operands("B")) else { return false };
-            let (Some(Literal::Num(x)), Some(Literal::Num(y))) = (literal(graph, &a), literal(graph, &b)) else {
+            let (Some(a), Some(b)) = (operands("A"), operands("B")) else {
                 return false;
             };
-            let Some(result) = compare(graph.field(id, "OP"), x, y) else { return false };
+            let (Some(Literal::Num(x)), Some(Literal::Num(y))) =
+                (literal(graph, &a), literal(graph, &b))
+            else {
+                return false;
+            };
+            let Some(result) = compare(graph.field(id, "OP"), x, y) else {
+                return false;
+            };
             set_bool(graph, id, result);
             stats.constant_folded += 1;
             true
         }
         "logic_operation" => {
-            let (Some(a), Some(b)) = (operands("A"), operands("B")) else { return false };
-            let (Some(Literal::Bool(x)), Some(Literal::Bool(y))) = (literal(graph, &a), literal(graph, &b)) else {
+            let (Some(a), Some(b)) = (operands("A"), operands("B")) else {
+                return false;
+            };
+            let (Some(Literal::Bool(x)), Some(Literal::Bool(y))) =
+                (literal(graph, &a), literal(graph, &b))
+            else {
                 return false;
             };
             let result = match graph.field(id, "type") {
@@ -156,7 +179,9 @@ fn fold_expression(graph: &mut Graph, id: &str, stats: &mut Stats) -> bool {
             true
         }
         "logic_negate" => {
-            let Some(Literal::Bool(x)) = operands("logic").and_then(|v| literal(graph, &v)) else { return false };
+            let Some(Literal::Bool(x)) = operands("logic").and_then(|v| literal(graph, &v)) else {
+                return false;
+            };
             set_bool(graph, id, !x);
             stats.constant_folded += 1;
             true
@@ -170,7 +195,11 @@ fn fold_if(graph: &mut Graph, id: &str, stats: &mut Stats) -> bool {
     if graph.kind(id) != "controls_if" {
         return false;
     }
-    let mutation = graph.block(id).and_then(|b| b.get("mutation")).and_then(Value::as_str).unwrap_or_default();
+    let mutation = graph
+        .block(id)
+        .and_then(|b| b.get("mutation"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if mutation.contains("elseif") {
         return false;
     }
@@ -181,16 +210,24 @@ fn fold_if(graph: &mut Graph, id: &str, stats: &mut Stats) -> bool {
         Slot::Statement(name) => name == "DO0" || name == "ELSE",
         Slot::Unknown => false,
     });
-    let Some(Literal::Bool(condition)) = graph.input(id, "IF0").and_then(|c| literal(graph, c)) else { return false };
+    let Some(Literal::Bool(condition)) = graph.input(id, "IF0").and_then(|c| literal(graph, c))
+    else {
+        return false;
+    };
     if !known {
         return false;
     }
-    let body = graph.statement(id, if condition { "DO0" } else { "ELSE" }).map(str::to_owned);
+    let body = graph
+        .statement(id, if condition { "DO0" } else { "ELSE" })
+        .map(str::to_owned);
     // Kitten N 的 dispose_clone、restart 没有 next 接口：分支以它们结尾时，if 后面的
     // 语句接不上去（原角色删除克隆后还会继续执行 if 之后的代码），保持原样。
     if let Some(first) = &body
         && graph.next(id).is_some()
-        && matches!(graph.kind(&graph.chain_last(first)), "dispose_clone" | "restart")
+        && matches!(
+            graph.kind(&graph.chain_last(first)),
+            "dispose_clone" | "restart"
+        )
     {
         return false;
     }

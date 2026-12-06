@@ -29,7 +29,12 @@ pub struct Edge {
 
 impl Edge {
     pub fn slot(&self) -> Slot {
-        let name = || self.raw["input_name"].as_str().unwrap_or_default().to_owned();
+        let name = || {
+            self.raw["input_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
         match self.raw["type"].as_str() {
             Some("next") => Slot::Next,
             Some("input") if self.raw["input_type"] == "statement" => Slot::Statement(name()),
@@ -68,7 +73,10 @@ impl Graph {
             let edges = children
                 .as_object()?
                 .iter()
-                .map(|(child, raw)| Edge { child: child.clone(), raw: raw.clone() })
+                .map(|(child, raw)| Edge {
+                    child: child.clone(),
+                    raw: raw.clone(),
+                })
                 .collect();
             graph.edges.insert(parent.clone(), edges);
         }
@@ -89,7 +97,12 @@ impl Graph {
                 let edges = self.edges.get(parent)?;
                 Some((
                     parent.clone(),
-                    Value::Object(edges.iter().map(|e| (e.child.clone(), e.raw.clone())).collect()),
+                    Value::Object(
+                        edges
+                            .iter()
+                            .map(|e| (e.child.clone(), e.raw.clone()))
+                            .collect(),
+                    ),
                 ))
             })
             .collect();
@@ -108,7 +121,11 @@ impl Graph {
     }
 
     pub fn ids(&self) -> Vec<String> {
-        self.order.iter().filter(|id| self.blocks.contains_key(*id)).cloned().collect()
+        self.order
+            .iter()
+            .filter(|id| self.blocks.contains_key(*id))
+            .cloned()
+            .collect()
     }
 
     pub fn block(&self, id: &str) -> Option<&Map<String, Value>> {
@@ -116,7 +133,11 @@ impl Graph {
     }
 
     pub fn kind(&self, id: &str) -> &str {
-        self.blocks.get(id).and_then(|b| b.get("type")).and_then(Value::as_str).unwrap_or_default()
+        self.blocks
+            .get(id)
+            .and_then(|b| b.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
     }
 
     pub fn field(&self, id: &str, name: &str) -> &str {
@@ -133,7 +154,10 @@ impl Graph {
     }
 
     pub fn child(&self, id: &str, slot: &Slot) -> Option<&str> {
-        self.edges(id).iter().find(|e| &e.slot() == slot).map(|e| e.child.as_str())
+        self.edges(id)
+            .iter()
+            .find(|e| &e.slot() == slot)
+            .map(|e| e.child.as_str())
     }
 
     pub fn input(&self, id: &str, name: &str) -> Option<&str> {
@@ -163,7 +187,9 @@ impl Graph {
             .filter(|id| {
                 let block = &self.blocks[id];
                 block.get("is_output") != Some(&Value::Bool(true))
-                    && block.get("parent_id").is_none_or(|p| p.is_null() || p == "")
+                    && block
+                        .get("parent_id")
+                        .is_none_or(|p| p.is_null() || p == "")
             })
             .collect()
     }
@@ -191,10 +217,10 @@ impl Graph {
         if !self.edges.contains_key(parent) {
             self.edge_order.push(parent.to_owned());
         }
-        self.edges
-            .entry(parent.to_owned())
-            .or_default()
-            .push(Edge { child: child.to_owned(), raw });
+        self.edges.entry(parent.to_owned()).or_default().push(Edge {
+            child: child.to_owned(),
+            raw,
+        });
         self.set_parent(child, parent);
     }
 
@@ -209,7 +235,9 @@ impl Graph {
     /// 用语句链 `body`（可为空）替换语句 `id` 本身，`id` 原来的后继接到链尾。
     /// `id` 必须是被某条边指向的语句；替换后 `id` 及其余子树不再可达。
     pub fn splice_statement(&mut self, id: &str, body: Option<&str>) -> bool {
-        let Some((parent, index)) = self.incoming(id) else { return false };
+        let Some((parent, index)) = self.incoming(id) else {
+            return false;
+        };
         let after = self.next(id).map(str::to_owned);
         let body = body.map(str::to_owned);
         // 先把 id 和后继、id 和 body 断开，避免可达性分析还看得到它们。
