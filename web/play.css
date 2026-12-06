@@ -193,7 +193,8 @@ body.fullscreen-fallback-active{overflow:hidden}
 /* App mode keeps a compact control strip and errors outside the stage. */
 body.app{overflow:hidden}
 body.app #sidebar{display:contents}
-body.app #player-shell{display:grid;height:100dvh;min-height:0;padding:0;gap:0;grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) auto auto;grid-template-areas:"stage" "controls" "notice"}
+/* 部分 Android WebView（实测 Chrome 158）里 vh/dvh 和根元素高度都是 0，用 fixed 直接铺满视口 */
+body.app #player-shell{display:grid;position:fixed;inset:0;height:auto;min-height:0;padding:0;gap:0;grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) auto auto;grid-template-areas:"stage" "controls" "notice"}
 body.app .brand-tile,body.app .fps-tile,body.app .timings-tile,body.app #welcome,body.app #drop-hint{display:none}
 body.app #viewport{width:auto;height:auto;max-height:none;aspect-ratio:auto;border-radius:0}
 body.app .controls-tile{display:flex;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:6px 10px;border-radius:0}
