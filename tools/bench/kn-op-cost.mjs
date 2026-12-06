@@ -1,0 +1,171 @@
+#!/usr/bin/env node
+// 官方 Kitten N 运行时的单项操作代价探针，为编译器的代价模型提供数据。
+//
+// 每个样例在 warp 里循环 N 次做同一件事，在官方 deterministic 模式下累计
+// OptiRunner.step 的耗时（warp 按迭代次数让出，不受 4 ms 墙钟预算影响）。
+// 官方编辑器页面和 JS 包从 --bundle-dir 指定的本地副本读取，不入库也不修改。
+//
+// node tools/bench/kn-op-cost.mjs --bundle-dir <本地官方编辑器目录> [--iterations 20000] [--reps 5]
+import { execFileSync } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const SCRIPT_VARIABLE_TYPE = "NEKO_SCRIPT_VARIABLE_TYPE-957f2554-87af";
+
+const { values } = parseArgs({ options: {
+  "bundle-dir": { type: "string" },
+  nekoc: { type: "string", default: path.join(root, "target/release/nekoc.exe") },
+  iterations: { type: "string", default: "20000" },
+  reps: { type: "string", default: "7" },
+  out: { type: "string", default: path.join(root, "dist/bench/kn-op-cost") },
+  case: { type: "string", multiple: true },
+  channel: { type: "string", default: "msedge" },
+} });
+if (!values["bundle-dir"]) throw new Error("需要 --bundle-dir：本地保存的官方编辑器目录（含 editor.html 和 static/js 下的包）");
+const bundleDir = path.resolve(values["bundle-dir"]);
+const N = Number(values.iterations), reps = Number(values.reps);
+
+const loop = body => `warp(() => { for (let i = 0; i < ${N}; i++) { ${body} } });`;
+const sum = N * (N - 1); // Σ 2i
+const four = v => Array(4).fill(v).join(" + ");
+// script: 把全局变量 LOCAL_y 改写成脚本变量 y（TS 前端只有读脚本变量的接口）。
+export const CASES = {
+  empty: { body: loop("if (i < 0) { total = 1; }"), total: 0 },
+  globalWrite1: { body: loop("total += i * 2;"), total: sum },
+  globalWrite2: { globals: ["y"], body: loop("y = i; total += i * 2;"), total: sum },
+  scriptWrite: { body: `scriptVars("y"); ${loop('setVar("LOCAL_y", i); total += i * 2;')}`, total: sum, script: true },
+  globalRead4: { globals: ["y = 3"], body: `${loop(`if (${four("y")} < 0) { total = 1; }`)} total = y;`, total: 3 },
+  scriptRead4: { body: `scriptVars("y"); setVar("LOCAL_y", 3); ${loop(`if (${four('(scriptVar("y") as number)')} < 0) { total = 1; }`)} total = scriptVar("y") as number;`, total: 3, script: true },
+  call: { functions: "function f(x: number): number { if (x < 0) { return 0; } return x * 2; }", body: loop("total += f(i);"), total: sum },
+  inlineTemp: { body: loop("const x = i; if (x < 0) { total += 0; } else { total += x * 2; }"), total: sum },
+  listPush: { body: `const a: number[] = []; ${loop("a.push(i * 2);")} total = a.length;`, total: N },
+};
+
+function source(spec) {
+  const globals = (spec.globals ?? []).map(g => `let ${g.includes("=") ? g : `${g} = 0`};`).join("\n");
+  return `let total = 0;\nlet done = 0;\n${globals}\n${spec.functions ?? ""}\nonStart(() => {\n  ${spec.body}\n  done = 1;\n});\n`;
+}
+
+async function build(name, spec, dir) {
+  const ts = path.join(dir, `${name}.ts`), out = path.join(dir, `${name}.bcmkn`);
+  await writeFile(ts, source(spec));
+  execFileSync(values.nekoc, ["compile-ts-bcmkn", ts, "--template", path.join(root, "samples/kitten-n-0.27.4.bcmkn"), "--out", out, "--optimize"], { stdio: "pipe" });
+  if (spec.script) {
+    const project = JSON.parse(await readFile(out, "utf8"));
+    const local = Object.values(project.variables.variablesDict).find(v => v.name === "LOCAL_y");
+    const descriptor = JSON.stringify({ name: "y", type: SCRIPT_VARIABLE_TYPE });
+    const walk = o => { if (!o || typeof o !== "object") return; if (o.fields?.variable === local.id) o.fields.variable = descriptor; Object.values(o).forEach(walk); };
+    walk(project.actors); walk(project.scenes); walk(project.procedures);
+    delete project.variables.variablesDict[local.id];
+    await writeFile(out, JSON.stringify(project));
+  }
+  return readFile(out, "utf8");
+}
+
+function playwright() {
+  const base = process.env.NEKOC_NODE_MODULES ? path.join(process.env.NEKOC_NODE_MODULES, "package.json") : path.join(root, "package.json");
+  return createRequire(base)("playwright");
+}
+
+async function measure(browser, project) {
+  const page = await browser.newPage(), errors = [];
+  page.on("pageerror", e => errors.push(String(e)));
+  try {
+    const projectUrl = "https://kn.codemao.cn/__nekoc_op_cost__.bcmkn";
+    await page.route(projectUrl, r => r.fulfill({ contentType: "application/json", body: project }));
+    await page.route(/^https:\/\/kn\.codemao\.cn\/editor(\?.*)?$/, async r => r.fulfill({ contentType: "text/html", body: await readFile(path.join(bundleDir, "editor.html")) }));
+    await page.route(/\/static\/js\/[\w.-]+\.js(?:\?.*)?$/, async r => {
+      const name = path.basename(new URL(r.request().url()).pathname);
+      let body;
+      try { body = await readFile(path.join(bundleDir, name)); } catch { return r.continue(); }
+      if (name.startsWith("main.")) body = body.toString("utf8").replace("var __webpack_exports__=", "window.__nekocRequire=__webpack_require__;var __webpack_exports__=");
+      await r.fulfill({ contentType: "application/javascript", body });
+    });
+    await page.goto(`https://kn.codemao.cn/editor?previewUrl=${encodeURIComponent(projectUrl)}`, { waitUntil: "domcontentloaded", timeout: 120000 });
+    await page.waitForFunction(() => window.__nekocRequire && document.querySelector("canvas") &&
+      (!document.querySelector("#init-loading") || getComputedStyle(document.querySelector("#init-loading")).display === "none"), null, { timeout: 120000 });
+    await page.addStyleTag({ content: "#DialogContainer{display:none!important}" });
+    const done = page.getByText(/^完成$/).last();
+    if (await done.isVisible()) await done.dispatchEvent("click");
+    await page.evaluate(() => {
+      // 按导出名查找模块，不依赖随版本变化的模块编号。
+      const req = window.__nekocRequire;
+      let bcm, core, Runner;
+      for (const [id, factory] of Object.entries(req.m)) {
+        const text = factory.toString();
+        if (!bcm && text.includes("BcmInstance")) { const e = req(id); if (e.BcmInstance?.variablesDict) bcm = e.BcmInstance; }
+        if (!Runner && text.includes("e.OptiRunner=")) Runner = req(id).OptiRunner;
+        if (!core && text.includes("getHeart")) for (const v of Object.values(req(id))) { try { const c = v?.get_instance?.()?.getHeart?.()?.core; if (c) { core = c; break; } } catch {} }
+        if (bcm && core && Runner) break;
+      }
+      if (!bcm || !core || !Runner) throw new Error("官方模块结构变了：找不到 BcmInstance / core / OptiRunner");
+      const manager = core.get_runtime_manager().run_mgr;
+      core.get_util().config.get().deterministic = { seconds_per_update: 1 / 60 };
+      const state = window.__opCost = { stepMs: 0, steps: 0 };
+      const original = Runner.prototype.step;
+      Runner.prototype.step = function (...args) {
+        const t = performance.now();
+        try { return original.apply(this, args); } finally { state.stepMs += performance.now() - t; state.steps++; }
+      };
+      window.__opVars = () => Object.fromEntries(Object.values(bcm.variablesDict).map(v => [v.name, manager.get_variable(v.id)]));
+    });
+    await page.getByText(/^开始$/).last().dispatchEvent("click");
+    await page.waitForFunction(() => window.__opVars().done === 1, null, { timeout: 120000 });
+    const result = await page.evaluate(() => ({ ...window.__opCost, variables: window.__opVars() }));
+    return { ...result, errors };
+  } finally { await page.close(); }
+}
+
+const median = xs => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+
+async function main() {
+  const dir = path.resolve(values.out);
+  await mkdir(dir, { recursive: true });
+  const names = values.case?.length ? values.case : Object.keys(CASES);
+  const { chromium } = playwright();
+  const browser = await chromium.launch({ headless: true, channel: values.channel });
+  const report = { schema: "nekoc-kn-op-cost-v1", measuredAt: new Date().toISOString(), iterations: N, reps, browser: browser.version(), cases: {} };
+  try {
+    const projects = {};
+    for (const name of names) {
+      if (!CASES[name]) throw new Error(`未知样例 ${name}`);
+      projects[name] = await build(name, CASES[name], dir);
+      report.cases[name] = { runs: [] };
+    }
+    // 预热一次并丢弃：浏览器和官方代码刚加载时明显偏慢。
+    await measure(browser, projects[names[0]]);
+    // 各样例轮流测量，机器负载的漂移平摊到所有样例上，而不是集中在某一个。
+    for (let r = 0; r < reps; r++) for (const name of names) {
+      const spec = CASES[name];
+      let last;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { last = await measure(browser, projects[name]); break; } catch (e) { last = { error: String(e) }; }
+      }
+      if (last.error) throw new Error(`${name} 第 ${r + 1} 轮失败：${last.error}`);
+      if (last.errors.length) throw new Error(`${name} 页面报错：${last.errors.join("; ")}`);
+      if (last.variables.total !== spec.total) throw new Error(`${name} 结果不对：total=${last.variables.total}，应为 ${spec.total}`);
+      report.cases[name].runs.push(+last.stepMs.toFixed(2));
+      console.log(`第 ${r + 1} 轮`, name, `${report.cases[name].runs.at(-1)} ms`);
+    }
+    for (const c of Object.values(report.cases)) Object.assign(c, { medianMs: median(c.runs), minMs: Math.min(...c.runs) });
+  } finally { await browser.close(); }
+  // 单次操作代价（µs），由样例之差推出；缺样例时跳过。
+  const m = name => report.cases[name]?.medianMs;
+  const per = (a, b, count = 1) => m(a) != null && m(b) != null ? +(((m(a) - m(b)) * 1000) / N / count).toFixed(2) : null;
+  report.derivedMicros = {
+    globalWrite: per("globalWrite2", "globalWrite1"),
+    scriptWrite: per("scriptWrite", "globalWrite1"),
+    globalReadWithAdd: per("globalRead4", "empty", 4),
+    scriptReadWithAdd: per("scriptRead4", "empty", 4),
+    loopIteration: m("empty") != null ? +((m("empty") * 1000) / N).toFixed(2) : null,
+    listPush: per("listPush", "empty"),
+  };
+  await writeFile(path.join(dir, "report.json"), JSON.stringify(report, null, 2) + "\n");
+  console.log(JSON.stringify(report.derivedMicros, null, 2));
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch(e => { console.error(e); process.exitCode = 1; });
