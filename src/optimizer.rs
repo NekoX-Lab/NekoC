@@ -57,3 +57,18 @@ pub fn optimize_report(report: &Value) -> Value {
     }
     report
 }
+
+/// 编译成 Kitten N 时的完整优化：在 [`optimize_report`] 之后，把只在一个脚本里用的
+/// 编译器临时变量改成官方脚本变量（见 `crate::mir::storage`）。其他输出（工作区 JSON、
+/// Kitten 4）不认脚本变量，只用 [`optimize_report`]。
+pub fn optimize_report_for_kn(report: &Value) -> Value {
+    let mut report = optimize_report(report);
+    let promoted = crate::mir::storage::promote_temporaries(&mut report);
+    if let Some(stats) = report
+        .get_mut("optimization")
+        .and_then(Value::as_object_mut)
+    {
+        stats.insert("scriptVariables".into(), json!(promoted));
+    }
+    report
+}

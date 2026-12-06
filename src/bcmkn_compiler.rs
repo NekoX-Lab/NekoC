@@ -963,6 +963,8 @@ fn collect_referenced_variable_names_in_value(value: &Value, names: &mut BTreeSe
         .get("fields")
         .and_then(|fields| fields.get("variable"))
         .and_then(Value::as_str)
+        // 脚本变量（描述符）不是全局变量，不要为它创建声明。
+        && !crate::mir::storage::is_descriptor(variable)
     {
         names.insert(variable.to_owned());
     }

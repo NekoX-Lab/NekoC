@@ -7,6 +7,7 @@
 //!
 //! pass 的取舍按官方 Kitten N 运行时的实测代价来定，见 docs/compiler-ir-design.md。
 pub mod fold;
+pub mod storage;
 
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -262,6 +263,65 @@ impl Graph {
             }
         }
         true
+    }
+
+    /// 新增积木（追加在末尾）。`block` 不需要带 id 字段，这里会补上。
+    pub fn add_block(&mut self, id: &str, mut block: Map<String, Value>) {
+        block.insert("id".into(), json!(id));
+        if !self.blocks.contains_key(id) {
+            self.order.push(id.to_owned());
+        }
+        self.blocks.insert(id.to_owned(), block);
+    }
+
+    /// 把表达式 `child` 接到 `parent` 的值输入 `name` 上。
+    pub fn connect_input(&mut self, parent: &str, child: &str, name: &str) {
+        self.push_edge(
+            parent,
+            child,
+            json!({"type": "input", "input_name": name, "input_type": "value"}),
+        );
+    }
+
+    /// 把语句 `stmt` 插在语句 `after` 和它原来的后继之间。
+    pub fn insert_after(&mut self, after: &str, stmt: &str) {
+        let next = self.next(after).map(str::to_owned);
+        if let Some(next) = &next {
+            if let Some(edges) = self.edges.get_mut(after) {
+                edges.retain(|e| !(e.slot() == Slot::Next && &e.child == next));
+            }
+            self.push_edge(stmt, next, json!({"type": "next"}));
+        }
+        self.push_edge(after, stmt, json!({"type": "next"}));
+    }
+
+    /// 把语句 `stmt` 放到 `parent` 的语句槽 `slot` 开头，原来的第一句接在它后面。
+    pub fn insert_first(&mut self, parent: &str, slot: &str, stmt: &str) {
+        let wanted = Slot::Statement(slot.to_owned());
+        let index = self.edges(parent).iter().position(|e| e.slot() == wanted);
+        match index {
+            Some(index) => {
+                let old = std::mem::replace(
+                    &mut self.edges.get_mut(parent).unwrap()[index].child,
+                    stmt.to_owned(),
+                );
+                self.set_parent(stmt, parent);
+                self.push_edge(stmt, &old, json!({"type": "next"}));
+            }
+            None => self.push_edge(
+                parent,
+                stmt,
+                json!({"type": "input", "input_name": slot, "input_type": "statement"}),
+            ),
+        }
+    }
+
+    /// 一个未被占用的新 id。
+    pub fn fresh_id(&self, prefix: &str) -> String {
+        (0..)
+            .map(|n| format!("{prefix}{n}"))
+            .find(|id| !self.blocks.contains_key(id))
+            .unwrap()
     }
 
     /// 删除从语句根不可达的积木，返回删除数。

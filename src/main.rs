@@ -693,7 +693,7 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
             let mut report: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(workspace_file.path())?)?;
             if optimize {
-                report = nekoc::optimizer::optimize_report(&report);
+                report = nekoc::optimizer::optimize_report_for_kn(&report);
             }
             let template = match template {
                 Some(path) => nekoc::project::load_project(path)?.value,
@@ -730,14 +730,17 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
                 nekoc::ts_frontend::compile_ts(&input, workspace_path)?;
                 let report = std::fs::read_to_string(workspace_path)?;
                 let report: serde_json::Value = serde_json::from_str(&report)?;
-                let optimized = nekoc::optimizer::optimize_report(&report);
+                let optimized = nekoc::optimizer::optimize_report_for_kn(&report);
                 nekoc::bcmkn_compiler::compile_workspace_bcmkn(
                     &optimized, &input, &template, &out,
                 )?;
                 if let Some(stats) = optimized.get("optimization").filter(|_| !json) {
                     eprintln!(
-                        "Optimized: folded={}, removed={}, simplified={}",
-                        stats["constantFolded"], stats["deadRemoved"], stats["simplified"]
+                        "Optimized: folded={}, removed={}, simplified={}, script variables={}",
+                        stats["constantFolded"],
+                        stats["deadRemoved"],
+                        stats["simplified"],
+                        stats["scriptVariables"]
                     );
                 }
             } else {

@@ -294,3 +294,218 @@ fn branch_ending_in_a_terminal_block_is_not_spliced_before_following_code() {
     assert_eq!(graph.next("if"), Some("sety"));
     assert!(graph.next("setx").is_none());
 }
+
+mod storage {
+    use super::{block, input, statement};
+    use nekoc::mir::{Graph, storage};
+    use serde_json::{Value, json};
+
+    const X: &str = "__nekoc_ts_1_x";
+
+    fn var(id: &str, parent: &str, kind: &str, name: &str) -> (String, Value) {
+        block(
+            id,
+            parent,
+            kind,
+            json!({"variable": name}),
+            kind == "variables_get",
+        )
+    }
+
+    /// 帽子 → 依次接上 `chain` 里的语句；`extra` 是额外积木，`edges` 是额外连线。
+    fn report(
+        chain: &[&str],
+        blocks: Vec<(String, Value)>,
+        mut edges: serde_json::Map<String, Value>,
+    ) -> Value {
+        let mut all: serde_json::Map<String, Value> = [block(
+            "hat",
+            "",
+            "on_running_group_activated",
+            json!({}),
+            false,
+        )]
+        .into_iter()
+        .collect();
+        all.extend(blocks);
+        let mut previous = "hat".to_owned();
+        for id in chain {
+            edges.entry(previous.clone()).or_insert_with(|| json!({}))[*id] =
+                json!({"type": "next"});
+            previous = (*id).to_owned();
+        }
+        json!({"workspaceData": {"blocks": all, "connections": edges}, "initialValues": {"total": 0}, "procedures": []})
+    }
+
+    fn edges(pairs: &[(&str, &str, Value)]) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        for (parent, child, edge) in pairs {
+            map.entry(parent.to_string()).or_insert_with(|| json!({}))[*child] = edge.clone();
+        }
+        map
+    }
+
+    fn graph(report: &Value) -> Graph {
+        Graph::lift(&report["workspaceData"]).unwrap()
+    }
+
+    /// x = 1; total = x
+    fn written_then_read(name: &str) -> Value {
+        report(
+            &["set", "use"],
+            vec![
+                var("set", "hat", "variables_set", name),
+                super::num("one", "set", "1"),
+                var("use", "set", "variables_set", "total"),
+                var("get", "use", "variables_get", name),
+            ],
+            edges(&[
+                ("set", "one", input("value")),
+                ("use", "get", input("value")),
+            ]),
+        )
+    }
+
+    #[test]
+    fn local_written_before_read_becomes_a_script_variable() {
+        let mut r = written_then_read(X);
+        assert_eq!(storage::promote_temporaries(&mut r), 1);
+        let g = graph(&r);
+        let declaration = g.next("hat").unwrap().to_owned();
+        assert_eq!(g.kind(&declaration), "script_variables");
+        let param = g.input(&declaration, "PARAMS0").unwrap();
+        assert_eq!(g.field(param, "TEXT"), X);
+        assert_eq!(g.next(&declaration), Some("set"));
+        assert_eq!(g.field("set", "variable"), storage::descriptor(X));
+        assert_eq!(g.kind("get"), "script_variables_value");
+        assert_eq!(g.field("get", "TEXT"), X);
+        assert_eq!(g.field("use", "variable"), "total");
+    }
+
+    #[test]
+    fn user_globals_and_unsafe_locals_stay_global() {
+        // 库/用户的 `__` 变量是全局状态。
+        let mut r = written_then_read("__pd_color");
+        assert_eq!(storage::promote_temporaries(&mut r), 0);
+
+        // 先读后写。
+        let mut r = report(
+            &["use", "set"],
+            vec![
+                var("use", "hat", "variables_set", "total"),
+                var("get", "use", "variables_get", X),
+                var("set", "use", "variables_set", X),
+                super::num("one", "set", "1"),
+            ],
+            edges(&[
+                ("set", "one", input("value")),
+                ("use", "get", input("value")),
+            ]),
+        );
+        assert_eq!(storage::promote_temporaries(&mut r), 0);
+
+        // 只在 if 分支里写，之后在外面读。
+        let mut r = report(
+            &["if", "use"],
+            vec![
+                block("if", "hat", "controls_if", json!({}), false),
+                var("cond", "if", "variables_get", "total"),
+                var("set", "if", "variables_set", X),
+                super::num("one", "set", "1"),
+                var("use", "if", "variables_set", "total"),
+                var("get", "use", "variables_get", X),
+            ],
+            edges(&[
+                ("if", "cond", input("IF0")),
+                ("if", "set", statement("DO0")),
+                ("set", "one", input("value")),
+                ("use", "get", input("value")),
+            ]),
+        );
+        assert_eq!(storage::promote_temporaries(&mut r), 0);
+
+        // 自制积木里也引用了它。
+        let mut r = written_then_read(X);
+        r["procedures"] = json!([{"workspaceData": {
+            "blocks": {"def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "is_output": false},
+                       "g": {"id": "g", "type": "variables_set", "parent_id": "def", "fields": {"variable": X}, "is_output": false}},
+            "connections": {"def": {"g": statement("STACK")}}}}]);
+        assert_eq!(storage::promote_temporaries(&mut r), 0);
+    }
+
+    #[test]
+    fn write_inside_a_branch_counts_for_reads_in_the_same_branch() {
+        // if (total) { x = 1; total = x }
+        let mut r = report(
+            &["if"],
+            vec![
+                block("if", "hat", "controls_if", json!({}), false),
+                var("cond", "if", "variables_get", "total"),
+                var("set", "if", "variables_set", X),
+                super::num("one", "set", "1"),
+                block(
+                    "chg",
+                    "set",
+                    "change_variables",
+                    json!({"variable": X, "increase": "increase"}),
+                    false,
+                ),
+                super::num("two", "chg", "2"),
+            ],
+            edges(&[
+                ("if", "cond", input("IF0")),
+                ("if", "set", statement("DO0")),
+                ("set", "one", input("value")),
+                ("set", "chg", json!({"type": "next"})),
+                ("chg", "two", input("value")),
+            ]),
+        );
+        assert_eq!(storage::promote_temporaries(&mut r), 1);
+        let g = graph(&r);
+        // 增减积木只换变量字段，方向保留。
+        assert_eq!(g.field("chg", "variable"), storage::descriptor(X));
+        assert_eq!(g.field("chg", "increase"), "increase");
+    }
+}
+
+/// 广播接收这类帽子的脚本体挂在语句槽 DO 里：检查要覆盖到槽内，声明要插在槽的开头。
+#[test]
+fn hats_with_a_statement_body_are_checked_and_declared_inside_it() {
+    use nekoc::mir::storage;
+    let x = "__nekoc_ts_1_x";
+    let make = |first: &str, second: &str| {
+        let mut report = json!({
+            "workspaceData": {
+                "blocks": {
+                    "hat": {"id": "hat", "type": "self_listen", "parent_id": "", "is_output": false},
+                    "msg": {"id": "msg", "type": "text", "parent_id": "hat", "fields": {"TEXT": "go"}, "is_output": true},
+                    "set": {"id": "set", "type": "variables_set", "parent_id": "hat", "fields": {"variable": x}, "is_output": false},
+                    "one": {"id": "one", "type": "math_number", "parent_id": "set", "fields": {"NUM": "1"}, "is_output": true},
+                    "use": {"id": "use", "type": "variables_set", "parent_id": "hat", "fields": {"variable": "total"}, "is_output": false},
+                    "get": {"id": "get", "type": "variables_get", "parent_id": "use", "fields": {"variable": x}, "is_output": true},
+                },
+                "connections": {},
+            },
+            "initialValues": {"total": 0},
+            "procedures": [],
+        });
+        let edges = &mut report["workspaceData"]["connections"];
+        edges["hat"] = json!({"msg": input("message"), first: statement("DO")});
+        edges["set"] = json!({"one": input("value")});
+        edges["use"] = json!({"get": input("value")});
+        edges[first][second] = json!({"type": "next"});
+        report
+    };
+    // 先写后读：改写，声明成为 DO 的第一句。
+    let mut report = make("set", "use");
+    assert_eq!(storage::promote_temporaries(&mut report), 1);
+    let graph = Graph::lift(&report["workspaceData"]).unwrap();
+    let declaration = graph.statement("hat", "DO").unwrap().to_owned();
+    assert_eq!(graph.kind(&declaration), "script_variables");
+    assert_eq!(graph.next(&declaration), Some("set"));
+    assert!(graph.next("hat").is_none());
+
+    // 槽内先读后写：不改写。
+    let mut report = make("use", "set");
+    assert_eq!(storage::promote_temporaries(&mut report), 0);
+}
