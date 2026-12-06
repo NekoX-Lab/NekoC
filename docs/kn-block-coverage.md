@@ -161,7 +161,7 @@
 | 30 | `change_robot2_master_motor_power` | 部分语义 | 官方硬件扩展定义／未安装 | `src/engine.rs:3846` | T48 | 仅无连接 Promise 早退，求值输入后下一 update 继续；真实设备未实现，完整微任务/调度组合未验证 |
 | 31 | `change_robot_master_motor_power` | 部分语义 | 官方硬件扩展定义／未安装 | `src/engine.rs:3846` | T48 | 仅无连接 Promise 早退，求值输入后下一 update 继续；真实设备未实现，完整微任务/调度组合未验证 |
 | 32 | `change_script_variables` | 有执行路径／未完整验证 | 官方代码API／非同名积木 | `src/engine.rs:4010` | T23 | 官方代码 API，非注册积木；官方 JS→XML 存在赋值转换异常，本地兼容别名未模拟该缺陷 |
-| 33 | `change_variables` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4010` | T1, T9, T10, T13, T16, T17, T18, T22, T23, T32, T41, T43, T53, T58, T67, T69 | 有路径；完整语义未验证 |
+| 33 | `change_variables` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4010` | T1, T9, T10, T13, T16, T17, T18, T22, T23, T32, T41, T43, T52, T53, T58, T67, T69 | 有路径；完整语义未验证 |
 | 34 | `check_emotion` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅人脸缓存为空时 numeric NaN，不是 false；检测后端未实现 |
 | 35 | `check_face_shape` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅人脸缓存为空时 numeric NaN，不是 false；检测后端未实现 |
 | 36 | `check_gender` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅人脸缓存为空时 numeric NaN，不是 false；检测后端未实现 |
@@ -303,7 +303,7 @@
 | 172 | `play_word_audio_wait` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4518` | T2, T64 | 有路径；完整语义未验证 |
 | 173 | `play_words_audio` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4518` | 未定位 | 有路径；完整语义未验证 |
 | 174 | `procedures_2_actor_param` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3159` | T20 | 按 mutation 参数 ID 与 Actor 字段实参读属性；clone_index 显式拒绝，完整过程作用域与错误差分未验证 |
-| 175 | `procedures_2_defnoreturn` | 元数据 | 已注册／本次面板未列出 | `src/engine.rs:1304 (compiler metadata)` | T4, T10, T16, T17, T20, T23, T43, T49, T66, T71 | 非独立指令；由过程/循环编译消费 |
+| 175 | `procedures_2_defnoreturn` | 元数据 | 已注册／本次面板未列出 | `src/engine.rs:1304 (compiler metadata)` | T4, T10, T16, T17, T20, T23, T43, T49, T52, T66, T71 | 非独立指令；由过程/循环编译消费 |
 | 176 | `random_num` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3003` | T6, T9, T10, T12, T53, T60 | 有路径；完整语义未验证 |
 | 177 | `received_broadcast` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2211`<br>`src/engine.rs:3018` | T10, T53 | 有路径；完整语义未验证 |
 | 178 | `recognize_body_part` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅无检测结果时 false；检测后端未实现 |
@@ -314,9 +314,9 @@
 | 183 | `replace_list_item` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4802` | T10, T16, T53, T58, T59, T67, T72 | 有路径；完整语义未验证 |
 | 184 | `reset_timer` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:3960` | T23 | 只重置独立 block timer，不改变舞台计时器；官方墙钟与 VM 仿真时钟差异未验证 |
 | 185 | `restart` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4370` | T10, T16, T51, T53 | 有路径；完整语义未验证 |
-| 186 | `script_variables` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:3945` | T10, T16, T23, T53 | 有路径；完整语义未验证 |
+| 186 | `script_variables` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:3945` | T10, T16, T23, T52, T53 | 有路径；完整语义未验证 |
 | 187 | `script_variables_set` | 有执行路径／未完整验证 | 官方代码API／非同名积木 | `src/engine.rs:3964` | T23 | 官方代码 API，非注册积木；原生作品用 variables_set + 脚本变量 JSON。兼容别名参照 HateNeko |
-| 188 | `script_variables_value` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:2327`<br>`src/engine.rs:2993` | T10, T16, T23, T53 | 有路径；完整语义未验证 |
+| 188 | `script_variables_value` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:2327`<br>`src/engine.rs:2993` | T10, T16, T23, T52, T53 | 有路径；完整语义未验证 |
 | 189 | `self_appear` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4182` | T10, T53 | 有路径；完整语义未验证 |
 | 190 | `self_appear_animation` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4453` | T10, T53 | 有路径；完整语义未验证 |
 | 191 | `self_ask` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4592` | T10, T13, T53 | 有路径；完整语义未验证 |
@@ -339,7 +339,7 @@
 | 208 | `self_glide_to` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4316` | T10, T41, T43, T53 | 有路径；完整语义未验证 |
 | 209 | `self_go_forward` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4161` | T10, T13, T16, T49, T53, T65, T66, T68 | 有路径；完整语义未验证 |
 | 210 | `self_gradually_show_hide` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4355` | T10, T53 | 有路径；完整语义未验证 |
-| 211 | `self_listen` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3486` | T10, T13, T22, T53, T66 | 有路径；完整语义未验证 |
+| 211 | `self_listen` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3486` | T10, T13, T22, T52, T53, T66 | 有路径；完整语义未验证 |
 | 212 | `self_listen_value` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:2205`<br>`src/engine.rs:3018` | T10, T12, T53 | 有路径；完整语义未验证 |
 | 213 | `self_listen_with_param` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:3486` | T10, T53, T66 | 有路径；完整语义未验证 |
 | 214 | `self_move_specify` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4283` | T53 | 有路径；完整语义未验证 |
