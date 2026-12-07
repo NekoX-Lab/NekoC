@@ -66,7 +66,21 @@ onStart(() => { bump(k); });`);
 function add2(x: number) { total += x + x; }
 onStart(() => { add2(k); });`);
   assert.ok(multiRead.procedures.some(p => p.id.startsWith("kn-proc-choice-")));
+
+  // 函数体里的循环每轮都会让出，其他脚本可能在让出期间改写实参里的全局变量，必须先冻结。
+  const yielding = compile(`let total = 0; let g = 1; let flag = 0;
+function f(v: number) { while (flag < 5) { flag += 1; } total = v; }
+onStart(() => { f(g); });
+onStart(() => { g = 100; });`);
+  assert.ok(yielding.procedures.some(p => p.id.startsWith("kn-proc-choice-")));
 });
+
+vmTest("内联语句函数体内的循环让出时，实参仍按调用时的值", `
+let total = 0; let g = 1; let flag = 0;
+function f(v: number) { while (flag < 5) { flag += 1; } total = v; }
+onStart(() => { f(g); });
+onStart(() => { g = 100; });
+`, { total: 1, g: 100 });
 
 // 规则 3：表达式函数多次读参数且实参含列表读取时冻结一次，廉价实参保持直接内联
 test("表达式函数多次读含列表读取的实参时冻结一次，廉价实参直接内联", () => {

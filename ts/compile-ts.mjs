@@ -3508,7 +3508,9 @@ class WorkspaceCompiler {
     if (ts.isBlock(fn.body)) {
       const scanBody = node => {
         if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) calleeLocals.add(node.name.text);
-        if (ts.isCallExpression(node)) bodyHasCalls = true;
+        // 调用可能改写全局变量；循环每轮都会让出，其他脚本可能在让出期间改写。两者都让实参不再稳定。
+        if (ts.isCallExpression(node) || ts.isWhileStatement(node) || ts.isDoStatement(node)
+          || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node)) bodyHasCalls = true;
         if (ts.isBinaryExpression(node) && assignmentOperatorSpec(node.operatorToken.kind)
           && ts.isIdentifier(stripParens(node.left))) bodyWritten.add(stripParens(node.left).text);
         if (this.isUpdateExpression(node) && ts.isIdentifier(stripParens(node.operand))) bodyWritten.add(stripParens(node.operand).text);
