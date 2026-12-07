@@ -3526,7 +3526,8 @@ class WorkspaceCompiler {
       let argStable = true;
       const checkArg = node => {
         if (!argStable) return;
-        if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+        // 改写过的循环体（例如计数 for 循环的变量改名）里新建的节点没有 parent；按普通标识符保守处理。
+        if (ts.isIdentifier(node) && !(node.parent && ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
           if (bodyWritten.has(node.text)) { argStable = false; return; }
           if (bodyHasCalls && !this.lookupRangeBinding(node.text) && !this.functionParams?.has(node.text)) {
             argStable = false; return;

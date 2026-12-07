@@ -75,6 +75,13 @@ onStart(() => { g = 100; });`);
   assert.ok(yielding.procedures.some(p => p.id.startsWith("kn-proc-choice-")));
 });
 
+vmTest("计数 for 循环改名后的循环体里内联直接代入不崩溃", `
+let total = 0; let n = 4;
+function add(x: number) { total += x * 2; }
+onStart(() => { for (let i = 0; i < n; i++) { add(i + 1); } });
+onStart(() => { n = 4; });
+`, { total: 20 });
+
 vmTest("内联语句函数体内的循环让出时，实参仍按调用时的值", `
 let total = 0; let g = 1; let flag = 0;
 function f(v: number) { while (flag < 5) { flag += 1; } total = v; }
