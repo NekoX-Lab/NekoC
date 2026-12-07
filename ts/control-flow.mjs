@@ -257,7 +257,8 @@ export function forStatement(c, statement, parent) {
       });
       c.connectInput(loop, paramId, "value", "value");
       c.connectInput(loop, c.compileExpression(spec.from, loop), "from", "value");
-      c.connectInput(loop, compileCountedLimit(c, spec, integerTo, false, loop), "to", "value");
+      // 终点先取整：traverse_number 对小数终点的处理没有实测过，取整后与 JS 的整数循环变量语义一致，只多求值一次。
+      c.connectInput(loop, compileCountedLimit(c, spec, integerTo, true, loop), "to", "value");
       c.connectInput(loop, num(c, spec.step, loop), "by", "value");
       c.loopDepth += 1;
       c.rangeBindings.push(spec.variable);
