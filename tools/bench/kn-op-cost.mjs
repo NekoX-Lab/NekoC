@@ -36,6 +36,8 @@ const forOfLen = Math.min(N, 1000);
 const forOfReps = Math.max(1, Math.floor(N / forOfLen));
 const forOfSum = forOfReps * forOfLen * (forOfLen - 1) / 2;
 const forOfBody = `warp(() => { for (let k = 0; k < ${forOfLen}; k++) { a.push(k); } let s = 0; for (let r = 0; r < ${forOfReps}; r++) { for (const x of a) { s += x; } } total = s; });`;
+const forCountedSum = N * (N - 1) / 2;
+const forCountedBody = `warp(() => { let s = 0; for (let i = 0; i < limit; i++) { s += i; } total = s; });`;
 // script: 把全局变量 LOCAL_y 改写成脚本变量 y（TS 前端只有读脚本变量的接口）。
 export const CASES = {
   empty: { body: loop("if (i < 0) { total = 1; }"), total: 0 },
@@ -59,6 +61,9 @@ export const CASES = {
   // for...of 旧编法（并发事件迫使全局数组回退到 repeat_forever_until，不触发该事件，循环体内无额外语句）与新编法（traverse_number + 嵌入 list_item）对照。
   forOfOld: { globals: ["a: number[] = []"], functions: 'onMessage("__forof_unused", () => {});', body: forOfBody, total: forOfSum },
   forOfNew: { globals: ["a: number[] = []"], body: forOfBody, total: forOfSum },
+  // 计数 for 循环（变量边界 limit）：旧编法（并发事件迫使全局 limit 回退到 repeat_forever_until，循环体内无额外语句）与新编法（traverse_number）对照。
+  forCountedOld: { globals: [`limit = ${N}`], functions: 'onMessage("__for_unused", () => {});', body: forCountedBody, total: forCountedSum },
+  forCountedNew: { globals: [`limit = ${N}`], body: forCountedBody, total: forCountedSum },
 };
 
 function source(spec) {
