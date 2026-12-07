@@ -334,6 +334,8 @@ class WorkspaceCompiler {
     this.eventLocalOwners = new Map();
     this.eventSlots = new Map();
     this.currentEventFrames = new Map();
+    this.currentFunction = null;
+    this.inSprite = false;
     this.functionParams = null;
     this.expressionBindings = [];
     this.resolvingBindings = new Set();
@@ -1518,6 +1520,8 @@ class WorkspaceCompiler {
   // Mutable locals live in a fresh list passed to an internal implementation.
   // The public procedure allocates that list on every call, including recursion.
   compileFunctionProcedure({ fn, spec, returnsValue }) {
+    const savedFunction = this.currentFunction;
+    this.currentFunction = fn;
     const savedStatementEvent = this.currentStatementEvent;
     this.currentStatementEvent = fn.statementEvent;
     const savedEventFrames = this.currentEventFrames;
@@ -1745,6 +1749,7 @@ class WorkspaceCompiler {
         workspaceData: { blocks: this.blocks, connections: this.connections, comments: {} },
       });
     } finally {
+      this.currentFunction = savedFunction;
       this.currentStatementEvent = savedStatementEvent;
       this.currentEventFrames = savedEventFrames;
       this.invocationLocals = savedInvocationLocals;
@@ -2541,7 +2546,14 @@ class WorkspaceCompiler {
     }
     const options = objectLiteralOptions(call.arguments[1], this);
     const body = callbackBody(call.arguments[2], this);
-    const workspace = this.compileIsolatedTopLevelStatements(body, call.arguments[2]);
+    const savedInSprite = this.inSprite;
+    this.inSprite = true;
+    let workspace;
+    try {
+      workspace = this.compileIsolatedTopLevelStatements(body, call.arguments[2]);
+    } finally {
+      this.inSprite = savedInSprite;
+    }
 
     targetSprites.push({
       name,
