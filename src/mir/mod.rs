@@ -7,6 +7,7 @@
 //!
 //! pass 的取舍按官方 Kitten N 运行时的实测代价来定，见 docs/compiler-ir-design.md。
 pub mod fold;
+pub mod forward;
 pub mod storage;
 
 use serde_json::{Map, Value, json};
@@ -313,6 +314,27 @@ impl Graph {
                 stmt,
                 json!({"type": "input", "input_name": slot, "input_type": "statement"}),
             ),
+        }
+    }
+
+    /// 把 `parent` 指向 `old` 的边改指 `new`（边的位置和原始字段不变）。
+    pub fn redirect(&mut self, parent: &str, old: &str, new: &str) -> bool {
+        let Some(edge) = self
+            .edges
+            .get_mut(parent)
+            .and_then(|edges| edges.iter_mut().find(|e| e.child == old))
+        else {
+            return false;
+        };
+        edge.child = new.to_owned();
+        self.set_parent(new, parent);
+        true
+    }
+
+    /// 删掉 `parent` 到 `child` 的边。
+    pub fn detach(&mut self, parent: &str, child: &str) {
+        if let Some(edges) = self.edges.get_mut(parent) {
+            edges.retain(|e| e.child != child);
         }
     }
 

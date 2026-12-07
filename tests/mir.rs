@@ -466,6 +466,124 @@ mod storage {
         assert_eq!(g.field("chg", "variable"), storage::descriptor(X));
         assert_eq!(g.field("chg", "increase"), "increase");
     }
+
+    use nekoc::mir::forward;
+
+    #[test]
+    fn single_use_temporary_is_forwarded_into_the_next_statement() {
+        // x = 1; total = x  →  total = 1
+        let mut r = written_then_read(X);
+        assert_eq!(forward::forward_single_use(&mut r), 1);
+        let g = graph(&r);
+        assert_eq!(g.next("hat"), Some("use"));
+        assert_eq!(g.input("use", "value"), Some("one"));
+        assert!(g.block("set").is_none());
+        assert!(g.block("get").is_none());
+    }
+
+    #[test]
+    fn forwarding_keeps_evaluation_order_and_single_evaluation() {
+        // 用户的 `__` 变量不动。
+        let mut r = written_then_read("__pd_color");
+        assert_eq!(forward::forward_single_use(&mut r), 0);
+
+        // 读了两次。
+        let mut r = report(
+            &["set", "use"],
+            vec![
+                var("set", "hat", "variables_set", X),
+                super::num("one", "set", "1"),
+                var("use", "set", "variables_set", "total"),
+                block(
+                    "add",
+                    "use",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                var("g1", "add", "variables_get", X),
+                var("g2", "add", "variables_get", X),
+            ],
+            edges(&[
+                ("set", "one", input("value")),
+                ("use", "add", input("value")),
+                ("add", "g1", input("A")),
+                ("add", "g2", input("B")),
+            ]),
+        );
+        assert_eq!(forward::forward_single_use(&mut r), 0);
+
+        // 值里有自制积木调用。
+        let mut r = report(
+            &["set", "use"],
+            vec![
+                var("set", "hat", "variables_set", X),
+                block("call", "set", "procedures_2_callreturn", json!({}), true),
+                var("use", "set", "variables_set", "total"),
+                var("get", "use", "variables_get", X),
+            ],
+            edges(&[
+                ("set", "call", input("value")),
+                ("use", "get", input("value")),
+            ]),
+        );
+        assert_eq!(forward::forward_single_use(&mut r), 0);
+
+        // 下一句的输入里有别的调用，可能先于读执行并改动 x 的值读到的状态。
+        let mut r = report(
+            &["set", "use"],
+            vec![
+                var("set", "hat", "variables_set", X),
+                var("src", "set", "variables_get", "total"),
+                block("use", "set", "replace_list_item", json!({}), false),
+                block("call", "use", "procedures_2_callreturn", json!({}), true),
+                var("get", "use", "variables_get", X),
+            ],
+            edges(&[
+                ("set", "src", input("value")),
+                ("use", "call", input("list_index")),
+                ("use", "get", input("list_item_value")),
+            ]),
+        );
+        assert_eq!(forward::forward_single_use(&mut r), 0);
+
+        // 读在下一句的语句槽里（循环体会重复求值）。
+        let mut r = report(
+            &["set", "loop"],
+            vec![
+                var("set", "hat", "variables_set", X),
+                super::num("one", "set", "1"),
+                block("loop", "set", "repeat_forever", json!({}), false),
+                var("use", "loop", "variables_set", "total"),
+                var("get", "use", "variables_get", X),
+            ],
+            edges(&[
+                ("set", "one", input("value")),
+                ("loop", "use", statement("DO")),
+                ("use", "get", input("value")),
+            ]),
+        );
+        assert_eq!(forward::forward_single_use(&mut r), 0);
+
+        // 读不在紧接着的下一句。
+        let mut r = report(
+            &["set", "mid", "use"],
+            vec![
+                var("set", "hat", "variables_set", X),
+                var("src", "set", "variables_get", "total"),
+                var("mid", "set", "variables_set", "total"),
+                super::num("two", "mid", "2"),
+                var("use", "mid", "variables_set", "total"),
+                var("get", "use", "variables_get", X),
+            ],
+            edges(&[
+                ("set", "src", input("value")),
+                ("mid", "two", input("value")),
+                ("use", "get", input("value")),
+            ]),
+        );
+        assert_eq!(forward::forward_single_use(&mut r), 0);
+    }
 }
 
 /// 广播接收这类帽子的脚本体挂在语句槽 DO 里：检查要覆盖到槽内，声明要插在槽的开头。

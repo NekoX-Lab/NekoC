@@ -44,13 +44,13 @@ fn is_access(kind: &str) -> bool {
 }
 
 /// 一个工作区在报告里的位置和角色。
-struct Workspace {
-    graph: Graph,
-    procedure: bool,
+pub(super) struct Workspace {
+    pub(super) graph: Graph,
+    pub(super) procedure: bool,
 }
 
 /// 报告里所有工作区，按固定的遍历顺序；`procedure` 表示属于自制积木定义。
-fn collect(value: &Value, procedure: bool, out: &mut Vec<Workspace>) {
+pub(super) fn collect(value: &Value, procedure: bool, out: &mut Vec<Workspace>) {
     match value {
         Value::Object(map) => {
             if let Some(graph) = map.get("workspaceData").and_then(Graph::lift) {
@@ -67,7 +67,7 @@ fn collect(value: &Value, procedure: bool, out: &mut Vec<Workspace>) {
     }
 }
 
-fn write_back(value: &mut Value, graphs: &mut std::slice::IterMut<'_, Workspace>) {
+pub(super) fn write_back(value: &mut Value, graphs: &mut std::slice::IterMut<'_, Workspace>) {
     match value {
         Value::Object(map) => {
             if let Some(data) = map.get_mut("workspaceData")
@@ -88,7 +88,7 @@ fn write_back(value: &mut Value, graphs: &mut std::slice::IterMut<'_, Workspace>
 }
 
 /// `root` 子树里的所有积木。
-fn subtree(graph: &Graph, root: &str) -> Vec<String> {
+pub(super) fn subtree(graph: &Graph, root: &str) -> Vec<String> {
     let mut seen = Vec::new();
     let mut pending = vec![root.to_owned()];
     let mut visited = HashSet::new();
