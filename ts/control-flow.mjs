@@ -194,8 +194,8 @@ export function forStatement(c, statement, parent) {
       }
     }
   }
-  // Keep traverse_number only for constant integer bounds with a read-only
-  // induction variable. Its inclusive integer range is not a general JS for.
+  // 扩大计数 for 快路径：正整数常量步长、循环变量只读、起点可证为整数且终点表达式在循环期间不变时，
+  // 非并发/非递归场景用 traverse_number，可能并发/递归场景用 repeat_n_times + 局部计数器。
   const decls = statement.initializer && ts.isVariableDeclarationList(statement.initializer) ? statement.initializer.declarations : [];
   for (const declaration of decls) {
     if (ts.isIdentifier(declaration.name) && (c.functionParams?.has(declaration.name.text)
@@ -204,40 +204,93 @@ export function forStatement(c, statement, parent) {
     }
   }
   const decl = decls.length === 1 ? decls[0] : null;
+  const blockScoped = Boolean(statement.initializer && ts.isVariableDeclarationList(statement.initializer)
+    && (statement.initializer.flags & ts.NodeFlags.BlockScoped));
   let spec = null;
-  if (c.target.numberTraversal && decl && ts.isIdentifier(decl.name) && statement.condition && ts.isBinaryExpression(statement.condition)) {
-    const literal = node => {
-      if (!node) return null;
-      if (ts.isNumericLiteral(node)) return Number(node.text);
-      if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(node.operand)) return -Number(node.operand.text);
-      return null;
+  let integerTo = false;
+  if (c.target.numberTraversal && blockScoped && decl && ts.isIdentifier(decl.name)
+    && statement.condition && ts.isBinaryExpression(statement.condition)) {
+    const varName = decl.name.text;
+    let shadows = false;
+    const checkShadow = node => {
+      if ((ts.isVariableDeclaration(node) || ts.isParameter(node))
+        && ts.isIdentifier(node.name) && node.name.text === varName) shadows = true;
+      ts.forEachChild(node, checkShadow);
     };
-    const from = literal(decl.initializer), to = literal(statement.condition.right);
-    let writes = false;
-    const visit = node => {
-      if ((ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment && ts.isIdentifier(node.left) && node.left.text === decl.name.text)
-        || ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node)) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator) && ts.isIdentifier(node.operand) && node.operand.text === decl.name.text)
-        || ((ts.isVariableDeclaration(node) || ts.isParameter(node)) && ts.isIdentifier(node.name) && node.name.text === decl.name.text)) writes = true;
-      ts.forEachChild(node, visit);
-    };
-    visit(statement.statement);
-    if (Number.isSafeInteger(from) && Number.isSafeInteger(to) && !writes) {
+    checkShadow(statement.statement);
+    if (!shadows && !writesVariable(statement.statement, varName)) {
       try { spec = c.nativeForLoopSpec(statement); } catch { /* General for below handles non-range syntax. */ }
       if (spec && (!Number.isSafeInteger(spec.step) || spec.step <= 0)) spec = null;
+      if (spec) {
+        const fromSafe = isPureBoundExpr(spec.from, varName) && isProvablyIntegerExpr(c, spec.from, statement);
+        const toSafe = isPureBoundExpr(spec.to, varName) && isBoundInvariant(c, spec.to, statement);
+        if (!fromSafe || !toSafe) {
+          spec = null;
+        } else {
+          integerTo = isProvablyIntegerExpr(c, spec.to, statement);
+        }
+      }
     }
   }
   if (spec) {
-    // Preserve zero-iteration behavior without relying on traverse direction.
+    const { hasConcurrentScripts } = analyzeProgramConcurrency(c);
+    const useTraverse = !c.inSprite && !c.currentFunction?.event
+      && (!c.currentFunction || (Boolean(c.currentFunction.scriptLocals) && !hasConcurrentScripts));
+    // Preserve zero-iteration behavior without relying on traverse direction (also guards NaN).
     const check = c.addBlock({ type: "controls_if", parent_id: parent });
     const condition = c.addBlock({ type: "logic_compare", parent_id: check,
       fields: { OP: spec.down ? "GTE" : "LTE" }, is_output: true });
     c.connectInput(condition, c.compileExpression(spec.from, condition), "A", "value");
-    c.connectInput(condition, c.compileForLoopLimit(spec.to, condition, spec.exclusiveEnd, spec.down), "B", "value");
+    c.connectInput(condition, compileCountedLimit(c, spec, integerTo, !useTraverse, condition), "B", "value");
     c.connectInput(check, condition, "IF0", "value");
-    // Retain range bindings rather than reserving a global induction variable:
-    // old helpers and disjoint loops may reuse the same local range name.
-    const loop = c.compileTraverseLoop(statement, spec, check);
-    c.connectInput(check, loop, "DO0", "statement");
+    if (useTraverse) {
+      const loop = c.addBlock({
+        type: "traverse_number",
+        parent_id: check,
+        mutation: '<mutation xmlns="http://www.w3.org/1999/xhtml" items="2"></mutation>',
+      });
+      const paramId = c.addBlock({
+        type: "traverse_number_param",
+        parent_id: loop,
+        fields: { TEXT: spec.variable },
+        is_output: true,
+      });
+      c.connectInput(loop, paramId, "value", "value");
+      c.connectInput(loop, c.compileExpression(spec.from, loop), "from", "value");
+      c.connectInput(loop, compileCountedLimit(c, spec, integerTo, false, loop), "to", "value");
+      c.connectInput(loop, num(c, spec.step, loop), "by", "value");
+      c.loopDepth += 1;
+      c.rangeBindings.push(spec.variable);
+      try {
+        const firstChild = c.compileLoopBody(c.statementBodyStatements(statement.statement), loop);
+        if (firstChild) c.connectInput(loop, firstChild, "DO", "statement");
+      } finally {
+        c.rangeBindings.pop();
+        c.loopDepth -= 1;
+      }
+      c.connectInput(check, loop, "DO0", "statement");
+      return check;
+    }
+    // 并发或递归环境改用 repeat_n_times + 局部计数器（__for_local_ 前缀可被提升为脚本变量/帧槽）。
+    const counter = `__for_local_${++c.helperCount}_${spec.variable}`;
+    c.globalVariables.add(counter);
+    const bodyStmt = renameForBody(c, statement.statement, new Map([[spec.variable, counter]]));
+    const initCounter = set(c, counter, p => {
+      const arith = c.addBlock({ type: "math_arithmetic", parent_id: p,
+        fields: { type: spec.down ? "add" : "minus" }, is_output: true });
+      c.connectInput(arith, c.compileExpression(spec.from, arith), "A", "value");
+      c.connectInput(arith, num(c, spec.step, arith), "B", "value");
+      return arith;
+    }, check);
+    const loop = c.addBlock({ type: "repeat_n_times", parent_id: check });
+    c.connectInput(loop, compileRepeatCount(c, spec, integerTo, loop), "times", "value");
+    const step = c.addBlock({ type: "change_variables", parent_id: loop,
+      fields: { variable: counter, method: spec.down ? "decrease" : "increase" } });
+    c.connectInput(step, num(c, spec.step, step), "value", "value");
+    const body = c.inLoop(() => loopBody(c, c.statementBodyStatements(bodyStmt), loop));
+    const doFirst = chain(c, [step, body]);
+    if (doFirst) c.connectInput(loop, doFirst, "DO", "statement");
+    c.connectInput(check, chain(c, [initCounter, loop]), "DO0", "statement");
     return check;
   }
   if (decls.length) {
@@ -680,6 +733,331 @@ function insideNestedLoop(c, blockId, loopId) {
     cur = c.blocks[cur]?.parent_id;
   }
   return cur !== loopId;
+}
+
+const PURE_BOUND_MATH = new Set([
+  "Math.floor", "Math.ceil", "Math.round", "Math.trunc", "Math.abs", "Math.min", "Math.max",
+]);
+const INT_BOUND_MATH = new Set([
+  "Math.floor", "Math.ceil", "Math.round", "Math.trunc", "Math.imul", "Math.clz32",
+]);
+const PURE_BOUND_BINARY_OPS = new Set([
+  ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
+  ts.SyntaxKind.SlashToken, ts.SyntaxKind.PercentToken,
+  ts.SyntaxKind.BarToken, ts.SyntaxKind.AmpersandToken, ts.SyntaxKind.CaretToken,
+  ts.SyntaxKind.LessThanLessThanToken, ts.SyntaxKind.GreaterThanGreaterThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+]);
+const INT_BOUND_BINARY_OPS = new Set([
+  ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
+]);
+const BITWISE_BINARY_OPS = new Set([
+  ts.SyntaxKind.BarToken, ts.SyntaxKind.AmpersandToken, ts.SyntaxKind.CaretToken,
+  ts.SyntaxKind.LessThanLessThanToken, ts.SyntaxKind.GreaterThanGreaterThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+]);
+
+function renameForBody(c, bodyNode, names) {
+  const transformed = ts.transform(bodyNode, [context => {
+    const visit = node => {
+      if (ts.isShorthandPropertyAssignment(node) && names.has(node.name.text)) {
+        return ts.factory.createPropertyAssignment(node.name, ts.factory.createIdentifier(names.get(node.name.text)));
+      }
+      const propertyName = node.parent && ((ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)
+        || (ts.isPropertyAssignment(node.parent) && node.parent.name === node));
+      if (ts.isIdentifier(node) && names.has(node.text) && !propertyName) {
+        return ts.setTextRange(ts.setOriginalNode(ts.factory.createIdentifier(names.get(node.text)), node), node);
+      }
+      const updated = ts.visitEachChild(node, visit, context);
+      if (updated !== node && c.helperCalls.has(node)) c.helperCalls.set(updated, c.helperCalls.get(node));
+      return updated;
+    };
+    return node => ts.visitNode(node, visit);
+  }]);
+  const result = transformed.transformed[0];
+  transformed.dispose();
+  return result;
+}
+
+function isPureBoundExpr(node, loopVar) {
+  node = unwrapExpr(node);
+  if (!node) return false;
+  if (ts.isNumericLiteral(node)) return Number.isFinite(Number(node.text));
+  if (ts.isIdentifier(node)) return node.text !== loopVar && node.text !== "Infinity";
+  if (ts.isPrefixUnaryExpression(node)) {
+    return (node.operator === ts.SyntaxKind.MinusToken || node.operator === ts.SyntaxKind.PlusToken
+      || node.operator === ts.SyntaxKind.TildeToken) && isPureBoundExpr(node.operand, loopVar);
+  }
+  if (ts.isBinaryExpression(node)) {
+    return PURE_BOUND_BINARY_OPS.has(node.operatorToken.kind)
+      && isPureBoundExpr(node.left, loopVar) && isPureBoundExpr(node.right, loopVar);
+  }
+  if (ts.isPropertyAccessExpression(node)) {
+    const target = unwrapExpr(node.expression);
+    return node.name.text === "length" && Boolean(target && ts.isIdentifier(target) && target.text !== loopVar);
+  }
+  if (ts.isCallExpression(node)) {
+    if (ts.isPropertyAccessExpression(node.expression)
+      && isListHandleExpr(node.expression.expression)
+      && node.expression.name.text === "length" && node.arguments.length === 0) {
+      return true;
+    }
+    const path = calleePath(node.expression);
+    if (path && PURE_BOUND_MATH.has(path) && node.arguments.length > 0) {
+      return node.arguments.every(arg => isPureBoundExpr(arg, loopVar));
+    }
+  }
+  return false;
+}
+
+function isProvablyIntegerVar(c, name, contextNode, visiting) {
+  if (visiting.has(name) || c.functionParams?.has(name)) return false;
+  c._forIntVarCache ??= new Map();
+  if (c._forIntVarCache.has(name)) return c._forIntVarCache.get(name);
+  visiting.add(name);
+  let declNode = null;
+  let declarations = 0;
+  let unsafe = false;
+  const seen = new Set();
+  const scan = node => {
+    if (!node || unsafe || seen.has(node)) return;
+    seen.add(node);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      declarations++;
+      declNode = node;
+    } else if (ts.isParameter(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      unsafe = true;
+    }
+    ts.forEachChild(node, scan);
+  };
+  const roots = allProgramAsts(c, contextNode);
+  for (const root of roots) {
+    scan(root);
+    if (!unsafe && writesVariable(root, name)) unsafe = true;
+  }
+  const result = !unsafe && declarations === 1 && Boolean(declNode?.initializer)
+    && isProvablyIntegerExpr(c, declNode.initializer, contextNode, visiting);
+  visiting.delete(name);
+  c._forIntVarCache.set(name, result);
+  return result;
+}
+
+function isProvablyIntegerExpr(c, node, contextNode, visiting = new Set()) {
+  node = unwrapExpr(node);
+  if (!node) return false;
+  if (ts.isNumericLiteral(node)) return Number.isSafeInteger(Number(node.text));
+  if (ts.isPrefixUnaryExpression(node)) {
+    if (node.operator === ts.SyntaxKind.TildeToken) return true;
+    return (node.operator === ts.SyntaxKind.MinusToken || node.operator === ts.SyntaxKind.PlusToken)
+      && isProvablyIntegerExpr(c, node.operand, contextNode, visiting);
+  }
+  if (ts.isBinaryExpression(node)) {
+    if (BITWISE_BINARY_OPS.has(node.operatorToken.kind)) return true;
+    return INT_BOUND_BINARY_OPS.has(node.operatorToken.kind)
+      && isProvablyIntegerExpr(c, node.left, contextNode, visiting)
+      && isProvablyIntegerExpr(c, node.right, contextNode, visiting);
+  }
+  if (ts.isPropertyAccessExpression(node) && node.name.text === "length") return true;
+  if (ts.isCallExpression(node)) {
+    if (ts.isPropertyAccessExpression(node.expression)
+      && isListHandleExpr(node.expression.expression)
+      && node.expression.name.text === "length") return true;
+    const path = calleePath(node.expression);
+    if (path && INT_BOUND_MATH.has(path)) return true;
+    if (path && ["Math.abs", "Math.min", "Math.max"].includes(path) && node.arguments.length > 0) {
+      return node.arguments.every(arg => isProvablyIntegerExpr(c, arg, contextNode, visiting));
+    }
+    return false;
+  }
+  if (ts.isIdentifier(node)) {
+    const bound = c.lookupExpressionBinding(node.text);
+    if (bound) {
+      if (visiting.has(node.text)) return false;
+      visiting.add(node.text);
+      try { return isProvablyIntegerExpr(c, bound, contextNode, visiting); }
+      finally { visiting.delete(node.text); }
+    }
+    if (c.lookupRangeBinding(node.text)) return true;
+    return isProvablyIntegerVar(c, node.text, contextNode, visiting);
+  }
+  return false;
+}
+
+function bodyHasOpaqueCall(bodyNode) {
+  let opaque = false;
+  const visit = node => {
+    if (!node || opaque) return;
+    if (ts.isCallExpression(node)) {
+      if (isPureBuiltinCall(node)) {
+        // Pure built-in; continue scanning arguments.
+      } else if (ts.isPropertyAccessExpression(node.expression)) {
+        const receiver = unwrapExpr(node.expression.expression);
+        const method = node.expression.name.text;
+        if (isListHandleExpr(receiver)) {
+          if (!HANDLE_READ_METHODS.has(method) && !HANDLE_LENGTH_METHODS.has(method)
+            && !HANDLE_ELEMENT_METHODS.has(method)) opaque = true;
+        } else if (method === "sort" && node.arguments.length > 0) {
+          opaque = true;
+        } else if (!PURE_READ_METHODS.has(method) && !LENGTH_MUTATING_METHODS.has(method)
+          && !ELEMENT_MUTATING_METHODS.has(method)) {
+          opaque = true;
+        }
+      } else {
+        const path = calleePath(node.expression);
+        if (!(path && (SYNC_CONTROL_WRAPPERS.has(path) || STANDALONE_LENGTH_FNS.has(path)
+          || STANDALONE_ELEMENT_FNS.has(path)))) {
+          opaque = true;
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(bodyNode);
+  return opaque;
+}
+
+function isLocalOwnedOnlyHere(c, name, contextNode) {
+  let declOwner = null;
+  let declarations = 0;
+  let escaped = false;
+  const seen = new Set();
+  const scan = node => {
+    if (!node || escaped || seen.has(node)) return;
+    seen.add(node);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      declarations++;
+      declOwner = ownerScope(node);
+    } else if (ts.isIdentifier(node) && node.text === name && !isNonValueIdentifier(node)) {
+      if (declOwner && ownerScope(node) !== declOwner) escaped = true;
+    }
+    ts.forEachChild(node, scan);
+  };
+  const roots = allProgramAsts(c, contextNode);
+  for (const root of roots) scan(root);
+  if (escaped || declarations !== 1 || !declOwner) return false;
+  // 再检查一遍在声明前出现的引用，确保所有引用都在同一个 ownerScope。
+  seen.clear();
+  const verify = node => {
+    if (!node || escaped || seen.has(node)) return;
+    seen.add(node);
+    if (ts.isIdentifier(node) && node.text === name && !isNonValueIdentifier(node)
+      && !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)) {
+      if (ownerScope(node) !== declOwner) escaped = true;
+    }
+    ts.forEachChild(node, verify);
+  };
+  for (const root of roots) verify(root);
+  return !escaped;
+}
+
+function isInvariantScalarVar(c, name, statement, visiting = new Set()) {
+  if (c.lookupRangeBinding(name)) return true;
+  const bound = c.lookupExpressionBinding(name);
+  if (bound) {
+    if (visiting.has(name)) return false;
+    visiting.add(name);
+    try { return isBoundInvariant(c, bound, statement, visiting); }
+    finally { visiting.delete(name); }
+  }
+  if (writesVariable(statement.statement, name)) return false;
+  if (c.functionParams?.has(name)) return true;
+  if (/^__nekoc_ts_\d+_/.test(name)) return isLocalOwnedOnlyHere(c, name, statement);
+  const { hasConcurrentScripts } = analyzeProgramConcurrency(c);
+  if (hasConcurrentScripts) return false;
+  return !bodyHasOpaqueCall(statement.statement);
+}
+
+function isBoundInvariant(c, expr, statement, visiting = new Set()) {
+  expr = unwrapExpr(expr);
+  if (!expr) return false;
+  if (ts.isNumericLiteral(expr)) return true;
+  if (ts.isPrefixUnaryExpression(expr)) return isBoundInvariant(c, expr.operand, statement, visiting);
+  if (ts.isBinaryExpression(expr)) {
+    return isBoundInvariant(c, expr.left, statement, visiting) && isBoundInvariant(c, expr.right, statement, visiting);
+  }
+  if (ts.isPropertyAccessExpression(expr) && expr.name.text === "length") {
+    const target = unwrapExpr(expr.expression);
+    if (!target || !ts.isIdentifier(target)) return false;
+    if (c.lookupExpressionBinding(target.text) || c.lookupRangeBinding(target.text)) return false;
+    if (writesVariable(statement.statement, target.text)) return false;
+    if (c.isArrayExpression(target)) {
+      const sourceKind = !c.functionParams?.has(target.text) && isPrivateLocalArray(c, target.text, statement)
+        ? "private" : "other";
+      if (sourceKind === "other" && analyzeProgramConcurrency(c).hasConcurrentScripts) return false;
+      return analyzeLoopBody(c, statement.statement, sourceKind, target.text).lengthSafe;
+    }
+    return isInvariantScalarVar(c, target.text, statement, visiting);
+  }
+  if (ts.isCallExpression(expr)) {
+    if (ts.isPropertyAccessExpression(expr.expression) && isListHandleExpr(expr.expression.expression)
+      && expr.expression.name.text === "length") {
+      if (analyzeProgramConcurrency(c).hasConcurrentScripts) return false;
+      return analyzeLoopBody(c, statement.statement, "other", null).lengthSafe;
+    }
+    const path = calleePath(expr.expression);
+    if (path && PURE_BOUND_MATH.has(path)) {
+      return expr.arguments.every(arg => isBoundInvariant(c, arg, statement, visiting));
+    }
+    return false;
+  }
+  if (ts.isIdentifier(expr)) {
+    if (expr.text === "NaN") return true;
+    return isInvariantScalarVar(c, expr.text, statement, visiting);
+  }
+  return false;
+}
+
+function compileRounded(c, expression, roundType, parent) {
+  const id = c.addBlock({ type: "math_round", parent_id: parent, fields: { type: roundType }, is_output: true });
+  c.connectInput(id, c.compileExpression(expression, id), "num", "value");
+  return id;
+}
+
+function compileCountedLimit(c, spec, integerTo, needExactInt, parent) {
+  if (integerTo) return c.compileForLoopLimit(spec.to, parent, spec.exclusiveEnd, spec.down);
+  if (!spec.exclusiveEnd) {
+    if (!needExactInt) return c.compileExpression(spec.to, parent);
+    return compileRounded(c, spec.to, spec.down ? "round_up" : "round_down", parent);
+  }
+  // 非整数上/下界与严格不等号：对整数 i，i < to <=> i <= ceil(to) - 1；i > to <=> i >= floor(to) + 1。
+  const arith = c.addBlock({
+    type: "math_arithmetic",
+    parent_id: parent,
+    fields: { type: spec.down ? "add" : "minus" },
+    is_output: true,
+  });
+  c.connectInput(arith, compileRounded(c, spec.to, spec.down ? "round_down" : "round_up", arith), "A", "value");
+  c.connectInput(arith, num(c, 1, arith), "B", "value");
+  return arith;
+}
+
+function compileRepeatCount(c, spec, integerTo, parent) {
+  // 外层 controls_if 已保证 from <= limit（递增）或 from >= limit（递减）且非 NaN。
+  // 迭代次数 = floor((limit - from) / step) + 1（递减为 (from - limit)）。
+  const addOne = c.addBlock({ type: "math_arithmetic", parent_id: parent, fields: { type: "add" }, is_output: true });
+  const buildDiff = p => {
+    const diff = c.addBlock({ type: "math_arithmetic", parent_id: p, fields: { type: "minus" }, is_output: true });
+    if (spec.down) {
+      c.connectInput(diff, c.compileExpression(spec.from, diff), "A", "value");
+      c.connectInput(diff, compileCountedLimit(c, spec, integerTo, true, diff), "B", "value");
+    } else {
+      c.connectInput(diff, compileCountedLimit(c, spec, integerTo, true, diff), "A", "value");
+      c.connectInput(diff, c.compileExpression(spec.from, diff), "B", "value");
+    }
+    return diff;
+  };
+  if (spec.step === 1) {
+    c.connectInput(addOne, buildDiff(addOne), "A", "value");
+  } else {
+    const floor = c.addBlock({ type: "math_round", parent_id: addOne, fields: { type: "round_down" }, is_output: true });
+    const div = c.addBlock({ type: "math_arithmetic", parent_id: floor, fields: { type: "divide" }, is_output: true });
+    c.connectInput(div, buildDiff(div), "A", "value");
+    c.connectInput(div, num(c, spec.step, div), "B", "value");
+    c.connectInput(floor, div, "num", "value");
+    c.connectInput(addOne, floor, "A", "value");
+  }
+  c.connectInput(addOne, num(c, 1, addOne), "B", "value");
+  return addOne;
 }
 
 export function forOf(c, statement, parent, listName, source) {
