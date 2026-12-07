@@ -5,10 +5,11 @@
 use super::{Graph, Slot, Stats};
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Literal {
     Num(f64),
     Bool(bool),
+    Text(String),
 }
 
 fn literal(graph: &Graph, id: &str) -> Option<Literal> {
@@ -25,6 +26,12 @@ fn literal(graph: &Graph, id: &str) -> Option<Literal> {
             "false" => Some(Literal::Bool(false)),
             _ => None,
         },
+        "text" => graph
+            .block(id)?
+            .get("fields")?
+            .get("TEXT")?
+            .as_str()
+            .map(|s| Literal::Text(s.to_owned())),
         _ => None,
     }
 }
@@ -54,6 +61,28 @@ fn compare(op: &str, a: f64, b: f64) -> Option<bool> {
     })
 }
 
+fn compare_text(op: &str, a: &str, b: &str) -> Option<bool> {
+    // 与 engine.rs 的 Text/Text 比较一致：按字节序，不把数字字符串转成数字。
+    let ord = || a.cmp(b);
+    Some(match op {
+        "EQ" => a == b,
+        "NEQ" => a != b,
+        "LT" => ord().is_lt(),
+        "LTE" => ord().is_le(),
+        "GT" => ord().is_gt(),
+        "GTE" => ord().is_ge(),
+        _ => return None,
+    })
+}
+
+fn compare_bool(op: &str, a: bool, b: bool) -> Option<bool> {
+    Some(match op {
+        "EQ" => a == b,
+        "NEQ" => a != b,
+        _ => return None,
+    })
+}
+
 /// 一定产生数字的积木；`x * 1` 只有在 x 本来就是数字时才能化简成 x。
 fn numeric_reporter(graph: &Graph, id: &str) -> bool {
     matches!(
@@ -79,6 +108,10 @@ fn set_bool(graph: &mut Graph, id: &str, b: bool) {
         "logic_boolean",
         json!({"BOOL": if b { "true" } else { "false" }}),
     );
+}
+
+fn set_text(graph: &mut Graph, id: &str, text: &str) {
+    graph.replace_with_literal(id, "text", json!({"TEXT": text}));
 }
 
 /// 用操作数 `keep` 顶替表达式 `id`：保留 id（父边、源码位置不变），接管 keep 的内容和子边。
@@ -148,15 +181,64 @@ fn fold_expression(graph: &mut Graph, id: &str, stats: &mut Stats) -> bool {
             let (Some(a), Some(b)) = (operands("A"), operands("B")) else {
                 return false;
             };
-            let (Some(Literal::Num(x)), Some(Literal::Num(y))) =
-                (literal(graph, &a), literal(graph, &b))
-            else {
-                return false;
+            let op = graph.field(id, "OP");
+            let result = match (literal(graph, &a), literal(graph, &b)) {
+                (Some(Literal::Num(x)), Some(Literal::Num(y))) => compare(op, x, y),
+                (Some(Literal::Text(x)), Some(Literal::Text(y))) => compare_text(op, &x, &y),
+                (Some(Literal::Bool(x)), Some(Literal::Bool(y))) => compare_bool(op, x, y),
+                _ => None,
             };
-            let Some(result) = compare(graph.field(id, "OP"), x, y) else {
+            let Some(result) = result else {
                 return false;
             };
             set_bool(graph, id, result);
+            stats.constant_folded += 1;
+            true
+        }
+        "text_join" => {
+            let mut parts: Vec<(usize, String)> = Vec::new();
+            for edge in graph.edges(id) {
+                let Slot::Input(name) = edge.slot() else {
+                    return false;
+                };
+                let Some(idx) = name
+                    .strip_prefix("ADD")
+                    .and_then(|s| s.parse::<usize>().ok())
+                else {
+                    return false;
+                };
+                let part = match literal(graph, &edge.child) {
+                    Some(Literal::Text(s)) => s,
+                    Some(Literal::Num(n)) => ryu_js::Buffer::new().format(n).to_owned(),
+                    Some(Literal::Bool(b)) => if b { "true" } else { "false" }.to_owned(),
+                    None => return false,
+                };
+                parts.push((idx, part));
+            }
+            if parts.is_empty() {
+                return false;
+            }
+            parts.sort_by_key(|(idx, _)| *idx);
+            if !parts
+                .iter()
+                .enumerate()
+                .all(|(expected, (idx, _))| *idx == expected)
+            {
+                return false;
+            }
+            if let Some(items_attr) = graph
+                .block(id)
+                .and_then(|b| b.get("mutation"))
+                .and_then(Value::as_str)
+                .and_then(|m| m.split("items=\"").nth(1))
+                .and_then(|rest| rest.split('"').next())
+                .and_then(|n| n.parse::<usize>().ok())
+                && items_attr != parts.len()
+            {
+                return false;
+            }
+            let joined: String = parts.into_iter().map(|(_, s)| s).collect();
+            set_text(graph, id, &joined);
             stats.constant_folded += 1;
             true
         }
