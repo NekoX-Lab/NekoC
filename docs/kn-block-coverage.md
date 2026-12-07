@@ -308,10 +308,10 @@
 | 177 | `received_broadcast` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2211`<br>`src/engine.rs:3018` | T10, T53 | 有路径；完整语义未验证 |
 | 178 | `recognize_body_part` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅无检测结果时 false；检测后端未实现 |
 | 179 | `recognize_gesture` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅无检测结果时 false；检测后端未实现 |
-| 180 | `repeat_forever` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4992` | T10, T16, T23, T42, T43, T49, T53, T65, T68, T70 | 有路径；完整语义未验证 |
+| 180 | `repeat_forever` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4992` | T10, T16, T23, T42, T43, T49, T52, T53, T65, T68, T70 | 有路径；完整语义未验证 |
 | 181 | `repeat_forever_until` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4992` | T10, T48, T49, T53 | 有路径；完整语义未验证 |
 | 182 | `repeat_n_times` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4992` | T1, T6, T9, T10, T12, T13, T16, T17, T18, T21, T22, T23, T24, T25, T26, T27, T29, T30, T32, T33, T36, T46, T47, T48, T49, T53, T65, T67, T68, T69, T70 | 有路径；完整语义未验证 |
-| 183 | `replace_list_item` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4802` | T10, T16, T53, T58, T59, T67, T72 | 有路径；完整语义未验证 |
+| 183 | `replace_list_item` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4802` | T10, T16, T52, T53, T58, T59, T67, T72 | 有路径；完整语义未验证 |
 | 184 | `reset_timer` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:3960` | T23 | 只重置独立 block timer，不改变舞台计时器；官方墙钟与 VM 仿真时钟差异未验证 |
 | 185 | `restart` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4370` | T10, T16, T51, T53 | 有路径；完整语义未验证 |
 | 186 | `script_variables` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:3945` | T10, T16, T23, T52, T53 | 有路径；完整语义未验证 |
