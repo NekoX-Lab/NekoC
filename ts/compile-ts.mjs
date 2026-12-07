@@ -6531,6 +6531,17 @@ class WorkspaceCompiler {
     }
     switch (method) {
       case "push": case "unshift":
+        // 接收者是普通变量、只有一个参数且参数没有副作用时，先算哪个都一样，
+        // 直接生成列表积木，省掉冻结求值顺序的那层过程（官方运行时里每次约 2 µs）。
+        if (call.arguments.length === 1 && ts.isIdentifier(target) && sideEffectFree(call.arguments[0])
+          && ["number", "string"].includes(this.expressionType?.(call.arguments[0]))) {
+          const id = this.addBlock({ type: method === "push" ? "list_append" : "list_insert_value", parent_id: parentId });
+          this.connectInput(id, this.compileExpression(target, id), "list", "value");
+          this.connectInput(id, this.compileExpression(call.arguments[0], id), "list_item_value", "value");
+          if (method === "unshift") this.connectInput(id, this.compilePlusOne(ts.factory.createNumericLiteral(0), id), "list_index", "value");
+          return id;
+        }
+      // falls through
       case "splice": {
         // Parameters are invocation-local, including across nested/recursive
         // argument calls and yields. Freeze the receiver before every argument.
@@ -8002,6 +8013,28 @@ function procedureParamIds(spec) {
 }
 
 // Visits a function body without descending into nested functions.
+// 保守判断表达式求值没有副作用、也不会让出：只允许字面量、标识符、
+// 下标读取、.length 和不带赋值的运算符。任何调用都不算。
+function sideEffectFree(node) {
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) return sideEffectFree(node.expression);
+  if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return true;
+  if ([ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(node.kind)) return true;
+  if (ts.isIdentifier(node)) return true;
+  if (ts.isPropertyAccessExpression(node)) return node.name.text === "length" && sideEffectFree(node.expression);
+  if (ts.isElementAccessExpression(node)) return sideEffectFree(node.expression) && sideEffectFree(node.argumentExpression);
+  if (ts.isPrefixUnaryExpression(node)) {
+    return [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken, ts.SyntaxKind.ExclamationToken].includes(node.operator) && sideEffectFree(node.operand);
+  }
+  if (ts.isBinaryExpression(node)) {
+    const kind = node.operatorToken.kind;
+    if (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment) return false;
+    if (kind === ts.SyntaxKind.CommaToken) return false;
+    return sideEffectFree(node.left) && sideEffectFree(node.right);
+  }
+  if (ts.isTemplateExpression(node)) return node.templateSpans.every(span => sideEffectFree(span.expression));
+  return false;
+}
+
 function visitFunctionBody(body, visit) {
   const walk = (node) => {
     visit(node);
