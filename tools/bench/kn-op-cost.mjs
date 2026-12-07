@@ -43,6 +43,15 @@ export const CASES = {
   call: { functions: "function f(x: number): number { if (x < 0) { return 0; } return x * 2; }", body: loop("total += f(i);"), total: sum },
   inlineTemp: { body: loop("const x = i; if (x < 0) { total += 0; } else { total += x * 2; }"), total: sum },
   listPush: { body: `const a: number[] = []; ${loop("a.push(i * 2);")} total = a.length;`, total: N },
+  // 列表读写（列表只建一次，循环里只做被测操作）。
+  listItem: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a[1] < 0) { total = 1; }")} total = a[1];`, total: 2 },
+  listReplace: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("a[1] = i;")} total = a[1];`, total: N - 1 },
+  listLength: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a.length < 0) { total = 1; }")} total = a.length;`, total: 4 },
+  listInsert: { body: `const a: number[] = []; ${loop("a.unshift(i);")} total = a.length;`, total: N },
+  // 每轮重新声明一次脚本变量（声明会把值重置为 0），再写一次。
+  scriptDecl: { body: loop('scriptVars("y"); setVar("LOCAL_y", i); total += i * 2;'), total: sum, script: true },
+  // 编译成自制积木的函数（多处 return），过程内有一个局部变量。
+  callLocal: { functions: "function g(x: number): number { const t = x * 2; if (t < 0) { return 0; } return t; }", body: loop("total += g(i);"), total: sum },
 };
 
 function source(spec) {
