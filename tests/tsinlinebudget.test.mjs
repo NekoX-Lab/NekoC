@@ -54,7 +54,7 @@ test("tsinlinebudget bounds actual nested arguments at entry/event call sites", 
 });
 
 test("tsinlinebudget counts static calls expanded inside control DSL callbacks", () => {
-  for (const [depth, count, procedures] of [[2, 44, 4], [4, 503, 33], [6, 518, 34], [8, 638, 44], [10, 785, 56], [12, 800, 57]]) {
+  for (const [depth, count, procedures] of [[2, 28, 1], [4, 279, 17], [6, 294, 18], [8, 414, 28], [10, 561, 40], [12, 576, 41]]) {
     const report = compile(warpSource(depth));
     assert.equal(blocks(report).length, count, `warp depth=${depth}`);
     assert.equal(report.procedures.length, procedures);

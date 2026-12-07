@@ -1463,17 +1463,45 @@ class WorkspaceCompiler {
       // Array/callback and string helpers (including replacement) freeze arguments
       // and keep loop state in the invocation frame, even for simple bodies.
       const arrayHelper = name.startsWith("__arr") || name.startsWith("__str_") || /^__(cb|map|filter|forEach|reduce|find|findIndex|some|every)\d+$/.test(name);
+      let hasStmtLocals = false;
+      let hasFieldCall = false;
+      if (simpleStatement) {
+        visitFunctionBody(fn.body, node => {
+          if (ts.isVariableDeclaration(node) || ts.isForOfStatement(node) || ts.isForStatement(node)
+            || ts.isSwitchStatement(node) || ts.isTryStatement(node)) hasStmtLocals = true;
+          if (ts.isCallExpression(node)) {
+            const called = calleeName(node.expression);
+            if (called === "setPenColor" || called === "self.setPenColor") hasFieldCall = true;
+          }
+        });
+      }
+      // 带参数且有局部变量的语句函数如果走内联，evaluatedStatement 仍会生成一个 kn-proc-choice 过程，
+      // 但里面的局部变量无法被提升为脚本变量（落成全局变量，每次写约 7.4 µs）；直接编成 scriptLocals 过程更快。
+      const preferScriptLocalProc = this.target.name !== "kitten4" && simpleStatement
+        && fn.params.length > 0 && hasStmtLocals && fn.budgetEligible && !hasFieldCall
+        && !fn.event && !fn.capturedEvents?.size && !this.objectSlots.size
+        && !fn.classGenerated && !arrayHelper && !reachesDeep(name, name);
       returnValues.set(name, fn.statementEvent ? false : returnsValue);
       if (!fn.event && !fn.capturedEvents?.size
         && !this.objectSlots.size && !fn.classGenerated && !arrayHelper
-        && !reaches(name, name) && (simpleExpression || simpleStatement)) {
+        && !reaches(name, name) && !preferScriptLocalProc && (simpleExpression || simpleStatement)) {
         continue;
       }
       required.add(name);
-      // 不递归的函数在同一时刻只有一个调用在执行，局部变量可以放在官方脚本变量里
+    }
+    const capturedOwners = new Set();
+    for (const fn of this.inlineFunctions.values()) {
+      for (const owner of fn.capturedEvents ?? []) capturedOwners.add(owner);
+    }
+    for (const name of required) {
+      const fn = this.inlineFunctions.get(name);
+      // 非递归函数在同一时刻只有一个调用在执行，局部变量可以放进官方脚本变量里
       // （按解释器隔离、读写不发事件），不必每次调用都新建帧列表。
-      fn.scriptLocals = this.target.name !== "kitten4" && !fn.event && !fn.capturedEvents?.size
-        && !fn.classGenerated && !arrayHelper && !this.objectSlots.size && !reachesDeep(name, name);
+      // 非递归且未被嵌套回调捕获的数组/字符串辅助函数（含 __cb*）同样适用。
+      const isUncapturedCallback = /^__cb\d+$/.test(name) && !capturedOwners.has(name);
+      fn.scriptLocals = this.target.name !== "kitten4"
+        && (!fn.event || isUncapturedCallback) && !fn.capturedEvents?.size
+        && !fn.classGenerated && !this.objectSlots.size && !reachesDeep(name, name);
     }
     // 函数名被当作值使用（而不是直接调用）时，无法确定调用关系，保守地保留帧列表。
     const sources = new Set([...this.inlineFunctions.values()].map(fn => functionSourceFile(fn)));
@@ -3474,10 +3502,54 @@ class WorkspaceCompiler {
     const params = [];
     bindings.callerScope = new Set();
     bindings.callerStrings = new Set(this.stringVariables);
+    const calleeLocals = new Set();
+    let bodyHasCalls = false;
+    const bodyWritten = new Set();
+    if (ts.isBlock(fn.body)) {
+      const scanBody = node => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) calleeLocals.add(node.name.text);
+        if (ts.isCallExpression(node)) bodyHasCalls = true;
+        if (ts.isBinaryExpression(node) && assignmentOperatorSpec(node.operatorToken.kind)
+          && ts.isIdentifier(stripParens(node.left))) bodyWritten.add(stripParens(node.left).text);
+        if (this.isUpdateExpression(node) && ts.isIdentifier(stripParens(node.operand))) bodyWritten.add(stripParens(node.operand).text);
+        ts.forEachChild(node, scanBody);
+      };
+      scanBody(fn.body);
+    }
+    const canDirectSubstitute = (expression, paramName, index) => {
+      if (!expression || !paramName || expression !== call.arguments[index]) return false;
+      if (!sideEffectFree(expression) || hasExpensiveListRead(expression) || this.isArrayExpression(expression)) return false;
+      if (this.inlineArgumentCaptures(expression, calleeLocals)) return false;
+      // 实参中读到的标识符在函数体内不能被修改。
+      let argStable = true;
+      const checkArg = node => {
+        if (!argStable) return;
+        if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+          if (bodyWritten.has(node.text)) { argStable = false; return; }
+          if (bodyHasCalls && !this.lookupRangeBinding(node.text) && !this.functionParams?.has(node.text)) {
+            argStable = false; return;
+          }
+        }
+        ts.forEachChild(node, checkArg);
+      };
+      checkArg(expression);
+      if (!argStable) return false;
+      // 形参在函数体内至多只读一次、不被写、不在循环或回调内。
+      if (bodyWritten.has(paramName)) return false;
+      const stats = analyzeParamReads(fn.body, paramName);
+      return stats.reads <= 1 && !stats.inLoopOrCallback;
+    };
+    const constants = args.map(expression => (expression ? this.inlineConstantExpression(expression) : null));
+    // 只有所有非常量实参都能安全直接代入时才跳过 evaluatedStatement，避免破坏多参从左到右求值顺序。
+    const allDirect = args.every((expression, index) =>
+      Boolean(constants[index]) || canDirectSubstitute(expression, fn.params[index], index));
     args.forEach((expression, index) => {
-      const constant = this.inlineConstantExpression(expression);
+      const constant = constants[index];
       if (constant) {
         bindings.set(fn.params[index], constant);
+      } else if (allDirect) {
+        bindings.set(fn.params[index], expression);
+        bindings.callerScope.add(fn.params[index]);
       } else {
         // Arrays also need evaluation when unused, and a later argument can
         // reassign the source variable. Procedure parameters freeze references
@@ -5763,7 +5835,17 @@ class WorkspaceCompiler {
       ts.forEachChild(node, child => { found ||= hasEvaluation(child); });
       return found;
     };
-    if (args.some((arg, i) => hasEvaluation(arg) || arg !== call.arguments[i] && !isConstantDefault(arg)) || hasEvaluation(fn.body)) {
+    // 实参含列表读取（list_item 约 4.1 µs / list_length 约 2.5 µs）且形参在函数体里被读多次时，
+    // 直接 AST 代入会把列表读取复制多次；先用 evaluatedValue 冻结一次实参更省时间。
+    const hasBodyLocals = ts.isBlock(fn.body)
+      && Array.from(fn.body.statements).some(s => ts.isVariableStatement(s));
+    const expensiveMultiUse = args.some((arg, i) => {
+      if (!hasExpensiveListRead(arg)) return false;
+      const stats = analyzeParamReads(fn.body, fn.params[i]);
+      return stats.reads > 1 || (hasBodyLocals && stats.reads >= 1);
+    });
+    if (args.some((arg, i) => hasEvaluation(arg) || arg !== call.arguments[i] && !isConstantDefault(arg))
+      || hasEvaluation(fn.body) || expensiveMultiUse) {
       return this.compileEvaluatedInlineExpression(call, parentId, name, args);
     }
     return this.withInlineFunctionCall(call, name, () => {
@@ -8028,6 +8110,7 @@ function procedureParamIds(spec) {
 // 保守判断表达式求值没有副作用、也不会让出：只允许字面量、标识符、
 // 下标读取、.length 和不带赋值的运算符。任何调用都不算。
 function sideEffectFree(node) {
+  if (!node) return false;
   if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) return sideEffectFree(node.expression);
   if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return true;
   if ([ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(node.kind)) return true;
@@ -8045,6 +8128,45 @@ function sideEffectFree(node) {
   }
   if (ts.isTemplateExpression(node)) return node.templateSpans.every(span => sideEffectFree(span.expression));
   return false;
+}
+
+function hasExpensiveListRead(node) {
+  let found = false;
+  const walk = n => {
+    if (!n || found) return;
+    if (ts.isElementAccessExpression(n)) { found = true; return; }
+    if (ts.isPropertyAccessExpression(n) && n.name.text === "length") { found = true; return; }
+    ts.forEachChild(n, walk);
+  };
+  walk(node);
+  return found;
+}
+
+function analyzeParamReads(body, paramName) {
+  let reads = 0;
+  let inLoopOrCallback = false;
+  const walk = (node, nested) => {
+    if (!node) return;
+    const nextNested = nested
+      || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node)
+      || ts.isWhileStatement(node) || ts.isDoStatement(node)
+      || ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node);
+    if (ts.isIdentifier(node) && node.text === paramName) {
+      const p = node.parent;
+      const nonValue = p && ((ts.isPropertyAccessExpression(p) && p.name === node)
+        || (ts.isPropertyAssignment(p) && p.name === node)
+        || (ts.isVariableDeclaration(p) && p.name === node)
+        || (ts.isParameter(p) && p.name === node)
+        || ts.isTypeNode(p));
+      if (!nonValue) {
+        reads++;
+        if (nested) inLoopOrCallback = true;
+      }
+    }
+    ts.forEachChild(node, child => walk(child, nextNested));
+  };
+  walk(body, false);
+  return { reads, inLoopOrCallback };
 }
 
 function visitFunctionBody(body, visit) {
