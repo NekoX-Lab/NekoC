@@ -304,6 +304,367 @@ export function throwStatement(c, statement, parent) {
     : c.addBlock({ type: "text", parent_id: p, fields: { TEXT: "" }, is_output: true }), parent), set(c, context.flag, 1, parent)]);
 }
 
+const LENGTH_MUTATING_METHODS = new Set(["push", "pop", "shift", "unshift", "splice"]);
+const ELEMENT_MUTATING_METHODS = new Set(["reverse", "sort", "fill", "copyWithin"]);
+const HANDLE_LENGTH_METHODS = new Set(["add", "append", "push", "insert", "delete", "remove", "clear", "pop", "shift", "unshift", "splice", "copyTo"]);
+const HANDLE_ELEMENT_METHODS = new Set(["replace", "set"]);
+const HANDLE_READ_METHODS = new Set(["get", "item", "length", "indexOf", "contains", "show", "hide"]);
+const STANDALONE_LENGTH_FNS = new Set(["appendList", "insertList", "deleteListItem", "copyList", "__listDelete", "__listDeleteLast"]);
+const STANDALONE_ELEMENT_FNS = new Set(["replaceListItem"]);
+const PURE_READ_METHODS = new Set([
+  "includes", "indexOf", "lastIndexOf", "slice", "concat", "join", "at",
+  "charAt", "charCodeAt", "codePointAt", "substring", "substr", "toLowerCase", "toUpperCase",
+  "trim", "trimStart", "trimEnd", "startsWith", "endsWith", "repeat", "padStart", "padEnd",
+  "split", "toFixed", "toString", "valueOf",
+]);
+const PRIVATE_SAFE_METHODS = new Set([
+  ...LENGTH_MUTATING_METHODS, ...PURE_READ_METHODS,
+  "every", "some", "find", "findIndex", "map", "filter", "reduce", "forEach",
+]);
+const PURE_GLOBAL_FNS = new Set([
+  "Number", "String", "Boolean", "parseInt", "parseFloat", "isNaN", "isFinite",
+  "join", "rangeValue", "scriptVar", "getVar", "splitText", "tempList",
+  "Array.isArray", "Number.isNaN", "Number.isFinite", "Number.isInteger",
+  "console.log", "console.warn", "console.error",
+]);
+const SYNC_CONTROL_WRAPPERS = new Set(["warp", "repeatTimes", "forRange", "repeatForever", "repeatUntil", "ifThen", "ifElse"]);
+const EVENT_HATS = new Set(["onStart", "onClick", "onKey", "onMessage", "when", "onBumpActor", "keyButton"]);
+const REENTRANT_HATS = new Set(["onClick", "onKey", "onMessage", "when", "onBumpActor", "keyButton", "setTimeout", "setInterval"]);
+const LOOP_BLOCK_TYPES = new Set(["repeat_forever", "repeat_n_times", "repeat_forever_until", "traverse_number"]);
+
+function unwrapExpr(node) {
+  while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)
+    || ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node)
+    || ts.isSatisfiesExpression(node))) {
+    node = node.expression;
+  }
+  return node;
+}
+
+function calleePath(expr) {
+  expr = unwrapExpr(expr);
+  if (!expr) return null;
+  if (ts.isIdentifier(expr)) return expr.text;
+  if (ts.isPropertyAccessExpression(expr)) {
+    const base = calleePath(expr.expression);
+    return base ? `${base}.${expr.name.text}` : null;
+  }
+  return null;
+}
+
+function isListHandleExpr(node) {
+  node = unwrapExpr(node);
+  if (!node || !ts.isCallExpression(node)) return false;
+  const path = calleePath(node.expression);
+  return Boolean(path && (path === "list" || path.endsWith(".list")));
+}
+
+function isPureBuiltinCall(call) {
+  const path = calleePath(call.expression);
+  if (!path) return false;
+  return PURE_GLOBAL_FNS.has(path) || path.startsWith("Math.");
+}
+
+function allProgramAsts(c, extraNode = null) {
+  const roots = new Set();
+  if (c.sourceFile) roots.add(c.sourceFile);
+  for (const file of c.objectSourceFiles ?? []) if (file) roots.add(file);
+  for (const event of c.generatedEvents ?? []) if (event) roots.add(event);
+  for (const fn of c.inlineFunctions?.values() ?? []) if (fn?.body) roots.add(fn.body);
+  const sf = extraNode?.getSourceFile?.();
+  if (sf) roots.add(sf);
+  return [...roots];
+}
+
+function analyzeProgramConcurrency(c) {
+  if (c._forOfConcurrency) return c._forOfConcurrency;
+  let eventCount = 0;
+  let reentrant = false;
+  let hasClones = false;
+  let spriteCount = 0;
+  const seen = new Set();
+  const visit = node => {
+    if (!node || seen.has(node)) return;
+    seen.add(node);
+    if (ts.isCallExpression(node)) {
+      const path = calleePath(node.expression);
+      const leaf = path ? path.split(".").at(-1) : null;
+      if (path === "sprite") spriteCount++;
+      if (leaf === "clone" || leaf === "createClone") hasClones = true;
+      if (leaf && REENTRANT_HATS.has(leaf)) reentrant = true;
+      if (leaf && EVENT_HATS.has(leaf)) eventCount++;
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const root of allProgramAsts(c)) visit(root);
+  const result = {
+    hasClones,
+    hasConcurrentScripts: reentrant || hasClones || spriteCount > 0 || eventCount > 1,
+  };
+  c._forOfConcurrency = result;
+  return result;
+}
+
+function isFreshArrayCreator(node) {
+  node = unwrapExpr(node);
+  if (!node) return false;
+  if (ts.isArrayLiteralExpression(node)) return true;
+  if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "Array") return true;
+  if (ts.isCallExpression(node)) {
+    const path = calleePath(node.expression);
+    if (path && ["tempList", "splitText", "Array.from", "Array.of"].includes(path)) return true;
+    if (ts.isPropertyAccessExpression(node.expression)
+      && ["slice", "concat", "map", "filter"].includes(node.expression.name.text)) return true;
+  }
+  return false;
+}
+
+function isSyncControlCallback(fnNode) {
+  const parent = fnNode.parent;
+  if (!parent || !ts.isCallExpression(parent) || parent.expression === fnNode) return false;
+  const path = calleePath(parent.expression);
+  return Boolean(path && SYNC_CONTROL_WRAPPERS.has(path.split(".").at(-1)));
+}
+
+function ownerScope(node) {
+  for (let cur = node?.parent; cur; cur = cur.parent) {
+    if ((ts.isFunctionDeclaration(cur) || ts.isFunctionExpression(cur) || ts.isArrowFunction(cur))
+      && !isSyncControlCallback(cur)) return cur;
+    if (ts.isSourceFile(cur)) return cur;
+  }
+  return null;
+}
+
+function isNonValueIdentifier(node) {
+  const parent = node.parent;
+  if (!parent) return false;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return true;
+  if (ts.isPropertyAssignment(parent) && parent.name === node) return true;
+  if (ts.isLabeledStatement(parent) && parent.label === node) return true;
+  if ((ts.isBreakStatement(parent) || ts.isContinueStatement(parent)) && parent.label === node) return true;
+  if (ts.isTypeNode(parent)) return true;
+  return false;
+}
+
+function isAssignmentTarget(node) {
+  let cur = node;
+  while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent)
+    || ts.isTypeAssertionExpression(cur.parent) || ts.isNonNullExpression(cur.parent)
+    || ts.isSatisfiesExpression(cur.parent))) {
+    cur = cur.parent;
+  }
+  const p = cur.parent;
+  if (!p) return false;
+  if (ts.isBinaryExpression(p) && p.left === cur
+    && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+    return true;
+  }
+  if ((ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p))
+    && (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)
+    && p.operand === cur) {
+    return true;
+  }
+  return false;
+}
+
+function isPrivateLocalArray(c, name, contextNode) {
+  if (!/^__nekoc_ts_\d+_/.test(name)) return false;
+  if (c.functionParams?.has(name) || c.lookupExpressionBinding(name) || c.lookupRangeBinding(name)) return false;
+  c._forOfPrivateCache ??= new Map();
+  if (c._forOfPrivateCache.has(name)) return c._forOfPrivateCache.get(name);
+  let declNode = null;
+  let declarations = 0;
+  const refs = [];
+  let unsafe = false;
+  const seen = new Set();
+  const scan = node => {
+    if (!node || unsafe || seen.has(node)) return;
+    seen.add(node);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      declarations++;
+      declNode = node;
+      if (!isFreshArrayCreator(node.initializer)) unsafe = true;
+      if (node.initializer) scan(node.initializer);
+      return;
+    }
+    if (ts.isParameter(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+      unsafe = true;
+      return;
+    }
+    if (ts.isCallExpression(node)) {
+      const path = calleePath(node.expression);
+      if (path && ["setVar", "changeVar"].includes(path) && node.arguments[0]
+        && ts.isStringLiteral(node.arguments[0]) && node.arguments[0].text === name) {
+        unsafe = true;
+        return;
+      }
+    }
+    if (ts.isIdentifier(node) && node.text === name && !isNonValueIdentifier(node)) {
+      refs.push(node);
+    }
+    ts.forEachChild(node, scan);
+  };
+  for (const root of allProgramAsts(c, contextNode)) scan(root);
+  let result = false;
+  if (!unsafe && declarations === 1 && declNode) {
+    const declOwner = ownerScope(declNode);
+    result = declOwner !== null && refs.every(ref => {
+      if (ownerScope(ref) !== declOwner) return false;
+      let cur = ref;
+      while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent)
+        || ts.isTypeAssertionExpression(cur.parent) || ts.isNonNullExpression(cur.parent)
+        || ts.isSatisfiesExpression(cur.parent))) {
+        cur = cur.parent;
+      }
+      const p = cur.parent;
+      if (!p) return false;
+      if (ts.isForOfStatement(p) && p.expression === cur) return true;
+      if (ts.isElementAccessExpression(p) && p.expression === cur) return true;
+      if (ts.isPropertyAccessExpression(p) && p.expression === cur) {
+        const prop = p.name.text;
+        if (prop === "length") return !isAssignmentTarget(p);
+        if (ts.isCallExpression(p.parent) && p.parent.expression === p) {
+          if (PRIVATE_SAFE_METHODS.has(prop)) return true;
+          if (ELEMENT_MUTATING_METHODS.has(prop) && ts.isExpressionStatement(p.parent.parent)) return true;
+        }
+      }
+      return false;
+    });
+  }
+  c._forOfPrivateCache.set(name, result);
+  return result;
+}
+
+function writesVariable(root, varName) {
+  let written = false;
+  const checkLhs = node => {
+    node = unwrapExpr(node);
+    if (!node) return;
+    if (ts.isIdentifier(node) && node.text === varName) { written = true; return; }
+    if (ts.isArrayLiteralExpression(node)) node.elements.forEach(checkLhs);
+    if (ts.isSpreadElement(node)) checkLhs(node.expression);
+  };
+  const visit = node => {
+    if (!node || written) return;
+    if (ts.isBinaryExpression(node)
+      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      checkLhs(node.left);
+    } else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
+      checkLhs(node.operand);
+    } else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
+      checkLhs(node.initializer);
+    } else if (ts.isCallExpression(node)) {
+      const path = calleePath(node.expression);
+      if (path && ["setVar", "changeVar"].includes(path)) {
+        const arg = node.arguments[0];
+        if (!arg || !ts.isStringLiteral(arg) || arg.text === varName) written = true;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return written;
+}
+
+function analyzeLoopBody(c, bodyNode, sourceKind, sourceName) {
+  if (sourceKind === "fresh") return { lengthSafe: true, elementsSafe: true };
+  let lengthSafe = true;
+  let elementsSafe = true;
+  const isOtherPrivate = target => {
+    target = unwrapExpr(target);
+    return Boolean(target && ts.isIdentifier(target) && target.text !== sourceName
+      && isPrivateLocalArray(c, target.text, bodyNode));
+  };
+  const touchesSource = target => {
+    target = unwrapExpr(target);
+    if (sourceKind === "private") return Boolean(target && ts.isIdentifier(target) && target.text === sourceName);
+    return !isOtherPrivate(target);
+  };
+  const visit = node => {
+    if (!node || (!lengthSafe && !elementsSafe)) return;
+    if (ts.isDeleteExpression(node)) {
+      lengthSafe = false;
+      elementsSafe = false;
+      return;
+    }
+    if (ts.isBinaryExpression(node)
+      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      const lhs = unwrapExpr(node.left);
+      if (lhs && ts.isPropertyAccessExpression(lhs) && lhs.name.text === "length" && touchesSource(lhs.expression)) {
+        lengthSafe = false;
+        elementsSafe = false;
+      } else if (lhs && ts.isElementAccessExpression(lhs) && touchesSource(lhs.expression)) {
+        lengthSafe = false;
+        elementsSafe = false;
+      }
+    } else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
+      const lhs = unwrapExpr(node.operand);
+      if (lhs && ts.isPropertyAccessExpression(lhs) && lhs.name.text === "length" && touchesSource(lhs.expression)) {
+        lengthSafe = false;
+        elementsSafe = false;
+      } else if (lhs && ts.isElementAccessExpression(lhs) && touchesSource(lhs.expression)) {
+        lengthSafe = false;
+        elementsSafe = false;
+      }
+    } else if (ts.isCallExpression(node)) {
+      if (isPureBuiltinCall(node)) {
+        // Pure built-in; still scan arguments below.
+      } else if (ts.isPropertyAccessExpression(node.expression)) {
+        const receiver = unwrapExpr(node.expression.expression);
+        const method = node.expression.name.text;
+        if (isListHandleExpr(receiver)) {
+          if (HANDLE_LENGTH_METHODS.has(method)) {
+            if (sourceKind !== "private") { lengthSafe = false; elementsSafe = false; }
+          } else if (HANDLE_ELEMENT_METHODS.has(method)) {
+            if (sourceKind !== "private") elementsSafe = false;
+          } else if (!HANDLE_READ_METHODS.has(method) && sourceKind !== "private") {
+            lengthSafe = false;
+            elementsSafe = false;
+          }
+        } else if (LENGTH_MUTATING_METHODS.has(method)) {
+          if (touchesSource(receiver)) { lengthSafe = false; elementsSafe = false; }
+        } else if (ELEMENT_MUTATING_METHODS.has(method)) {
+          if (touchesSource(receiver)) elementsSafe = false;
+          // sort(compareFn) invokes a user callback that could mutate non-private lists.
+          if (method === "sort" && node.arguments.length > 0 && sourceKind !== "private") {
+            lengthSafe = false;
+            elementsSafe = false;
+          }
+        } else if (!PURE_READ_METHODS.has(method) && sourceKind !== "private") {
+          lengthSafe = false;
+          elementsSafe = false;
+        }
+      } else {
+        const path = calleePath(node.expression);
+        if (path && STANDALONE_LENGTH_FNS.has(path)) {
+          if (sourceKind !== "private") { lengthSafe = false; elementsSafe = false; }
+        } else if (path && STANDALONE_ELEMENT_FNS.has(path)) {
+          if (sourceKind !== "private") elementsSafe = false;
+        } else if (!(path && SYNC_CONTROL_WRAPPERS.has(path)) && sourceKind !== "private") {
+          lengthSafe = false;
+          elementsSafe = false;
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(bodyNode);
+  return { lengthSafe, elementsSafe };
+}
+
+function insideNestedLoop(c, blockId, loopId) {
+  let cur = c.blocks[blockId]?.parent_id;
+  while (cur && cur !== loopId) {
+    if (LOOP_BLOCK_TYPES.has(c.blocks[cur]?.type)) return true;
+    cur = c.blocks[cur]?.parent_id;
+  }
+  return cur !== loopId;
+}
+
 export function forOf(c, statement, parent, listName, source) {
   if (statement.awaitModifier) c.unsupported(statement, "for await...of is not supported");
   const decl = ts.isVariableDeclarationList(statement.initializer) ? statement.initializer.declarations[0] : null;
@@ -317,35 +678,161 @@ export function forOf(c, statement, parent, listName, source) {
     || c.lookupRangeBinding(variable) || (decl && c.globalVariables.has(variable))) {
     c.unsupported(binding, `Loop variable shadowing is not supported: ${variable}`);
   }
-  c.globalVariables.add(variable);
+  const rawSource = unwrapExpr(source);
+  const sourceIdent = listName === null && ts.isIdentifier(rawSource)
+    && !c.lookupExpressionBinding(rawSource.text) && !c.lookupRangeBinding(rawSource.text)
+    ? rawSource.text : null;
+  const sourceKind = listName === null && ts.isArrayLiteralExpression(rawSource)
+    ? "fresh"
+    : sourceIdent && !c.functionParams?.has(sourceIdent) && isPrivateLocalArray(c, sourceIdent, statement)
+      ? "private"
+      : "other";
+  const { hasConcurrentScripts } = analyzeProgramConcurrency(c);
+  const bodySafety = c.target.numberTraversal && !(sourceKind === "other" && hasConcurrentScripts)
+    ? analyzeLoopBody(c, statement.statement, sourceKind, sourceIdent)
+    : { lengthSafe: false, elementsSafe: false };
+
   const name = `__for_of_${++c.helperCount}`;
   const iterable = `${name}_source`, counter = `${name}_index`;
-  c.globalVariables.add(iterable);
-  c.globalVariables.add(counter);
-  c.arrayVariables.add(iterable);
-  const save = listName === null ? set(c, iterable, p => c.compileExpression(source, p), parent) : null;
-  const connectList = id => listName !== null ? c.connectListInput(id, "list", listName)
-    : c.connectInput(id, get(c, iterable, id), "list", "value");
-  const id = c.addBlock({ type: "repeat_forever_until", parent_id: parent });
-  const condition = c.addBlock({ type: "logic_compare", parent_id: id, fields: { OP: "GTE" }, is_output: true });
-  c.connectInput(condition, get(c, counter, condition), "A", "value");
-  const length = c.addBlock({ type: "list_length", parent_id: condition, is_output: true });
-  connectList(length);
-  c.connectInput(condition, length, "B", "value");
-  c.connectInput(id, condition, "condition", "value");
-  // List indices are one-based. Increment before loading the current item;
-  // continue skips the remaining body, never the iterator advancement.
-  const step = c.addBlock({ type: "change_variables", parent_id: id, fields: { variable: counter, method: "increase" } });
-  c.connectInput(step, num(c, 1, step), "value", "value");
-  const assign = set(c, variable, p => {
-    const item = c.addBlock({ type: "list_item", parent_id: p, fields: { item: "any" }, is_output: true });
-    connectList(item);
-    c.connectInput(item, get(c, counter, item), "list_index", "value");
-    return item;
-  }, id);
-  const body = c.inLoop(() => loopBody(c, c.statementBodyStatements(statement.statement), id));
-  c.connectInput(id, chain(c, [step, assign, body]), "DO", "statement");
-  return chain(c, [save, set(c, counter, 0, parent), id]);
+  if (!bodySafety.lengthSafe) {
+    c.globalVariables.add(variable);
+    c.globalVariables.add(iterable);
+    c.globalVariables.add(counter);
+    c.arrayVariables.add(iterable);
+    const save = listName === null ? set(c, iterable, p => c.compileExpression(source, p), parent) : null;
+    const connectList = id => listName !== null ? c.connectListInput(id, "list", listName)
+      : c.connectInput(id, get(c, iterable, id), "list", "value");
+    const id = c.addBlock({ type: "repeat_forever_until", parent_id: parent });
+    const condition = c.addBlock({ type: "logic_compare", parent_id: id, fields: { OP: "GTE" }, is_output: true });
+    c.connectInput(condition, get(c, counter, condition), "A", "value");
+    const length = c.addBlock({ type: "list_length", parent_id: condition, is_output: true });
+    connectList(length);
+    c.connectInput(condition, length, "B", "value");
+    c.connectInput(id, condition, "condition", "value");
+    // List indices are one-based. Increment before loading the current item;
+    // continue skips the remaining body, never the iterator advancement.
+    const step = c.addBlock({ type: "change_variables", parent_id: id, fields: { variable: counter, method: "increase" } });
+    c.connectInput(step, num(c, 1, step), "value", "value");
+    const assign = set(c, variable, p => {
+      const item = c.addBlock({ type: "list_item", parent_id: p, fields: { item: "any" }, is_output: true });
+      connectList(item);
+      c.connectInput(item, get(c, counter, item), "list_index", "value");
+      return item;
+    }, id);
+    const body = c.inLoop(() => loopBody(c, c.statementBodyStatements(statement.statement), id));
+    c.connectInput(id, chain(c, [step, assign, body]), "DO", "statement");
+    return chain(c, [save, set(c, counter, 0, parent), id]);
+  }
+
+  // 确认循环期间列表长度不变：
+  // - 非重入且非并发执行时用 traverse_number（长度只在入口求值一次，无需计数变量，空列表由外层 > 0 守卫跳过）；
+  // - 可能并发或递归执行时改用 repeat_n_times（官方 runtime_data.arbitrary_data 按积木 id 全局共享，
+  //   而 repeat_n_times 的次数与脚本变量/调用帧按执行实例隔离）。
+  const useTraverse = !c.inSprite && !c.currentFunction?.event
+    && (!c.currentFunction || (Boolean(c.currentFunction.scriptLocals) && !hasConcurrentScripts));
+  // 只有局部数组（会被提升为脚本变量）或过程参数才直接读源标识符；
+  // 全局数组仍复制到 __for_of_N_source，让中端把迭代源提升成脚本变量（读比全局便宜约 4 倍）。
+  const directSource = listName === null && sourceIdent !== null
+    && (sourceKind === "private"
+      || (Boolean(c.functionParams?.has(sourceIdent)) && !writesVariable(statement.statement, sourceIdent)));
+  let save = null;
+  if (listName === null && !directSource) {
+    c.globalVariables.add(iterable);
+    c.arrayVariables.add(iterable);
+    save = set(c, iterable, p => c.compileExpression(source, p), parent);
+  }
+  const connectList = id => listName !== null
+    ? c.connectListInput(id, "list", listName)
+    : directSource
+      ? c.connectInput(id, c.compileExpression(rawSource, id), "list", "value")
+      : c.connectInput(id, get(c, iterable, id), "list", "value");
+
+  let loopOuter, loopId, initCounter = null, step = null, getIndex;
+  if (useTraverse) {
+    const guardIf = c.addBlock({ type: "controls_if", parent_id: parent });
+    const nonEmpty = c.addBlock({ type: "logic_compare", parent_id: guardIf, fields: { OP: "GT" }, is_output: true });
+    const guardLen = c.addBlock({ type: "list_length", parent_id: nonEmpty, is_output: true });
+    connectList(guardLen);
+    c.connectInput(nonEmpty, guardLen, "A", "value");
+    c.connectInput(nonEmpty, num(c, 0, nonEmpty), "B", "value");
+    c.connectInput(guardIf, nonEmpty, "IF0", "value");
+    loopId = c.addBlock({
+      type: "traverse_number",
+      parent_id: guardIf,
+      mutation: '<mutation xmlns="http://www.w3.org/1999/xhtml" items="2"></mutation>',
+    });
+    const paramId = c.addBlock({
+      type: "traverse_number_param",
+      parent_id: loopId,
+      fields: { TEXT: counter },
+      is_output: true,
+    });
+    c.connectInput(loopId, paramId, "value", "value");
+    c.connectInput(loopId, num(c, 1, loopId), "from", "value");
+    const toLen = c.addBlock({ type: "list_length", parent_id: loopId, is_output: true });
+    connectList(toLen);
+    c.connectInput(loopId, toLen, "to", "value");
+    c.connectInput(loopId, num(c, 1, loopId), "by", "value");
+    c.connectInput(guardIf, loopId, "DO0", "statement");
+    loopOuter = guardIf;
+    getIndex = p => c.addBlock({ type: "traverse_number_value", parent_id: p, fields: { TEXT: counter }, is_output: true });
+  } else {
+    c.globalVariables.add(counter);
+    initCounter = set(c, counter, 0, parent);
+    loopId = c.addBlock({ type: "repeat_n_times", parent_id: parent });
+    const timesLen = c.addBlock({ type: "list_length", parent_id: loopId, is_output: true });
+    connectList(timesLen);
+    c.connectInput(loopId, timesLen, "times", "value");
+    step = c.addBlock({ type: "change_variables", parent_id: loopId, fields: { variable: counter, method: "increase" } });
+    c.connectInput(step, num(c, 1, step), "value", "value");
+    loopOuter = loopId;
+    getIndex = p => get(c, counter, p);
+  }
+
+  const hadGlobal = c.globalVariables.has(variable);
+  c.globalVariables.add(variable);
+  const beforeBlocks = new Set(Object.keys(c.blocks));
+  const beforeProcs = c.procedures.length;
+  const body = c.inLoop(() => loopBody(c, c.statementBodyStatements(statement.statement), loopId));
+
+  const reads = [];
+  let otherUses = 0;
+  for (const [id, block] of Object.entries(c.blocks)) {
+    if (beforeBlocks.has(id) || block.fields?.variable !== variable) continue;
+    if (block.type === "variables_get" && !c.namedVariableBlocks?.has(block)) reads.push(id);
+    else otherUses++;
+  }
+  for (const proc of c.procedures.slice(beforeProcs)) {
+    for (const block of Object.values(proc.workspaceData.blocks)) {
+      if (block.fields?.variable === variable) otherUses++;
+    }
+  }
+
+  const blockScopedDecl = Boolean(decl && (statement.initializer.flags & ts.NodeFlags.BlockScoped));
+  let assign = null;
+  if (blockScopedDecl && otherUses === 0 && reads.length === 0) {
+    if (!hadGlobal) c.globalVariables.delete(variable);
+  } else if (blockScopedDecl && otherUses === 0 && reads.length === 1
+    && bodySafety.elementsSafe && !insideNestedLoop(c, reads[0], loopId)) {
+    const readId = reads[0];
+    const block = c.blocks[readId];
+    block.type = "list_item";
+    block.fields = { item: "any" };
+    connectList(readId);
+    c.connectInput(readId, getIndex(readId), "list_index", "value");
+    if (!hadGlobal) c.globalVariables.delete(variable);
+  } else {
+    assign = set(c, variable, p => {
+      const item = c.addBlock({ type: "list_item", parent_id: p, fields: { item: "any" }, is_output: true });
+      connectList(item);
+      c.connectInput(item, getIndex(item), "list_index", "value");
+      return item;
+    }, loopId);
+  }
+
+  const doFirst = chain(c, useTraverse ? [assign, body] : [step, assign, body]);
+  if (doFirst) c.connectInput(loopId, doFirst, "DO", "statement");
+  return chain(c, [save, initCounter, loopOuter]);
 }
 
 export function validateFinally(c, statement) {

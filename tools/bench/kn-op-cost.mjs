@@ -32,6 +32,10 @@ const N = Number(values.iterations), reps = Number(values.reps);
 const loop = body => `warp(() => { for (let i = 0; i < ${N}; i++) { ${body} } });`;
 const sum = N * (N - 1); // Σ 2i
 const four = v => Array(4).fill(v).join(" + ");
+const forOfLen = Math.min(N, 1000);
+const forOfReps = Math.max(1, Math.floor(N / forOfLen));
+const forOfSum = forOfReps * forOfLen * (forOfLen - 1) / 2;
+const forOfBody = `warp(() => { for (let k = 0; k < ${forOfLen}; k++) { a.push(k); } let s = 0; for (let r = 0; r < ${forOfReps}; r++) { for (const x of a) { s += x; } } total = s; });`;
 // script: 把全局变量 LOCAL_y 改写成脚本变量 y（TS 前端只有读脚本变量的接口）。
 export const CASES = {
   empty: { body: loop("if (i < 0) { total = 1; }"), total: 0 },
@@ -52,6 +56,9 @@ export const CASES = {
   scriptDecl: { body: loop('scriptVars("y"); setVar("LOCAL_y", i); total += i * 2;'), total: sum, script: true },
   // 编译成自制积木的函数（多处 return），过程内有一个局部变量。
   callLocal: { functions: "function g(x: number): number { const t = x * 2; if (t < 0) { return 0; } return t; }", body: loop("total += g(i);"), total: sum },
+  // for...of 旧编法（并发事件迫使全局数组回退到 repeat_forever_until，不触发该事件，循环体内无额外语句）与新编法（traverse_number + 嵌入 list_item）对照。
+  forOfOld: { globals: ["a: number[] = []"], functions: 'onMessage("__forof_unused", () => {});', body: forOfBody, total: forOfSum },
+  forOfNew: { globals: ["a: number[] = []"], body: forOfBody, total: forOfSum },
 };
 
 function source(spec) {
@@ -62,7 +69,10 @@ function source(spec) {
 async function build(name, spec, dir) {
   const ts = path.join(dir, `${name}.ts`), out = path.join(dir, `${name}.bcmkn`);
   await writeFile(ts, source(spec));
-  execFileSync(values.nekoc, ["compile-ts-bcmkn", ts, "--template", path.join(root, "samples/kitten-n-0.27.4.bcmkn"), "--out", out, "--optimize"], { stdio: "pipe" });
+  execFileSync(values.nekoc, ["compile-ts-bcmkn", ts, "--template", path.join(root, "samples/kitten-n-0.27.4.bcmkn"), "--out", out, "--optimize"], {
+    stdio: "pipe",
+    env: { ...process.env, NEKOC_FRONTEND: process.env.NEKOC_FRONTEND ?? path.join(root, "ts") },
+  });
   if (spec.script) {
     const project = JSON.parse(await readFile(out, "utf8"));
     const local = Object.values(project.variables.variablesDict).find(v => v.name === "LOCAL_y");
