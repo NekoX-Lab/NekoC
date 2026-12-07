@@ -64,12 +64,14 @@ pub fn optimize_report(report: &Value) -> Value {
 pub fn optimize_report_for_kn(report: &Value) -> Value {
     let mut report = optimize_report(report);
     let forwarded = crate::mir::forward::forward_single_use(&mut report);
+    let cse = crate::mir::cse::eliminate_common_subexpressions(&mut report);
     let promoted = crate::mir::storage::promote_temporaries(&mut report);
     if let Some(stats) = report
         .get_mut("optimization")
         .and_then(Value::as_object_mut)
     {
         stats.insert("forwarded".into(), json!(forwarded));
+        stats.insert("cse".into(), json!(cse));
         stats.insert("scriptVariables".into(), json!(promoted));
     }
     report

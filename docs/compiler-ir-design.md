@@ -117,6 +117,7 @@ TS 语法树
      2. 无局部变量、所有非常量实参均无副作用/无列表读取且在函数体内不被改写、形参只读一次且不在循环/回调内的语句函数，跳过（函数体含调用或循环时，循环每轮让出、调用可能改写全局变量，实参里的全局变量不直接代入） `evaluatedStatement` 直接代入实参。`inlineStmtParam1` 116.5 ms → 106.8 ms（-8.3%）。
      3. 表达式函数多次读参数且实参含列表读取（`list_item` / `list_length`）时，改为经 `evaluatedValue` 冻结一次实参，避免重复读列表。`inlineExprMultiList` 151.4 ms → 82.7 ms（-45%）。
      4. 非递归且不捕获事件帧的数组/字符串辅助函数（`__arr_*`、`__str_*`、`__map*`、`__filter*`、`__forEach*`、`__reduce*`、`__find*`、`__some*`、`__every*`）以及未被嵌套回调捕获、非递归的 `__cb*` 回调，启用 `scriptLocals` 替代列表帧；经回调递归或被嵌套回调捕获外层局部时仍保守保留帧列表。`arrayIncludes` 484.5 ms → 152.2 ms（-69%），`arrayMap` 184.1 ms → 70.5 ms（-62%），`arrayReduce` 186.3 ms → 63.3 ms（-66%）。
+8. **单语句公共子表达式消除（CSE）**（MIR，`src/mir/cse.rs`）：在 `forward::forward_single_use` 之后、`storage::promote_temporaries` 之前运行。在满足 `storage` 脚本变量提升条件的单个事件脚本内（非过程定义工作区、非 `procedures_*` 根、`body_of` 唯一），若普通单次求值语句的纯输入表达式树里（无过程调用、无副作用/让出积木）同一未提升全局变量读 ≥ 3 次，或同一 `list_item`（同列表 + 相同纯索引表达式）/同一 `list_length` 读 ≥ 2 次，则在语句前插入 `variables_set __nekoc_ts_cse_<n> = <expr>` 并替换为读取该临时变量（随后由 `storage` 提升为脚本变量）。保守排除写入同一变量/列表（及存在别名可能的非静态列表写）的语句，并排除 `repeat_forever_until`、`controls_while`、`wait_until` 等循环/等待条件与含 `elseif` 的 `controls_if`。对比语料 113 个可编译样例全部结果一致（`same=113 diff=0 optfail=0`），命中 6 个测试文件（各消除 1 处）。官方运行时实测（2 万次迭代，每轮 `total += y * y + y + a[2] * a[2]`，交替 3 轮）：约 394 ms → 约 306 ms（约快 22%），结果一致。
 
 实测结论：
 
