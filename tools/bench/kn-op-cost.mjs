@@ -79,6 +79,17 @@ export const CASES = {
   // 计数 for 循环（变量边界 limit）：旧编法（并发事件迫使全局 limit 回退到 repeat_forever_until，循环体内无额外语句）与新编法（traverse_number）对照。
   forCountedOld: { globals: [`limit = ${N}`], functions: 'onMessage("__for_unused", () => {});', body: forCountedBody, total: forCountedSum },
   forCountedNew: { globals: [`limit = ${N}`], body: forCountedBody, total: forCountedSum },
+  // 递归函数去掉帧过程：旧编法（未触发的回调递归迫使保留外壳 + 帧列表）与新编法（单过程 + 脚本变量）对照。
+  recOld: {
+    functions: "function fib(n: number): number { const m = n - 1; if (n < 0) { repeatTimes(1, () => { fib(0); }); } if (n < 2) { return n; } return fib(m) + fib(n - 2); }",
+    body: "let s = 0; warp(() => { for (let i = 0; i < 100; i++) { s += fib(12); } }); total = s;",
+    total: 100 * 144,
+  },
+  recNew: {
+    functions: "function fib(n: number): number { const m = n - 1; if (n < 0) { return 0; } if (n < 2) { return n; } return fib(m) + fib(n - 2); }",
+    body: "let s = 0; warp(() => { for (let i = 0; i < 100; i++) { s += fib(12); } }); total = s;",
+    total: 100 * 144,
+  },
 };
 
 function source(spec) {
