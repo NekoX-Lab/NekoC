@@ -122,6 +122,7 @@ TS 语法树
    - 适用条件：Kitten N 目标、直接递归或互相递归、无事件帧捕获/类生成/对象槽/数组或回调辅助函数、函数名未作为值传递、且不含 `callProc`/`callReporter`/`forRange`/`tell`/`setTimeout`/`setInterval`。
    - 回退情况：经回调递归（`repeatTimes`、`.map` 等回调）、存在未覆盖语句输入积木、单调用点跨调用存活局部超过 10 个，或按官方实测代价模型估算脚本变量 + 保存参数开销高于帧列表时，保守回退到原有的外壳 + 帧列表编法。
    - 耗时：官方运行时里跑一组递归程序（fib、互相递归、树形递归带跨调用局部、循环里递归、汉诺塔、中途 return、gcd），结果与 JS 一致，`OptiRunner.step` 累计约 23.1 ms → 14.3 ms；测试语料 113 个可编译样例新旧前端运行结果全部一致。
+8. **单语句公共子表达式消除（CSE）**（MIR，`src/mir/cse.rs`）：在 `forward::forward_single_use` 之后、`storage::promote_temporaries` 之前运行。在满足 `storage` 脚本变量提升条件的单个事件脚本内（非过程定义工作区、非 `procedures_*` 根、`body_of` 唯一），若普通单次求值语句的纯输入表达式树里（无过程调用、无副作用/让出积木）同一未提升全局变量读 ≥ 3 次，或同一 `list_item`（同列表 + 相同纯索引表达式）/同一 `list_length` 读 ≥ 2 次，则在语句前插入 `variables_set __nekoc_ts_cse_<n> = <expr>` 并替换为读取该临时变量（随后由 `storage` 提升为脚本变量）。保守排除写入同一变量/列表（及存在别名可能的非静态列表写）的语句，并排除 `repeat_forever_until`、`controls_while`、`wait_until` 等循环/等待条件与含 `elseif` 的 `controls_if`。对比语料 113 个可编译样例全部结果一致（`same=113 diff=0 optfail=0`），命中 6 个测试文件（各消除 1 处）。官方运行时实测（2 万次迭代，每轮 `total += y * y + y + a[2] * a[2]`，交替 3 轮）：约 394 ms → 约 306 ms（约快 22%），结果一致。
 
 实测结论：
 

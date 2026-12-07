@@ -627,3 +627,545 @@ fn hats_with_a_statement_body_are_checked_and_declared_inside_it() {
     let mut report = make("use", "set");
     assert_eq!(storage::promote_temporaries(&mut report), 0);
 }
+
+mod cse {
+    use super::{block, input, num, statement};
+    use nekoc::mir::{Graph, cse, storage};
+    use nekoc::optimizer::optimize_report_for_kn;
+    use serde_json::{Value, json};
+
+    fn var(id: &str, parent: &str, kind: &str, name: &str) -> (String, Value) {
+        block(
+            id,
+            parent,
+            kind,
+            json!({"variable": name}),
+            kind == "variables_get",
+        )
+    }
+
+    fn list_ref(id: &str, parent: &str, name: &str) -> (String, Value) {
+        (
+            id.into(),
+            json!({"id": id, "type": "pure_list_get", "parent_id": parent, "fields": {"list": name}, "is_output": true, "is_shadow": true}),
+        )
+    }
+
+    fn add(id: &str, parent: &str) -> (String, Value) {
+        block(id, parent, "math_arithmetic", json!({"type": "add"}), true)
+    }
+
+    fn edges(pairs: &[(&str, &str, Value)]) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        for (parent, child, edge) in pairs {
+            map.entry(parent.to_string()).or_insert_with(|| json!({}))[*child] = edge.clone();
+        }
+        map
+    }
+
+    fn report(
+        chain: &[&str],
+        blocks: Vec<(String, Value)>,
+        mut edges: serde_json::Map<String, Value>,
+    ) -> Value {
+        let mut all: serde_json::Map<String, Value> = [block(
+            "hat",
+            "",
+            "on_running_group_activated",
+            json!({}),
+            false,
+        )]
+        .into_iter()
+        .collect();
+        all.extend(blocks);
+        let mut previous = "hat".to_owned();
+        for id in chain {
+            edges.entry(previous.clone()).or_insert_with(|| json!({}))[*id] =
+                json!({"type": "next"});
+            previous = (*id).to_owned();
+        }
+        json!({
+            "workspaceData": {"blocks": all, "connections": edges},
+            "initialValues": {"g": 1, "total": 0, "xs": [1, 2, 3], "ys": [4, 5]},
+            "procedures": [],
+        })
+    }
+
+    fn graph(report: &Value) -> Graph {
+        Graph::lift(&report["workspaceData"]).unwrap()
+    }
+
+    #[test]
+    fn repeated_global_reads_are_hoisted_and_promoted() {
+        // total = (g + g) + g
+        let mut r = report(
+            &["set"],
+            vec![
+                var("set", "hat", "variables_set", "total"),
+                add("a1", "set"),
+                add("a2", "a1"),
+                var("g1", "a2", "variables_get", "g"),
+                var("g2", "a2", "variables_get", "g"),
+                var("g3", "a1", "variables_get", "g"),
+            ],
+            edges(&[
+                ("set", "a1", input("value")),
+                ("a1", "a2", input("A")),
+                ("a1", "g3", input("B")),
+                ("a2", "g1", input("A")),
+                ("a2", "g2", input("B")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut r), 1);
+        let g = graph(&r);
+        let cse_set = g.next("hat").unwrap().to_owned();
+        assert_eq!(g.kind(&cse_set), "variables_set");
+        let tmp = g.field(&cse_set, "variable").to_owned();
+        assert!(tmp.starts_with("__nekoc_ts_cse_"));
+        assert_eq!(g.next(&cse_set), Some("set"));
+        let rhs_in_cse = g.input(&cse_set, "value").unwrap();
+        assert_eq!(g.kind(rhs_in_cse), "variables_get");
+        assert_eq!(g.field(rhs_in_cse, "variable"), "g");
+        // 原语句里的三次读都改成新临时变量。
+        let a1 = g.input("set", "value").unwrap();
+        let a2 = g.input(a1, "A").unwrap();
+        assert_eq!(g.field(g.input(a2, "A").unwrap(), "variable"), tmp);
+        assert_eq!(g.field(g.input(a2, "B").unwrap(), "variable"), tmp);
+        assert_eq!(g.field(g.input(a1, "B").unwrap(), "variable"), tmp);
+
+        // storage::promote_temporaries 必须能把它提升成脚本变量。
+        assert_eq!(storage::promote_temporaries(&mut r), 1);
+        let g = graph(&r);
+        let decl = g.next("hat").unwrap();
+        assert_eq!(g.kind(decl), "script_variables");
+        assert_eq!(g.field(g.input(decl, "PARAMS0").unwrap(), "TEXT"), tmp);
+    }
+
+    #[test]
+    fn repeated_list_item_and_length_are_hoisted() {
+        // total = xs[i + 1] + xs[i + 1]
+        let r = report(
+            &["set"],
+            vec![
+                var("set", "hat", "variables_set", "total"),
+                add("sum", "set"),
+                block("it1", "sum", "list_item", json!({"item": "any"}), true),
+                list_ref("l1", "it1", "xs"),
+                add("idx1", "it1"),
+                var("i1", "idx1", "variables_get", "i"),
+                num("one1", "idx1", "1"),
+                block("it2", "sum", "list_item", json!({"item": "any"}), true),
+                list_ref("l2", "it2", "xs"),
+                add("idx2", "it2"),
+                var("i2", "idx2", "variables_get", "i"),
+                num("one2", "idx2", "1"),
+            ],
+            edges(&[
+                ("set", "sum", input("value")),
+                ("sum", "it1", input("A")),
+                ("sum", "it2", input("B")),
+                ("it1", "l1", input("list")),
+                ("it1", "idx1", input("list_index")),
+                ("idx1", "i1", input("A")),
+                ("idx1", "one1", input("B")),
+                ("it2", "l2", input("list")),
+                ("it2", "idx2", input("list_index")),
+                ("idx2", "i2", input("A")),
+                ("idx2", "one2", input("B")),
+            ]),
+        );
+        let optimized = optimize_report_for_kn(&r);
+        assert_eq!(optimized["optimization"]["cse"], 1);
+        assert_eq!(optimized["optimization"]["scriptVariables"], 1);
+        let g = graph(&optimized);
+        let decl = g.next("hat").unwrap();
+        assert_eq!(g.kind(decl), "script_variables");
+        let cse_set = g.next(decl).unwrap();
+        assert_eq!(g.kind(cse_set), "variables_set");
+        assert_eq!(g.kind(g.input(cse_set, "value").unwrap()), "list_item");
+        assert_eq!(g.next(cse_set), Some("set"));
+
+        // 嵌套 list_item: ys[xs[1]] + ys[xs[1]] 只提取外层，不重复提取内层。
+        let mut nested = report(
+            &["set"],
+            vec![
+                var("set", "hat", "variables_set", "total"),
+                add("sum", "set"),
+                block("outer1", "sum", "list_item", json!({"item": "any"}), true),
+                list_ref("ol1", "outer1", "ys"),
+                block(
+                    "inner1",
+                    "outer1",
+                    "list_item",
+                    json!({"item": "any"}),
+                    true,
+                ),
+                list_ref("il1", "inner1", "xs"),
+                num("n1", "inner1", "1"),
+                block("outer2", "sum", "list_item", json!({"item": "any"}), true),
+                list_ref("ol2", "outer2", "ys"),
+                block(
+                    "inner2",
+                    "outer2",
+                    "list_item",
+                    json!({"item": "any"}),
+                    true,
+                ),
+                list_ref("il2", "inner2", "xs"),
+                num("n2", "inner2", "1"),
+            ],
+            edges(&[
+                ("set", "sum", input("value")),
+                ("sum", "outer1", input("A")),
+                ("sum", "outer2", input("B")),
+                ("outer1", "ol1", input("list")),
+                ("outer1", "inner1", input("list_index")),
+                ("inner1", "il1", input("list")),
+                ("inner1", "n1", input("list_index")),
+                ("outer2", "ol2", input("list")),
+                ("outer2", "inner2", input("list_index")),
+                ("inner2", "il2", input("list")),
+                ("inner2", "n2", input("list_index")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut nested), 1);
+
+        // 同一列表长度读两次也提取，且普通单条件 controls_if 也可提取到 if 前。
+        let mut len_if = report(
+            &["if"],
+            vec![
+                block("if", "hat", "controls_if", json!({}), false),
+                block("cmp", "if", "logic_compare", json!({"OP": "EQ"}), true),
+                add("sum", "cmp"),
+                block("len1", "sum", "list_length", json!({}), true),
+                list_ref("l1", "len1", "xs"),
+                block("len2", "sum", "list_length", json!({}), true),
+                list_ref("l2", "len2", "xs"),
+                num("zero", "cmp", "0"),
+            ],
+            edges(&[
+                ("if", "cmp", input("IF0")),
+                ("cmp", "sum", input("A")),
+                ("cmp", "zero", input("B")),
+                ("sum", "len1", input("A")),
+                ("sum", "len2", input("B")),
+                ("len1", "l1", input("list")),
+                ("len2", "l2", input("list")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut len_if), 1);
+        let g = graph(&len_if);
+        let cse_set = g.next("hat").unwrap();
+        assert_eq!(g.next(cse_set), Some("if"));
+        assert_eq!(g.kind(g.input(cse_set, "value").unwrap()), "list_length");
+    }
+
+    #[test]
+    fn skips_below_threshold_or_different_indices() {
+        // 全局变量只读 2 次不提。
+        let mut two_reads = report(
+            &["set"],
+            vec![
+                var("set", "hat", "variables_set", "total"),
+                add("a1", "set"),
+                var("g1", "a1", "variables_get", "g"),
+                var("g2", "a1", "variables_get", "g"),
+            ],
+            edges(&[
+                ("set", "a1", input("value")),
+                ("a1", "g1", input("A")),
+                ("a1", "g2", input("B")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut two_reads), 0);
+
+        // 同一列表但不同索引不提。
+        let mut diff_idx = report(
+            &["set"],
+            vec![
+                var("set", "hat", "variables_set", "total"),
+                add("sum", "set"),
+                block("it1", "sum", "list_item", json!({"item": "any"}), true),
+                list_ref("l1", "it1", "xs"),
+                num("n1", "it1", "1"),
+                block("it2", "sum", "list_item", json!({"item": "any"}), true),
+                list_ref("l2", "it2", "xs"),
+                num("n2", "it2", "2"),
+            ],
+            edges(&[
+                ("set", "sum", input("value")),
+                ("sum", "it1", input("A")),
+                ("sum", "it2", input("B")),
+                ("it1", "l1", input("list")),
+                ("it1", "n1", input("list_index")),
+                ("it2", "l2", input("list")),
+                ("it2", "n2", input("list_index")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut diff_idx), 0);
+    }
+
+    #[test]
+    fn skips_non_promotable_contexts_and_local_temps() {
+        // 过程定义里不提升（会退化成全局临时变量）。
+        let mut in_proc = json!({
+            "workspaceData": {"blocks": {}, "connections": {}},
+            "initialValues": {"g": 1, "total": 0},
+            "procedures": [{
+                "workspaceData": {
+                    "blocks": {
+                        "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "is_output": false},
+                        "set": {"id": "set", "type": "variables_set", "parent_id": "def", "fields": {"variable": "total"}, "is_output": false},
+                        "a1": {"id": "a1", "type": "math_arithmetic", "parent_id": "set", "fields": {"type": "add"}, "is_output": true},
+                        "a2": {"id": "a2", "type": "math_arithmetic", "parent_id": "a1", "fields": {"type": "add"}, "is_output": true},
+                        "g1": {"id": "g1", "type": "variables_get", "parent_id": "a2", "fields": {"variable": "g"}, "is_output": true},
+                        "g2": {"id": "g2", "type": "variables_get", "parent_id": "a2", "fields": {"variable": "g"}, "is_output": true},
+                        "g3": {"id": "g3", "type": "variables_get", "parent_id": "a1", "fields": {"variable": "g"}, "is_output": true},
+                    },
+                    "connections": {
+                        "def": {"set": statement("STACK")},
+                        "set": {"a1": input("value")},
+                        "a1": {"a2": input("A"), "g3": input("B")},
+                        "a2": {"g1": input("A"), "g2": input("B")},
+                    }
+                }
+            }]
+        });
+        assert_eq!(cse::eliminate_common_subexpressions(&mut in_proc), 0);
+
+        // 根积木同时有语句槽和 next 时，storage 不提升，CSE 也不做。
+        let mut odd_hat = report(
+            &["set"],
+            vec![
+                var("set", "hat", "variables_set", "total"),
+                add("a1", "set"),
+                add("a2", "a1"),
+                var("g1", "a2", "variables_get", "g"),
+                var("g2", "a2", "variables_get", "g"),
+                var("g3", "a1", "variables_get", "g"),
+                block(
+                    "other",
+                    "hat",
+                    "variables_set",
+                    json!({"variable": "total"}),
+                    false,
+                ),
+                num("zero", "other", "0"),
+            ],
+            edges(&[
+                ("hat", "other", statement("DO")),
+                ("other", "zero", input("value")),
+                ("set", "a1", input("value")),
+                ("a1", "a2", input("A")),
+                ("a1", "g3", input("B")),
+                ("a2", "g1", input("A")),
+                ("a2", "g2", input("B")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut odd_hat), 0);
+
+        // 即将被 storage 提升成脚本变量的局部变量不再重复 CSE。
+        let local = "__nekoc_ts_1_x";
+        let mut local_r = report(
+            &["init", "set"],
+            vec![
+                var("init", "hat", "variables_set", local),
+                num("one", "init", "1"),
+                var("set", "init", "variables_set", "total"),
+                add("a1", "set"),
+                add("a2", "a1"),
+                var("x1", "a2", "variables_get", local),
+                var("x2", "a2", "variables_get", local),
+                var("x3", "a1", "variables_get", local),
+            ],
+            edges(&[
+                ("init", "one", input("value")),
+                ("set", "a1", input("value")),
+                ("a1", "a2", input("A")),
+                ("a1", "x3", input("B")),
+                ("a2", "x1", input("A")),
+                ("a2", "x2", input("B")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut local_r), 0);
+    }
+
+    #[test]
+    fn skips_impure_expressions_same_target_writes_and_loop_conditions() {
+        // 1. 表达式树里有过程调用。
+        let mut with_call = report(
+            &["set"],
+            vec![
+                var("set", "hat", "variables_set", "total"),
+                add("a1", "set"),
+                add("a2", "a1"),
+                block("call", "a2", "procedures_2_callreturn", json!({}), true),
+                var("g1", "a2", "variables_get", "g"),
+                add("a3", "a1"),
+                var("g2", "a3", "variables_get", "g"),
+                var("g3", "a3", "variables_get", "g"),
+            ],
+            edges(&[
+                ("set", "a1", input("value")),
+                ("a1", "a2", input("A")),
+                ("a1", "a3", input("B")),
+                ("a2", "call", input("A")),
+                ("a2", "g1", input("B")),
+                ("a3", "g2", input("A")),
+                ("a3", "g3", input("B")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut with_call), 0);
+
+        // 2. 表达式树里有非纯积木（如 random_num）。
+        let mut with_random = report(
+            &["set"],
+            vec![
+                var("set", "hat", "variables_set", "total"),
+                add("a1", "set"),
+                add("a2", "a1"),
+                block("rnd", "a2", "random_num", json!({}), true),
+                var("g1", "a2", "variables_get", "g"),
+                add("a3", "a1"),
+                var("g2", "a3", "variables_get", "g"),
+                var("g3", "a3", "variables_get", "g"),
+            ],
+            edges(&[
+                ("set", "a1", input("value")),
+                ("a1", "a2", input("A")),
+                ("a1", "a3", input("B")),
+                ("a2", "rnd", input("A")),
+                ("a2", "g1", input("B")),
+                ("a3", "g2", input("A")),
+                ("a3", "g3", input("B")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut with_random), 0);
+
+        // 3. 语句写同一变量：g = g + g + g。
+        let mut write_same_var = report(
+            &["set"],
+            vec![
+                var("set", "hat", "variables_set", "g"),
+                add("a1", "set"),
+                add("a2", "a1"),
+                var("g1", "a2", "variables_get", "g"),
+                var("g2", "a2", "variables_get", "g"),
+                var("g3", "a1", "variables_get", "g"),
+            ],
+            edges(&[
+                ("set", "a1", input("value")),
+                ("a1", "a2", input("A")),
+                ("a1", "g3", input("B")),
+                ("a2", "g1", input("A")),
+                ("a2", "g2", input("B")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut write_same_var), 0);
+
+        // 4. 语句写同一列表：replace_list_item(xs, 1, xs[1] + xs[1])。
+        let mut write_same_list = report(
+            &["rep"],
+            vec![
+                block(
+                    "rep",
+                    "hat",
+                    "replace_list_item",
+                    json!({"item": "any"}),
+                    false,
+                ),
+                list_ref("rl", "rep", "xs"),
+                num("ridx", "rep", "1"),
+                add("sum", "rep"),
+                block("it1", "sum", "list_item", json!({"item": "any"}), true),
+                list_ref("l1", "it1", "xs"),
+                num("n1", "it1", "1"),
+                block("it2", "sum", "list_item", json!({"item": "any"}), true),
+                list_ref("l2", "it2", "xs"),
+                num("n2", "it2", "1"),
+            ],
+            edges(&[
+                ("rep", "rl", input("list")),
+                ("rep", "ridx", input("list_index")),
+                ("rep", "sum", input("list_item_value")),
+                ("sum", "it1", input("A")),
+                ("sum", "it2", input("B")),
+                ("it1", "l1", input("list")),
+                ("it1", "n1", input("list_index")),
+                ("it2", "l2", input("list")),
+                ("it2", "n2", input("list_index")),
+            ]),
+        );
+        assert_eq!(
+            cse::eliminate_common_subexpressions(&mut write_same_list),
+            0
+        );
+
+        // 对照：写 xs 但读 ys[1] + ys[1]（不同列表）允许消除。
+        write_same_list["workspaceData"]["blocks"]["l1"]["fields"]["list"] = json!("ys");
+        write_same_list["workspaceData"]["blocks"]["l2"]["fields"]["list"] = json!("ys");
+        assert_eq!(
+            cse::eliminate_common_subexpressions(&mut write_same_list),
+            1
+        );
+
+        // 5. 循环条件（repeat_forever_until / controls_while / wait_until）与 elseif 不提。
+        let mut loop_cond = report(
+            &["loop"],
+            vec![
+                block("loop", "hat", "repeat_forever_until", json!({}), false),
+                block("cmp", "loop", "logic_compare", json!({"OP": "GT"}), true),
+                add("sum", "cmp"),
+                block("len1", "sum", "list_length", json!({}), true),
+                list_ref("l1", "len1", "xs"),
+                block("len2", "sum", "list_length", json!({}), true),
+                list_ref("l2", "len2", "xs"),
+                num("zero", "cmp", "0"),
+            ],
+            edges(&[
+                ("loop", "cmp", input("condition")),
+                ("cmp", "sum", input("A")),
+                ("cmp", "zero", input("B")),
+                ("sum", "len1", input("A")),
+                ("sum", "len2", input("B")),
+                ("len1", "l1", input("list")),
+                ("len2", "l2", input("list")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut loop_cond), 0);
+
+        let mut wait_cond = loop_cond.clone();
+        wait_cond["workspaceData"]["blocks"]["loop"]["type"] = json!("wait_until");
+        assert_eq!(cse::eliminate_common_subexpressions(&mut wait_cond), 0);
+
+        let mut elseif_cond = report(
+            &["if"],
+            vec![
+                {
+                    let (id, mut b) = block("if", "hat", "controls_if", json!({}), false);
+                    b["mutation"] = json!("<mutation elseif=\"1\"></mutation>");
+                    (id, b)
+                },
+                var("c0", "if", "variables_get", "g"),
+                block("cmp", "if", "logic_compare", json!({"OP": "EQ"}), true),
+                add("sum", "cmp"),
+                block("len1", "sum", "list_length", json!({}), true),
+                list_ref("l1", "len1", "xs"),
+                block("len2", "sum", "list_length", json!({}), true),
+                list_ref("l2", "len2", "xs"),
+                num("zero", "cmp", "0"),
+            ],
+            edges(&[
+                ("if", "c0", input("IF0")),
+                ("if", "cmp", input("IF1")),
+                ("cmp", "sum", input("A")),
+                ("cmp", "zero", input("B")),
+                ("sum", "len1", input("A")),
+                ("sum", "len2", input("B")),
+                ("len1", "l1", input("list")),
+                ("len2", "l2", input("list")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut elseif_cond), 0);
+    }
+}

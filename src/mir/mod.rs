@@ -6,6 +6,7 @@
 //! 降回后逐字节不变，这一点由测试保证。
 //!
 //! pass 的取舍按官方 Kitten N 运行时的实测代价来定，见 docs/compiler-ir-design.md。
+pub mod cse;
 pub mod fold;
 pub mod forward;
 pub mod storage;
@@ -282,6 +283,19 @@ impl Graph {
             child,
             json!({"type": "input", "input_name": name, "input_type": "value"}),
         );
+    }
+
+    /// 把语句 `stmt` 插在语句 `before` 前面（接管 `before` 原来的入边）。
+    pub fn insert_before(&mut self, before: &str, stmt: &str) -> bool {
+        let Some((parent, _)) = self.incoming(before) else {
+            return false;
+        };
+        if !self.redirect(&parent, before, stmt) {
+            return false;
+        }
+        let last = self.chain_last(stmt);
+        self.insert_after(&last, before);
+        true
     }
 
     /// 把语句 `stmt` 插在语句 `after` 和它原来的后继之间。

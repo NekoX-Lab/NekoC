@@ -167,12 +167,12 @@ fn unassigned_reads(
 
 /// 脚本体从哪里开始：帽子积木的 `next`，或者（像广播接收帽子那样）它唯一的语句槽。
 /// 两者都有或有多个语句槽时返回 None，不改写这个脚本。
-enum Body {
+pub(super) enum Body {
     Next,
     Slot(String),
 }
 
-fn body_of(graph: &Graph, root: &str) -> Option<Body> {
+pub(super) fn body_of(graph: &Graph, root: &str) -> Option<Body> {
     let slots: Vec<String> = graph
         .edges(root)
         .iter()
@@ -225,16 +225,10 @@ fn declare(graph: &mut Graph, root: &str, body: &Body, names: &[String]) {
     }
 }
 
-/// 对整份报告做存储类分配，返回改成脚本变量的变量数。
-pub fn promote_temporaries(report: &mut Value) -> usize {
-    let initial: BTreeSet<String> = report
-        .get("initialValues")
-        .and_then(Value::as_object)
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
-    let mut workspaces = Vec::new();
-    collect(report, false, &mut workspaces);
-
+fn promotable_by_root(
+    initial: &BTreeSet<String>,
+    workspaces: &[Workspace],
+) -> BTreeMap<(usize, String), Vec<String>> {
     // 每个变量名出现在哪些 (工作区, 脚本) 里；被非读写积木引用的直接排除。
     let mut owners: BTreeMap<String, BTreeSet<(usize, String)>> = BTreeMap::new();
     let mut pinned = BTreeSet::new();
@@ -281,12 +275,12 @@ pub fn promote_temporaries(report: &mut Value) -> usize {
         per_root.entry(place).or_default().insert(name.clone());
     }
 
-    let mut promoted = 0;
+    let mut result = BTreeMap::new();
     for ((index, root), candidates) in per_root {
-        let graph = &mut workspaces[index].graph;
-        let Some(body) = body_of(graph, &root) else {
+        let graph = &workspaces[index].graph;
+        if body_of(graph, &root).is_none() {
             continue;
-        };
+        }
         let mut bad = BTreeSet::new();
         // 声明插在根积木之后（或它的语句槽开头），根积木自己引用的变量不能改。
         bad.insert(graph.field(&root, "variable").to_owned());
@@ -299,9 +293,41 @@ pub fn promote_temporaries(report: &mut Value) -> usize {
             &mut bad,
         );
         let chosen: Vec<String> = candidates.difference(&bad).cloned().collect();
-        if chosen.is_empty() {
-            continue;
+        if !chosen.is_empty() {
+            result.insert((index, root), chosen);
         }
+    }
+    result
+}
+
+/// 即将被提升为脚本变量的编译器临时变量名集合。
+pub(super) fn promotable_variables(
+    initial: &BTreeSet<String>,
+    workspaces: &[Workspace],
+) -> BTreeSet<String> {
+    promotable_by_root(initial, workspaces)
+        .into_values()
+        .flatten()
+        .collect()
+}
+
+/// 对整份报告做存储类分配，返回改成脚本变量的变量数。
+pub fn promote_temporaries(report: &mut Value) -> usize {
+    let initial: BTreeSet<String> = report
+        .get("initialValues")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut workspaces = Vec::new();
+    collect(report, false, &mut workspaces);
+
+    let chosen_by_root = promotable_by_root(&initial, &workspaces);
+    let mut promoted = 0;
+    for ((index, root), chosen) in chosen_by_root {
+        let graph = &mut workspaces[index].graph;
+        let Some(body) = body_of(graph, &root) else {
+            continue;
+        };
         let chosen_set: BTreeSet<&str> = chosen.iter().map(String::as_str).collect();
         for id in subtree(graph, &root) {
             let name = graph.field(&id, "variable").to_owned();
