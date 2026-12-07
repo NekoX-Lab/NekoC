@@ -285,6 +285,8 @@ function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations) {
 
 // Global flag the implicit start script sets once top-level initialization ran.
 const STARTUP_READY = "__nekoc_ready";
+// 官方运行时识别脚本变量描述符时用的类型串。
+const SCRIPT_VARIABLE_TYPE = "NEKO_SCRIPT_VARIABLE_TYPE-957f2554-87af";
 
 // Both lowering names and persisted runtime locations use this portable identity.
 function sourceIdentity(entryPath, fileName) {
@@ -1393,6 +1395,34 @@ class WorkspaceCompiler {
       }
       return false;
     };
+    // 判断能否用脚本变量时要保守：回调（例如 repeatTimes 的箭头函数）里的调用也算，
+    // 否则经回调的递归会被漏掉，递归调用会清掉外层调用的脚本变量。
+    const deepCalls = new Map();
+    for (const [name, fn] of this.inlineFunctions) {
+      const called = new Set();
+      const walk = node => {
+        const helper = this.helperCalls.get(node);
+        if (helper) called.add(helper.name);
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && this.inlineFunctions.has(node.expression.text)) {
+          called.add(node.expression.text);
+        }
+        ts.forEachChild(node, walk);
+      };
+      walk(fn.body);
+      deepCalls.set(name, called);
+    }
+    const reachesDeep = (from, target) => {
+      const seen = new Set();
+      const stack = [...deepCalls.get(from)];
+      while (stack.length) {
+        const next = stack.pop();
+        if (next === target) return true;
+        if (seen.has(next)) continue;
+        seen.add(next);
+        stack.push(...(deepCalls.get(next) ?? []));
+      }
+      return false;
+    };
     const generated = fn => Number(functionSourceFile(fn).fileName.startsWith("__nekoc_"));
     const functions = [...this.inlineFunctions].sort(([, a], [, b]) => generated(a) - generated(b));
     for (const [name, fn] of functions) {
@@ -1438,6 +1468,23 @@ class WorkspaceCompiler {
         continue;
       }
       required.add(name);
+      // 不递归的函数在同一时刻只有一个调用在执行，局部变量可以放在官方脚本变量里
+      // （按解释器隔离、读写不发事件），不必每次调用都新建帧列表。
+      fn.scriptLocals = this.target.name !== "kitten4" && !fn.event && !fn.capturedEvents?.size
+        && !fn.classGenerated && !arrayHelper && !this.objectSlots.size && !reachesDeep(name, name);
+    }
+    // 函数名被当作值使用（而不是直接调用）时，无法确定调用关系，保守地保留帧列表。
+    const sources = new Set([...this.inlineFunctions.values()].map(fn => functionSourceFile(fn)));
+    for (const source of sources) {
+      const visit = (node) => {
+        if (ts.isIdentifier(node) && this.inlineFunctions.get(node.text)?.scriptLocals
+          && !(ts.isCallExpression(node.parent) && node.parent.expression === node)
+          && !(ts.isFunctionDeclaration(node.parent) && node.parent.name === node)) {
+          this.inlineFunctions.get(node.text).scriptLocals = false;
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
     }
     this.planInlineBudget(required);
     for (const [name, fn] of this.inlineFunctions) {
@@ -1519,12 +1566,15 @@ class WorkspaceCompiler {
     if (fn.params.includes(frameName) || declared.has(frameName)) {
       this.unsupported(fn.body, `${frameName} is reserved for function call frames`);
     }
-    const implementation = {
+    // 局部变量放脚本变量时，函数体直接编译成公开过程（沿用它的参数 id），
+    // 不再有实现过程、包装过程和帧列表。
+    const scriptLocals = Boolean(fn.scriptLocals);
+    const implementation = scriptLocals ? { ...spec, params: [...spec.params] } : {
       ...spec, id: `${spec.id}-impl`, name: `${spec.name} (implementation)`,
       params: spec.params.map((param) => ({ ...param, id: `${param.id}-impl` })),
     };
     const frameParam = { id: `${spec.id}-frame`, type: "String", name: frameName };
-    implementation.params.push(frameParam);
+    if (!scriptLocals) implementation.params.push(frameParam);
     this.tryStack = [];
     this.currentProcedureParams = procedureParamIds(implementation);
     this.blocks = {};
@@ -1533,7 +1583,7 @@ class WorkspaceCompiler {
     this.inlineCallStack = [];
     this.rangeBindings = [];
     this.loopDepth = 0;
-    this.functionParams = new Set([...fn.params, frameName]);
+    this.functionParams = new Set(scriptLocals ? fn.params : [...fn.params, frameName]);
     this.currentEventFrames = new Map([...(fn.capturedEvents ?? [])].map(owner => [owner, `__eventFrame_${owner}`]));
     for (const name of this.currentEventFrames.values()) this.functionParams.add(name);
     if (fn.event) this.currentEventFrames.set(fn.name, frameName);
@@ -1587,6 +1637,10 @@ class WorkspaceCompiler {
       // procedure compile; only lexical declarations/compiler temps are local.
       for (const name of this.globalVariables) if (!locals.has(name)) outerVariables.add(name);
       const slots = new Map([...locals].map((name, index) => [name, index + 1]));
+      if (scriptLocals) {
+        this.finishScriptLocalProcedure(fn, implementation, defId, locals, this.procedures.slice(beforeProcedures), outerVariables);
+        return;
+      }
       if (fn.event) this.eventSlots.set(fn.name, slots);
       const rewrite = (workspace, parameterId, params) => {
         const current = [this.blocks, this.connections];
@@ -1701,6 +1755,69 @@ class WorkspaceCompiler {
         this.globalVariables, this.arrayVariables, this.stringVariables] = saved;
       if (this.target.name === "kitten4") this.currentStatementNode = savedStatementNode;
     }
+  }
+
+  // 不递归函数的收尾：局部变量的读写改成脚本变量，函数体开头声明它们（声明会把值
+  // 重置为 0，等价于帧列表每次调用的初始化）。脚本变量按名字存在解释器里，调用方
+  // 和被调函数共享，所以名字带上函数名保证唯一。
+  finishScriptLocalProcedure(fn, procedure, defId, locals, helpers, outerVariables) {
+    const part = sanitizeIdPart(fn.name);
+    const names = new Map([...locals].map((name, index) =>
+      [name, `__nekoc_local_${part}_${index + 1}_${name.replace(/__nekoc_ts_\d+_/g, "")}`]));
+    const access = ["variables_get", "variables_set", "change_variables"];
+    const rebind = (blocks) => {
+      for (const block of Object.values(blocks)) {
+        if (this.namedVariableBlocks.has(block)) {
+          outerVariables.add(block.fields.variable);
+          continue;
+        }
+        const name = names.get(block.fields?.variable);
+        if (!name || !access.includes(block.type)) continue;
+        if (block.type === "variables_get") {
+          block.type = "script_variables_value";
+          block.fields = { TEXT: name };
+        } else {
+          block.fields.variable = JSON.stringify({ name, type: SCRIPT_VARIABLE_TYPE });
+        }
+      }
+    };
+    rebind(this.blocks);
+    // 函数体里生成的惰性辅助过程在同一个解释器里执行，能直接访问这些脚本变量。
+    for (const helper of helpers) rebind(helper.workspaceData.blocks);
+    const all = [...names.values()];
+    if (all.length) {
+      const stack = Object.entries(this.connections[defId] ?? {})
+        .find(([, edge]) => edge.input_name === "STACK");
+      let first = null;
+      let last = null;
+      for (let start = 0; start < all.length; start += 20) {
+        const chunk = all.slice(start, start + 20);
+        const args = chunk.map((_, i) => `<arg name="PARAMS${i}"></arg>`).join("");
+        const id = this.addBlock({
+          type: "script_variables",
+          parent_id: last ?? defId,
+          mutation: `<mutation xmlns="http://www.w3.org/1999/xhtml" items="${chunk.length}">${args}</mutation>`,
+        });
+        chunk.forEach((name, index) => {
+          const param = this.addBlock({
+            type: "script_variables_param", parent_id: id, fields: { TEXT: name }, is_output: true,
+          });
+          this.connectInput(id, param, `PARAMS${index}`, "value");
+        });
+        if (last) this.connectNext(last, id);
+        first ??= id;
+        last = id;
+      }
+      if (stack) {
+        const [body] = stack;
+        delete this.connections[defId][body];
+        this.blocks[body].parent_id = last;
+        this.connectNext(last, body);
+      }
+      this.connectInput(defId, first, "STACK", "statement");
+    }
+    this.procedures.push({ ...procedure,
+      workspaceData: { blocks: this.blocks, connections: this.connections, comments: {} } });
   }
 
   // Array/string methods without a Kitten N block are built from loops in
