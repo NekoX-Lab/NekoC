@@ -111,6 +111,12 @@ TS 语法树
 3. **单次使用的临时变量前推**（MIR，`src/mir/forward.rs`）：只赋值一次、只在下一句输入里读一次、值无副作用的临时变量，把值直接放到读的位置。条件很严，测试语料里 31 个单次使用的临时变量命中 9 个；典型循环约快 7%。
 4. **`for…of` 固定长度快路径**（前端，`ts/control-flow.mjs`）：在确认循环期间列表长度不变（数组/字符串字面量、未逃逸且循环体未改长度的私有局部数组，或单脚本无并发且循环体无改长度操作/未知函数调用的共享列表或过程参数）时，不再用每轮重读 `list_length` 和写计数器的 `repeat_forever_until`。非重入、非并发场景用外层 `list_length > 0` 守卫的 `traverse_number`（1 到长度，以 `traverse_number_param` 当索引）；可能并发或递归的场景改用 `repeat_n_times`（避免官方 `runtime_data.arbitrary_data` 按积木 id 全局共享串值）。块级只读循环变量未读时省略 `list_item`，在元素不变且不在内层循环里只读一次时直接嵌入 `list_item`，多次读或元素可能被原地修改（如 `reverse`）时保留变量（非递归函数内自动落入脚本变量）。官方运行时 2 万次迭代交替测 7 轮中位数：`forOfOld` 143.1 ms → `forOfNew` 98.4 ms（约快 31%）。
 5. **计数 `for` 循环非常量边界快路径**（前端，`ts/control-flow.mjs`）：复用 `for…of` 的并发与循环体副作用分析，将快路径扩展到 `for (let i = a; i < n; i++)`、`for (let i = a; i < xs.length; i++)`、倒数及正整数常量步长循环。适用条件：Kitten N 目标、`let`/`const` 块级声明、正整数常量步长、循环体不写循环变量、起点可证明为整数（整数常量、`.length`、`Math.floor`/`ceil`/`round`/`trunc`、位运算、外层范围变量或不可变整数变量）且终点表达式在循环期间不变（终点变量与列表长度不被循环体、别名、未知函数调用或并发脚本修改）。非整数终点配合严格不等号按 `Math.ceil(to) - 1` / `Math.floor(to) + 1` 换算并由外层 `controls_if` 守卫 0 次迭代与 `NaN`。非并发/非递归场景用 `traverse_number`，可能并发或递归场景改用 `repeat_n_times` + `__for_local_` 局部计数器（自动落入脚本变量/帧槽）。不满足条件时保守回退到 `repeat_forever_until`。官方运行时 2 万次迭代交替测 7 轮中位数：`forCountedOld` 91.0 ms → `forCountedNew` 33.6 ms（耗时下降 63%）。
+6. **按官方代价调整内联策略与数组辅助函数脚本变量**（前端，`ts/compile-ts.mjs`）：
+   - 实测结论：单次读纯表达式直接内联已最优（`inlineExpr1` 29.7 ms vs `procParam1` 36.6 ms vs `procScript1` 47.5 ms），廉价实参多次读亦然（36.9 ms vs 43.5 ms）；但四类场景旧策略明显偏慢：
+     1. 带参数且含局部变量的语句函数（`simpleStatement`）内联时会生成 `kn-proc-choice-*` 过程，导致过程内局部变量无法被 MIR 提升为脚本变量而落成全局变量；改为直接编成 `scriptLocals` 过程（排除 `setPenColor` 字段包装、递归与事件捕获）。`inlineStmtLocal2` 208.0 ms → 141.3 ms（-32%）。
+     2. 无局部变量、所有非常量实参均无副作用/无列表读取且在函数体内不被改写、形参只读一次且不在循环/回调内的语句函数，跳过（函数体含调用或循环时，循环每轮让出、调用可能改写全局变量，实参里的全局变量不直接代入） `evaluatedStatement` 直接代入实参。`inlineStmtParam1` 116.5 ms → 106.8 ms（-8.3%）。
+     3. 表达式函数多次读参数且实参含列表读取（`list_item` / `list_length`）时，改为经 `evaluatedValue` 冻结一次实参，避免重复读列表。`inlineExprMultiList` 151.4 ms → 82.7 ms（-45%）。
+     4. 非递归且不捕获事件帧的数组/字符串辅助函数（`__arr_*`、`__str_*`、`__map*`、`__filter*`、`__forEach*`、`__reduce*`、`__find*`、`__some*`、`__every*`）以及未被嵌套回调捕获、非递归的 `__cb*` 回调，启用 `scriptLocals` 替代列表帧；经回调递归或被嵌套回调捕获外层局部时仍保守保留帧列表。`arrayIncludes` 484.5 ms → 152.2 ms（-69%），`arrayMap` 184.1 ms → 70.5 ms（-62%），`arrayReduce` 186.3 ms → 63.3 ms（-66%）。
 
 实测结论：
 

@@ -36,6 +36,11 @@ const forOfLen = Math.min(N, 1000);
 const forOfReps = Math.max(1, Math.floor(N / forOfLen));
 const forOfSum = forOfReps * forOfLen * (forOfLen - 1) / 2;
 const forOfBody = `warp(() => { for (let k = 0; k < ${forOfLen}; k++) { a.push(k); } let s = 0; for (let r = 0; r < ${forOfReps}; r++) { for (const x of a) { s += x; } } total = s; });`;
+const inlineN = Math.min(N, 10000);
+const inlineLoop = body => `warp(() => { for (let i = 0; i < ${inlineN}; i++) { ${body} } });`;
+const inlineSum2i1 = inlineN * (inlineN - 1) + inlineN;
+const inlineSum4i = inlineN * (inlineN - 1) * 2;
+const inlineSum2i = inlineN * (inlineN - 1);
 const forCountedSum = N * (N - 1) / 2;
 const forCountedBody = `warp(() => { let s = 0; for (let i = 0; i < limit; i++) { s += i; } total = s; });`;
 // script: 把全局变量 LOCAL_y 改写成脚本变量 y（TS 前端只有读脚本变量的接口）。
@@ -61,6 +66,16 @@ export const CASES = {
   // for...of 旧编法（并发事件迫使全局数组回退到 repeat_forever_until，不触发该事件，循环体内无额外语句）与新编法（traverse_number + 嵌入 list_item）对照。
   forOfOld: { globals: ["a: number[] = []"], functions: 'onMessage("__forof_unused", () => {});', body: forOfBody, total: forOfSum },
   forOfNew: { globals: ["a: number[] = []"], body: forOfBody, total: forOfSum },
+  // 内联策略对照：表达式函数（单次读 vs 列表实参多次读）、语句函数（带局部变量 vs 单次纯参数）、数组辅助函数。
+  inlineExpr1: { functions: "function f(x: number): number { return x * 2 + 1; }", body: `let s = 0; ${inlineLoop("s += f(i);")} total = s;`, total: inlineSum2i1 },
+  procParam1: { functions: "function f(x: number): number { if (x < 0) { return 0; } return x * 2 + 1; }", body: `let s = 0; ${inlineLoop("s += f(i);")} total = s;`, total: inlineSum2i1 },
+  procScript1: { functions: "function f(x: number): number { const t = x * 2 + 1; if (t < 0) { return 0; } return t; }", body: `let s = 0; ${inlineLoop("s += f(i);")} total = s;`, total: inlineSum2i1 },
+  inlineExprMultiList: { globals: ["a: number[] = [1, 3, 5, 7]"], functions: "function f(x: number): number { return x * x + x; }", body: `let s = 0; ${inlineLoop("s += f(a[1]);")} total = s;`, total: inlineN * 12 },
+  inlineStmtLocal2: { globals: ["acc = 0"], functions: "function add(x: number) { const t = x * 2; acc += t + t; }", body: `${inlineLoop("add(i);")} total = acc;`, total: inlineSum4i },
+  inlineStmtParam1: { globals: ["acc = 0"], functions: "function add(x: number) { acc += x * 2; }", body: `${inlineLoop("add(i);")} total = acc;`, total: inlineSum2i },
+  arrayIncludes: { globals: ["a: number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"], body: `let s = 0; warp(() => { for (let i = 0; i < 1000; i++) { if (a.includes(9)) { s += 1; } } }); total = s;`, total: 1000 },
+  arrayMap: { globals: ["a: number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"], body: `let s = 0; warp(() => { for (let i = 0; i < 500; i++) { const b = a.map(x => x * 2); s += b.length; } }); total = s;`, total: 5000 },
+  arrayReduce: { globals: ["a: number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"], body: `let s = 0; warp(() => { for (let i = 0; i < 500; i++) { s += a.reduce((acc, x) => acc + x, 0); } }); total = s;`, total: 500 * 55 },
   // 计数 for 循环（变量边界 limit）：旧编法（并发事件迫使全局 limit 回退到 repeat_forever_until，循环体内无额外语句）与新编法（traverse_number）对照。
   forCountedOld: { globals: [`limit = ${N}`], functions: 'onMessage("__for_unused", () => {});', body: forCountedBody, total: forCountedSum },
   forCountedNew: { globals: [`limit = ${N}`], body: forCountedBody, total: forCountedSum },
