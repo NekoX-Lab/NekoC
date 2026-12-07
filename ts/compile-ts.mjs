@@ -1395,6 +1395,34 @@ class WorkspaceCompiler {
       }
       return false;
     };
+    // 判断能否用脚本变量时要保守：回调（例如 repeatTimes 的箭头函数）里的调用也算，
+    // 否则经回调的递归会被漏掉，递归调用会清掉外层调用的脚本变量。
+    const deepCalls = new Map();
+    for (const [name, fn] of this.inlineFunctions) {
+      const called = new Set();
+      const walk = node => {
+        const helper = this.helperCalls.get(node);
+        if (helper) called.add(helper.name);
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && this.inlineFunctions.has(node.expression.text)) {
+          called.add(node.expression.text);
+        }
+        ts.forEachChild(node, walk);
+      };
+      walk(fn.body);
+      deepCalls.set(name, called);
+    }
+    const reachesDeep = (from, target) => {
+      const seen = new Set();
+      const stack = [...deepCalls.get(from)];
+      while (stack.length) {
+        const next = stack.pop();
+        if (next === target) return true;
+        if (seen.has(next)) continue;
+        seen.add(next);
+        stack.push(...(deepCalls.get(next) ?? []));
+      }
+      return false;
+    };
     const generated = fn => Number(functionSourceFile(fn).fileName.startsWith("__nekoc_"));
     const functions = [...this.inlineFunctions].sort(([, a], [, b]) => generated(a) - generated(b));
     for (const [name, fn] of functions) {
@@ -1443,7 +1471,7 @@ class WorkspaceCompiler {
       // 不递归的函数在同一时刻只有一个调用在执行，局部变量可以放在官方脚本变量里
       // （按解释器隔离、读写不发事件），不必每次调用都新建帧列表。
       fn.scriptLocals = this.target.name !== "kitten4" && !fn.event && !fn.capturedEvents?.size
-        && !fn.classGenerated && !arrayHelper && !this.objectSlots.size && !reaches(name, name);
+        && !fn.classGenerated && !arrayHelper && !this.objectSlots.size && !reachesDeep(name, name);
     }
     // 函数名被当作值使用（而不是直接调用）时，无法确定调用关系，保守地保留帧列表。
     const sources = new Set([...this.inlineFunctions.values()].map(fn => functionSourceFile(fn)));

@@ -49,6 +49,14 @@ onStart(() => { r = fib(10); });`);
   assert.ok(report.procedures.some(p => p.name.startsWith("fib") && p.params.some(q => q.name === "__nekocFrame")));
 });
 
+test("经回调递归的函数也算递归，仍然用列表帧", () => {
+  const report = compile(`let r = 0;
+function f(n: number): number { if (n === 0) return 0; let total = 0;
+  repeatTimes(1, () => { const saved = n; const child = f(n - 1); total = saved + child; }); return total; }
+onStart(() => { r = f(4); });`);
+  assert.ok(report.procedures.some(p => p.name.startsWith("f") && p.params.some(q => q.name === "__nekocFrame")));
+});
+
 test("超过 20 个局部变量时拆成多个声明块并串起来", () => {
   const decls = Array.from({ length: 25 }, (_, i) => `const v${i} = x + ${i};`).join(" ");
   const sum = Array.from({ length: 25 }, (_, i) => `v${i}`).join(" + ");
