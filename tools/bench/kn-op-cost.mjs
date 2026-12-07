@@ -41,6 +41,8 @@ const inlineLoop = body => `warp(() => { for (let i = 0; i < ${inlineN}; i++) { 
 const inlineSum2i1 = inlineN * (inlineN - 1) + inlineN;
 const inlineSum4i = inlineN * (inlineN - 1) * 2;
 const inlineSum2i = inlineN * (inlineN - 1);
+const forCountedSum = N * (N - 1) / 2;
+const forCountedBody = `warp(() => { let s = 0; for (let i = 0; i < limit; i++) { s += i; } total = s; });`;
 // script: 把全局变量 LOCAL_y 改写成脚本变量 y（TS 前端只有读脚本变量的接口）。
 export const CASES = {
   empty: { body: loop("if (i < 0) { total = 1; }"), total: 0 },
@@ -74,6 +76,9 @@ export const CASES = {
   arrayIncludes: { globals: ["a: number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"], body: `let s = 0; warp(() => { for (let i = 0; i < 1000; i++) { if (a.includes(9)) { s += 1; } } }); total = s;`, total: 1000 },
   arrayMap: { globals: ["a: number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"], body: `let s = 0; warp(() => { for (let i = 0; i < 500; i++) { const b = a.map(x => x * 2); s += b.length; } }); total = s;`, total: 5000 },
   arrayReduce: { globals: ["a: number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"], body: `let s = 0; warp(() => { for (let i = 0; i < 500; i++) { s += a.reduce((acc, x) => acc + x, 0); } }); total = s;`, total: 500 * 55 },
+  // 计数 for 循环（变量边界 limit）：旧编法（并发事件迫使全局 limit 回退到 repeat_forever_until，循环体内无额外语句）与新编法（traverse_number）对照。
+  forCountedOld: { globals: [`limit = ${N}`], functions: 'onMessage("__for_unused", () => {});', body: forCountedBody, total: forCountedSum },
+  forCountedNew: { globals: [`limit = ${N}`], body: forCountedBody, total: forCountedSum },
 };
 
 function source(spec) {
