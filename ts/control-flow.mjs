@@ -397,6 +397,23 @@ function analyzeProgramConcurrency(c) {
     ts.forEachChild(node, visit);
   };
   for (const root of allProgramAsts(c)) visit(root);
+  // 顶层的可执行语句会编成一个隐式开始脚本，与 onStart 同时运行，也要算作一个脚本。
+  // screen 回调里只能写 sprite，已由 spriteCount 按并发处理。
+  for (const statement of c.sourceFile?.statements ?? []) {
+    if (ts.isFunctionDeclaration(statement) || ts.isInterfaceDeclaration(statement)
+      || ts.isTypeAliasDeclaration(statement) || ts.isImportDeclaration(statement)
+      || ts.isExportDeclaration(statement) || ts.isEmptyStatement(statement)
+      || (ts.isVariableStatement(statement) && statement.declarationList.declarations.every(d => !d.initializer
+        || ts.isLiteralExpression(unwrapExpr(d.initializer)) || ts.isArrayLiteralExpression(unwrapExpr(d.initializer))
+        || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(unwrapExpr(d.initializer).kind)
+        || ts.isPrefixUnaryExpression(unwrapExpr(d.initializer))))) continue;
+    if (ts.isExpressionStatement(statement) && ts.isCallExpression(unwrapExpr(statement.expression))) {
+      const path = calleePath(unwrapExpr(statement.expression).expression);
+      if (path && (EVENT_HATS.has(path) || path === "sprite" || path === "screen")) continue;
+    }
+    eventCount++;
+    break;
+  }
   const result = {
     hasClones,
     hasConcurrentScripts: reentrant || hasClones || spriteCount > 0 || eventCount > 1,

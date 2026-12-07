@@ -169,6 +169,7 @@ test("循环体内修改列表长度、别名修改、函数调用或并发修�
     ["全局数组内有函数调用", `let total = 0; const a: number[] = [1, 2]; function touch() { if (a.length < 3) a.push(3); } onStart(() => { for (const x of a) { touch(); total += x; } });`],
     ["全局数组存在并发脚本 onKey", `let total = 0; const a: number[] = [1, 2, 3]; onStart(() => { for (const x of a) { total += x; } }); onKey("a", () => { a.push(4); });`],
     ["全局数组存在两个 onStart", `let total = 0; const a: number[] = [1, 2, 3]; onStart(() => { for (const x of a) { total += x; } }); onStart(() => { a.push(4); });`],
+    ["顶层语句与 onStart 并发", `let total = 0; const a: number[] = [1, 2, 3]; onStart(() => { a.push(4); }); for (const x of a) { total += x; }`],
     ["self.list 内 append", `let total = 0; onStart(() => { for (const x of self.list("L")) { if (total < 1) self.list("L").append(1); total += x as number; } });`],
     ["self.list 存在并发脚本", `let total = 0; onStart(() => { for (const x of self.list("L")) { total += x as number; } }); onMessage("m", () => { appendList("L", 1); });`],
   ];
