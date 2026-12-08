@@ -229,3 +229,164 @@ onStart(() => {
   nestedCapture: 660,
   recCallback: 4,
 });
+
+// 规则 5：去掉琐碎的 kn-proc-choice-* 包装过程（纯只读内联、廉价比较与判空、以及必须保留包装的反例）
+test("纯只读内联包装与廉价比较直接内联，不生成 kn-proc-choice-*", () => {
+  // 正例 1：getVar / listItem / floor 包装在单次读纯实参下直接展开
+  const readOnly = compile(`
+function v(name: string): number { return getVar(name) as number; }
+function item(name: string, index: number): number { return listItem(name, "any", index) as number; }
+function fl(x: number): number { return floor(x) as number; }
+setVar("base", 1);
+setVar("out", 0);
+onStart(() => {
+  appendList("w", 10);
+  appendList("w", 20);
+  setVar("out", item("w", v("base") + 1) + fl(v("base") / 2));
+});`);
+  assert.equal(readOnly.procedures.filter(p => p.id.startsWith("kn-proc-choice-")).length, 0);
+
+  // 正例 2：多参函数仅需冻结昂贵多读参数，其余廉价参数不重复生成 kn-proc-choice
+  const partial = compile(`
+const a: number[] = [2, 4, 6];
+let k = 3;
+function mix(x: number, y: number): number { return x * x + y; }
+onStart(() => {
+  setVar("out", mix(a[1], k));
+});`);
+  assert.equal(partial.procedures.filter(p => p.id.startsWith("kn-proc-choice-")).length, 1);
+
+  // 正例 3：同类型纯数值（含可证明非 NaN 如 .length/按位）与同类型纯文本 === / !== 直接内联
+  const cmpInline = compile(`
+let x = 1; let y = 2;
+let s1 = "a"; let s2 = "b";
+let any1: any = 1; let any2: any = "1";
+const arr: number[] = [1, 2];
+let hit = 0;
+onStart(() => {
+  if (x === arr.length) hit += 1;
+  if (s1 !== s2) hit += 1;
+  if (x === y) hit += 1;
+  if (any1 === any2) hit += 1;
+});`);
+  assert.equal(cmpInline.procedures.filter(p => p.id.startsWith("kn-proc-choice-")).length, 0);
+
+  // 正例 4：可证明非 NaN 的数值比较直接降为 logic_compare(EQ/NEQ)
+  const nonNan = compile(`
+const arr: number[] = [1, 2];
+let x = 2; let out = 0;
+onStart(() => {
+  if (x === arr.length) out = 1;
+});`);
+  assert.equal(nonNan.procedures.length, 0);
+  const eqBlock = blocksOf(nonNan.workspaceData).find(b => b.type === "logic_compare");
+  assert.equal(eqBlock?.fields?.OP, "EQ");
+});
+
+test("反例：昂贵多读、副作用、对象/列表比较及局部变量捕获必须保留 kn-proc-choice-* 与积木约束", () => {
+  // 反例 1：obj.prop / arr[i] / arr.length 在形参多读时不得复制展开
+  const objProp = compile(`
+const obj = { v: 7 };
+function sq(x: number): number { return x * x; }
+let out = 0;
+onStart(() => { out = sq(obj.v); });`);
+  assert.ok(objProp.procedures.some(p => p.id.startsWith("kn-proc-choice-")));
+
+  // 反例 2：含 list_item 的数值 === 不可复制 list_item，必须保留 evaluatedChoice
+  const listEq = compile(`
+const arr: number[] = [1, 2];
+let x = 2; let out = 0;
+onStart(() => { if (arr[0] === x) out = 1; });`);
+  assert.ok(listEq.procedures.some(p => p.id.startsWith("kn-proc-choice-")));
+
+  // 反例 3：非已知非 NaN 的数值 x === y 不可降成 logic_compare(EQ)（否则 NaN === NaN 为 true）
+  const nanEq = compile(`
+let x = 0 / 0; let y = 0 / 0; let out = 0;
+onStart(() => { if (x === y) out = 1; });`);
+  assert.equal(nanEq.procedures.length, 0);
+  const ifBlock = blocksOf(nanEq.workspaceData).find(b => b.type === "controls_if");
+  const condBlock = blocksOf(nanEq.workspaceData).find(b => b.parent_id === ifBlock.id && b.type === "logic_operation");
+  assert.equal(condBlock?.fields?.type, "and");
+  assert.ok(blocksOf(nanEq.workspaceData).some(b => b.parent_id === condBlock.id && b.type === "logic_compare" && b.fields?.OP === "LTE"));
+  assert.ok(blocksOf(nanEq.workspaceData).some(b => b.parent_id === condBlock.id && b.type === "logic_compare" && b.fields?.OP === "GTE"));
+
+  // 反例 4：实参有副作用或函数体含 Math.random() 时必须保留 kn-proc-choice-*
+  const sideEffect = compile(`
+let trace = "";
+function bump(tag: string, val: number): number { trace += tag; return val; }
+function addPair(a: number, b: number): number { return b + a; }
+let out = 0;
+onStart(() => { out = addPair(bump("L", 2), bump("R", 5)); });`);
+  assert.ok(sideEffect.procedures.some(p => p.id.startsWith("kn-proc-choice-")));
+
+  const randBody = compile(`
+function jitter(x: number): number { return x + Math.random(); }
+let k = 1; let out = 0;
+onStart(() => { out = jitter(k); });`);
+  assert.ok(randBody.procedures.some(p => p.id.startsWith("kn-proc-choice-")));
+
+  // 反例 5：所有生成的 choice 过程都遵守 CLAUDE.md 参数积木 id 与 mutation id 约定
+  for (const proc of [...objProp.procedures, ...listEq.procedures, ...sideEffect.procedures, ...randBody.procedures]) {
+    for (const param of proc.params.filter(p => p.type === "String")) {
+      assert.equal(proc.workspaceData.blocks[param.id]?.type, "procedures_2_stable_parameter");
+    }
+    for (const block of blocksOf(proc.workspaceData).filter(b => b.type === "procedures_2_parameter")) {
+      assert.ok(proc.params.some(p => block.mutation.includes(`id="${p.id}"`)));
+    }
+  }
+});
+
+vmTest("去掉琐碎 choice 包装后，NaN/混型比较、副作用求值顺序与只读包装语义与 JS 一致", `
+function v(name: string): number { return getVar(name) as number; }
+function item(name: string, index: number): number { return listItem(name, "any", index) as number; }
+let nanNumEq = 0;
+let nanAnyEq = 0;
+let strNumEq = 0;
+let lenEq = 0;
+let listItemVal = 0;
+let sideOrder = "";
+let sideSum = 0;
+let captureOut = 0;
+
+function bump(tag: string, val: number): number {
+  sideOrder += tag;
+  return val;
+}
+function addPair(a: number, b: number): number { return b + a; }
+function withLocal(x: number): number {
+  const y = 10;
+  return v("captureOut") + x + y;
+}
+
+setVar("idx", 1);
+
+onStart(() => {
+  appendList("nums", 10);
+  appendList("nums", 20);
+  appendList("nums", 30);
+  const n1 = 0 / 0;
+  const n2 = 0 / 0;
+  nanNumEq = (n1 === n2) ? 1 : 0; // 必须为 0
+  const a1: any = 0 / 0;
+  const a2: any = 0 / 0;
+  nanAnyEq = (a1 === a2) ? 1 : 0; // 必须为 0
+  const s: any = "0";
+  const z: any = 0;
+  strNumEq = (s === z) ? 1 : 0; // 必须为 0
+  const arr: number[] = [4, 5, 6];
+  lenEq = (3 === arr.length && "abc".length === 3) ? 1 : 0; // 1
+  listItemVal = item("nums", v("idx") + 1); // 20
+  sideSum = addPair(bump("L", 2), bump("R", 5)); // sideOrder = "LR", sideSum = 7
+  const y = 7;
+  captureOut = withLocal(y); // 0 + 7 + 10 = 17
+});
+`, {
+  nanNumEq: 0,
+  nanAnyEq: 0,
+  strNumEq: 0,
+  lenEq: 1,
+  listItemVal: 20,
+  sideOrder: "LR",
+  sideSum: 7,
+  captureOut: 17,
+});
