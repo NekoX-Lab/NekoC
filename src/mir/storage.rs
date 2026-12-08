@@ -624,6 +624,43 @@ struct PromotionPlan {
     rewrite_roots: Vec<(usize, String)>,
 }
 
+pub(super) struct ExclusiveProcMap {
+    pub(super) exclusive: ExclusiveProcs,
+    pub(super) procs_by_script: BTreeMap<(usize, String), BTreeSet<String>>,
+    pub(super) proc_to_owner: HashMap<(usize, String), (usize, String)>,
+}
+
+pub(super) fn collect_exclusive_procs(workspaces: &[Workspace]) -> ExclusiveProcMap {
+    let has_mirror = has_mirror_block(workspaces);
+    let exclusive = ExclusiveProcs::build(workspaces);
+    let mut procs_by_script: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();
+    let mut proc_to_owner: HashMap<(usize, String), (usize, String)> = HashMap::new();
+
+    for (ws_idx, ws) in workspaces.iter().enumerate() {
+        if ws.procedure || (has_mirror && ws.sprite) {
+            continue;
+        }
+        for root in ws.graph.roots() {
+            if body_of(&ws.graph, &root).is_some() && is_non_concurrent_hat(ws.graph.kind(&root)) {
+                let script = (ws_idx, root);
+                let p_set = exclusive.exclusive_procs_for(&script);
+                if !p_set.is_empty() {
+                    for p in &p_set {
+                        proc_to_owner.insert(exclusive.valid_procs[p].clone(), script.clone());
+                    }
+                    procs_by_script.insert(script, p_set);
+                }
+            }
+        }
+    }
+
+    ExclusiveProcMap {
+        exclusive,
+        procs_by_script,
+        proc_to_owner,
+    }
+}
+
 fn promotable_by_root(initial: &BTreeSet<String>, workspaces: &[Workspace]) -> Vec<PromotionPlan> {
     // 每个变量名出现在哪些 (工作区, 根) 里；被非读写、tell 体或不可达积木引用的直接排除。
     let mut owners: BTreeMap<String, BTreeSet<(usize, String)>> = BTreeMap::new();
@@ -671,28 +708,11 @@ fn promotable_by_root(initial: &BTreeSet<String>, workspaces: &[Workspace]) -> V
         }
     }
 
-    let has_mirror = has_mirror_block(workspaces);
-    let exclusive = ExclusiveProcs::build(workspaces);
-    let mut procs_by_script: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();
-    let mut proc_to_owner: HashMap<(usize, String), (usize, String)> = HashMap::new();
-
-    for (ws_idx, ws) in workspaces.iter().enumerate() {
-        if ws.procedure || (has_mirror && ws.sprite) {
-            continue;
-        }
-        for root in ws.graph.roots() {
-            if body_of(&ws.graph, &root).is_some() && is_non_concurrent_hat(ws.graph.kind(&root)) {
-                let script = (ws_idx, root);
-                let p_set = exclusive.exclusive_procs_for(&script);
-                if !p_set.is_empty() {
-                    for p in &p_set {
-                        proc_to_owner.insert(exclusive.valid_procs[p].clone(), script.clone());
-                    }
-                    procs_by_script.insert(script, p_set);
-                }
-            }
-        }
-    }
+    let ExclusiveProcMap {
+        exclusive,
+        procs_by_script,
+        proc_to_owner,
+    } = collect_exclusive_procs(workspaces);
 
     // 按脚本分组候选变量：单脚本直推，或单非并发脚本 + 其独占非递归过程。
     let mut single_by_root: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();

@@ -322,7 +322,7 @@
 | 191 | `self_ask` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4592` | T10, T13, T53 | 有路径；完整语义未验证 |
 | 192 | `self_bounce_off_edge` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4431` | T10, T53, T54 | 有路径；完整语义未验证 |
 | 193 | `self_broadcast` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4913` | T10, T22, T41, T53, T66 | 有路径；完整语义未验证 |
-| 194 | `self_broadcast_and_wait` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4913` | T10, T13, T53 | 有路径；完整语义未验证 |
+| 194 | `self_broadcast_and_wait` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4913` | T10, T13, T52, T53 | 有路径；完整语义未验证 |
 | 195 | `self_broadcast_with_param` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:4913` | T10, T53 | 有路径；完整语义未验证 |
 | 196 | `self_change_coordinate_x` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4167` | T10, T53 | 有路径；完整语义未验证 |
 | 197 | `self_change_coordinate_y` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4167` | T53 | 有路径；完整语义未验证 |
