@@ -424,13 +424,60 @@ mod storage {
         );
         assert_eq!(storage::promote_temporaries(&mut r), 0);
 
-        // 自制积木里也引用了它。
+        // 自制积木未被当前脚本独占调用时也引用了它。
         let mut r = written_then_read(X);
         r["procedures"] = json!([{"workspaceData": {
             "blocks": {"def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "is_output": false},
                        "g": {"id": "g", "type": "variables_set", "parent_id": "def", "fields": {"variable": X}, "is_output": false}},
             "connections": {"def": {"g": statement("STACK")}}}}]);
         assert_eq!(storage::promote_temporaries(&mut r), 0);
+    }
+
+    #[test]
+    fn local_shared_with_single_script_called_procedure_promotes_without_redeclaring() {
+        let mut r = report(
+            &["set", "call"],
+            vec![
+                var("set", "hat", "variables_set", X),
+                super::num("one", "set", "1"),
+                block(
+                    "call",
+                    "set",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p1"}),
+                    false,
+                ),
+            ],
+            edges(&[("set", "one", input("value"))]),
+        );
+        r["procedures"] = json!([{
+            "id": "p1",
+            "name": "p1",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p1"}, "is_output": false},
+                    "p_use": {"id": "p_use", "type": "variables_set", "parent_id": "def", "fields": {"variable": "total"}, "is_output": false},
+                    "p_get": {"id": "p_get", "type": "variables_get", "parent_id": "p_use", "fields": {"variable": X}, "is_output": true}
+                },
+                "connections": {
+                    "def": {"p_use": statement("STACK")},
+                    "p_use": {"p_get": input("value")}
+                }
+            }
+        }]);
+        assert_eq!(storage::promote_temporaries(&mut r), 1);
+
+        let g = graph(&r);
+        let decl = g.next("hat").unwrap();
+        assert_eq!(g.kind(decl), "script_variables");
+        assert_eq!(g.field(g.input(decl, "PARAMS0").unwrap(), "TEXT"), X);
+        assert_eq!(g.next(decl), Some("set"));
+        assert_eq!(g.field("set", "variable"), storage::descriptor(X));
+
+        let pg = Graph::lift(&r["procedures"][0]["workspaceData"]).unwrap();
+        assert_eq!(pg.statement("def", "STACK"), Some("p_use"));
+        assert_eq!(pg.kind("p_get"), "script_variables_value");
+        assert_eq!(pg.field("p_get", "TEXT"), X);
     }
 
     #[test]
@@ -2141,6 +2188,348 @@ mod sink {
             edges(&[("s1", "n1", input("value"))]),
         );
         assert_eq!(sink::sink_globals(&mut single_write), 0);
+    }
+
+    #[test]
+    fn sinks_single_script_called_procedures_and_frontend_globals_without_inner_call_flush() {
+        // S: warp { repeat(5) { call p1(); } }
+        // p1: __flow_1 += 1; g = call p2();
+        // p2: return __flow_1 + 1;
+        let mut r = report(
+            "on_running_group_activated",
+            &["w"],
+            vec![
+                block("w", "hat", "warp", json!({}), false),
+                block("lp", "w", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                block(
+                    "call1",
+                    "lp",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p1"}),
+                    false,
+                ),
+            ],
+            edges(&[
+                ("w", "lp", statement("DO")),
+                ("lp", "times", input("times")),
+                ("lp", "call1", statement("DO")),
+            ]),
+        );
+        r["initialValues"] = json!({"g": 0, "__flow_1": 0});
+        r["procedures"] = json!([
+            {
+                "id": "p1",
+                "name": "p1",
+                "workspaceData": {
+                    "blocks": {
+                        "def1": {"id": "def1", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p1"}, "is_output": false},
+                        "p1_inc": {"id": "p1_inc", "type": "change_variables", "parent_id": "def1", "fields": {"variable": "__flow_1", "increase": "increase"}, "is_output": false},
+                        "p1_one": {"id": "p1_one", "type": "math_number", "parent_id": "p1_inc", "fields": {"NUM": "1"}, "is_output": true},
+                        "p1_set": {"id": "p1_set", "type": "variables_set", "parent_id": "p1_inc", "fields": {"variable": "g"}, "is_output": false},
+                        "call2": {"id": "call2", "type": "procedures_2_callreturn", "parent_id": "p1_set", "fields": {"NAME": "p2"}, "is_output": true}
+                    },
+                    "connections": {
+                        "def1": {"p1_inc": statement("STACK")},
+                        "p1_inc": {"p1_one": input("value"), "p1_set": {"type": "next"}},
+                        "p1_set": {"call2": input("value")}
+                    }
+                }
+            },
+            {
+                "id": "p2",
+                "name": "p2",
+                "workspaceData": {
+                    "blocks": {
+                        "def2": {"id": "def2", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p2"}, "is_output": false},
+                        "p2_ret": {"id": "p2_ret", "type": "procedures_2_return_value", "parent_id": "def2", "mutation": "<mutation xmlns=\"http://www.w3.org/1999/xhtml\" items=\"1\"></mutation>", "is_output": false},
+                        "p2_add": {"id": "p2_add", "type": "math_arithmetic", "parent_id": "p2_ret", "fields": {"type": "add"}, "is_output": true},
+                        "p2_get": {"id": "p2_get", "type": "variables_get", "parent_id": "p2_add", "fields": {"variable": "__flow_1"}, "is_output": true},
+                        "p2_one": {"id": "p2_one", "type": "math_number", "parent_id": "p2_add", "fields": {"NUM": "1"}, "is_output": true}
+                    },
+                    "connections": {
+                        "def2": {"p2_ret": statement("STACK")},
+                        "p2_ret": {"p2_add": input("VALUE")},
+                        "p2_add": {"p2_get": input("A"), "p2_one": input("B")}
+                    }
+                }
+            }
+        ]);
+
+        let optimized = optimize_report_for_kn(&r);
+        assert_eq!(optimized["optimization"]["sunk"], 2);
+        assert_eq!(optimized["optimization"]["scriptVariables"], 2);
+
+        let sg = Graph::lift(&optimized["workspaceData"]).unwrap();
+        let top = collect_chain(&sg, sg.next("hat"));
+        // 声明 -> load(__flow_1) -> load(g) -> warp
+        assert_eq!(top.len(), 4);
+        assert_eq!(sg.kind(&top[0]), "script_variables");
+        let load0_rhs = sg.input(&top[1], "value").unwrap();
+        let load1_rhs = sg.input(&top[2], "value").unwrap();
+        assert_eq!(sg.kind(load0_rhs), "variables_get");
+        assert_eq!(sg.kind(load1_rhs), "variables_get");
+        let loaded_vars = [
+            sg.field(load0_rhs, "variable"),
+            sg.field(load1_rhs, "variable"),
+        ];
+        assert_eq!(loaded_vars, ["__flow_1", "g"]);
+        assert!(storage::is_descriptor(sg.field(&top[1], "variable")));
+        assert!(storage::is_descriptor(sg.field(&top[2], "variable")));
+        assert_eq!(top[3], "w");
+
+        // warp 内循环体只有 call1，不写回；循环结束后一次性写回 __flow_1 和 g。
+        assert_eq!(collect_chain(&sg, sg.statement("lp", "DO")), vec!["call1"]);
+        let w_do = collect_chain(&sg, sg.statement("w", "DO"));
+        assert_eq!(w_do.len(), 3);
+        assert_eq!(w_do[0], "lp");
+        assert_eq!(sg.kind(&w_do[1]), "variables_set");
+        assert_eq!(sg.field(&w_do[1], "variable"), "__flow_1");
+        assert_eq!(
+            sg.kind(sg.input(&w_do[1], "value").unwrap()),
+            "script_variables_value"
+        );
+        assert_eq!(sg.kind(&w_do[2]), "variables_set");
+        assert_eq!(sg.field(&w_do[2], "variable"), "g");
+        assert_eq!(
+            sg.kind(sg.input(&w_do[2], "value").unwrap()),
+            "script_variables_value"
+        );
+
+        // 过程 p1 与 p2 内不插 script_variables，也不在内部过程调用/返回前写回。
+        let p1g = Graph::lift(&optimized["procedures"][0]["workspaceData"]).unwrap();
+        let p1_chain = collect_chain(&p1g, p1g.statement("def1", "STACK"));
+        assert_eq!(p1_chain, vec!["p1_inc", "p1_set"]);
+        assert!(storage::is_descriptor(p1g.field("p1_inc", "variable")));
+        assert!(storage::is_descriptor(p1g.field("p1_set", "variable")));
+
+        let p2g = Graph::lift(&optimized["procedures"][1]["workspaceData"]).unwrap();
+        let p2_chain = collect_chain(&p2g, p2g.statement("def2", "STACK"));
+        assert_eq!(p2_chain, vec!["p2_ret"]);
+        assert_eq!(p2g.kind("p2_get"), "script_variables_value");
+    }
+
+    #[test]
+    fn flushes_before_wait_and_non_warp_loop_end_inside_called_procedure() {
+        // S: g = 1; call p1(); g = 4;
+        // p1: g += 1; wait(1); repeat(3) { g += 2; }
+        let mut r = report(
+            "on_running_group_activated",
+            &["s1", "call", "s2"],
+            vec![
+                var("s1", "hat", "variables_set", "g"),
+                num("n1", "s1", "1"),
+                block(
+                    "call",
+                    "s1",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p1"}),
+                    false,
+                ),
+                var("s2", "call", "variables_set", "g"),
+                num("n4", "s2", "4"),
+            ],
+            edges(&[("s1", "n1", input("value")), ("s2", "n4", input("value"))]),
+        );
+        r["procedures"] = json!([{
+            "id": "p1",
+            "name": "p1",
+            "workspaceData": {
+                "blocks": {
+                    "def1": {"id": "def1", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p1"}, "is_output": false},
+                    "p_inc": {"id": "p_inc", "type": "change_variables", "parent_id": "def1", "fields": {"variable": "g", "increase": "increase"}, "is_output": false},
+                    "p_one": {"id": "p_one", "type": "math_number", "parent_id": "p_inc", "fields": {"NUM": "1"}, "is_output": true},
+                    "p_wait": {"id": "p_wait", "type": "wait", "parent_id": "p_inc", "is_output": false},
+                    "p_wt": {"id": "p_wt", "type": "math_number", "parent_id": "p_wait", "fields": {"NUM": "1"}, "is_output": true},
+                    "p_lp": {"id": "p_lp", "type": "repeat_n_times", "parent_id": "p_wait", "is_output": false},
+                    "p_times": {"id": "p_times", "type": "math_number", "parent_id": "p_lp", "fields": {"NUM": "3"}, "is_output": true},
+                    "p_lp_inc": {"id": "p_lp_inc", "type": "change_variables", "parent_id": "p_lp", "fields": {"variable": "g", "increase": "increase"}, "is_output": false},
+                    "p_two": {"id": "p_two", "type": "math_number", "parent_id": "p_lp_inc", "fields": {"NUM": "2"}, "is_output": true}
+                },
+                "connections": {
+                    "def1": {"p_inc": statement("STACK")},
+                    "p_inc": {"p_one": input("value"), "p_wait": {"type": "next"}},
+                    "p_wait": {"p_wt": input("time"), "p_lp": {"type": "next"}},
+                    "p_lp": {"p_times": input("times"), "p_lp_inc": statement("DO")},
+                    "p_lp_inc": {"p_two": input("value")}
+                }
+            }
+        }]);
+
+        let optimized = optimize_report_for_kn(&r);
+        assert_eq!(optimized["optimization"]["sunk"], 1);
+        assert_eq!(optimized["optimization"]["scriptVariables"], 1);
+
+        let sg = Graph::lift(&optimized["workspaceData"]).unwrap();
+        let top = collect_chain(&sg, sg.next("hat"));
+        // 声明 -> load -> s1 -> call(不写回) -> s2 -> flush(末尾写回)
+        assert_eq!(top.len(), 6);
+        assert_eq!(sg.kind(&top[0]), "script_variables");
+        assert_eq!(sg.kind(&top[1]), "variables_set");
+        assert!(storage::is_descriptor(sg.field(&top[1], "variable")));
+        assert_eq!(top[2], "s1");
+        assert!(storage::is_descriptor(sg.field("s1", "variable")));
+        assert_eq!(top[3], "call");
+        assert_eq!(top[4], "s2");
+        assert!(storage::is_descriptor(sg.field("s2", "variable")));
+        assert_eq!(sg.kind(&top[5]), "variables_set");
+        assert_eq!(sg.field(&top[5], "variable"), "g");
+        assert_eq!(
+            sg.kind(sg.input(&top[5], "value").unwrap()),
+            "script_variables_value"
+        );
+
+        let p1g = Graph::lift(&optimized["procedures"][0]["workspaceData"]).unwrap();
+        let p1_chain = collect_chain(&p1g, p1g.statement("def1", "STACK"));
+        // p_inc -> flush(wait 前写回) -> p_wait -> p_lp (过程末尾不重复写回)
+        assert_eq!(p1_chain.len(), 4);
+        assert_eq!(p1_chain[0], "p_inc");
+        assert!(storage::is_descriptor(p1g.field("p_inc", "variable")));
+        assert_eq!(p1g.kind(&p1_chain[1]), "variables_set");
+        assert_eq!(p1g.field(&p1_chain[1], "variable"), "g");
+        assert_eq!(
+            p1g.kind(p1g.input(&p1_chain[1], "value").unwrap()),
+            "script_variables_value"
+        );
+        assert_eq!(p1_chain[2], "p_wait");
+        assert_eq!(p1_chain[3], "p_lp");
+
+        let lp_do = collect_chain(&p1g, p1g.statement("p_lp", "DO"));
+        // 非 warp 循环体末尾写回
+        assert_eq!(lp_do.len(), 2);
+        assert_eq!(lp_do[0], "p_lp_inc");
+        assert!(storage::is_descriptor(p1g.field("p_lp_inc", "variable")));
+        assert_eq!(p1g.kind(&lp_do[1]), "variables_set");
+        assert_eq!(p1g.field(&lp_do[1], "variable"), "g");
+    }
+
+    #[test]
+    fn skips_shared_recursive_and_tell_called_procedures_but_flushes_outside_calls() {
+        let make_base = || {
+            let mut r = report(
+                "on_running_group_activated",
+                &["s1", "call"],
+                vec![
+                    var("s1", "hat", "variables_set", "g"),
+                    num("n1", "s1", "1"),
+                    block(
+                        "call",
+                        "s1",
+                        "procedures_2_callnoreturn",
+                        json!({"NAME": "p1"}),
+                        false,
+                    ),
+                ],
+                edges(&[("s1", "n1", input("value"))]),
+            );
+            r["procedures"] = json!([{
+                "id": "p1",
+                "name": "p1",
+                "workspaceData": {
+                    "blocks": {
+                        "def1": {"id": "def1", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p1"}, "is_output": false},
+                        "p_set": {"id": "p_set", "type": "variables_set", "parent_id": "def1", "fields": {"variable": "g"}, "is_output": false},
+                        "p_num": {"id": "p_num", "type": "math_number", "parent_id": "p_set", "fields": {"NUM": "2"}, "is_output": true}
+                    },
+                    "connections": {
+                        "def1": {"p_set": statement("STACK")},
+                        "p_set": {"p_num": input("value")}
+                    }
+                }
+            }]);
+            r
+        };
+
+        // 1. 过程被另一个脚本调用 -> 不下沉。
+        let mut shared_proc = make_base();
+        shared_proc["resources"] = json!({
+            "sprites": [{
+                "workspaceData": {
+                    "blocks": {
+                        "h2": {"id": "h2", "type": "on_keydown", "parent_id": "", "is_output": false},
+                        "c2": {"id": "c2", "type": "procedures_2_callnoreturn", "parent_id": "h2", "fields": {"NAME": "p1"}, "is_output": false}
+                    },
+                    "connections": {"h2": {"c2": {"type": "next"}}}
+                }
+            }]
+        });
+        assert_eq!(sink::sink_globals(&mut shared_proc), 0);
+
+        // 2. 直接递归过程 -> 不下沉。
+        let mut direct_rec = make_base();
+        direct_rec["procedures"][0]["workspaceData"]["blocks"]["rec"] = json!({
+            "id": "rec", "type": "procedures_2_callnoreturn", "parent_id": "p_set", "fields": {"NAME": "p1"}, "is_output": false
+        });
+        direct_rec["procedures"][0]["workspaceData"]["connections"]["p_set"]["rec"] =
+            json!({"type": "next"});
+        assert_eq!(sink::sink_globals(&mut direct_rec), 0);
+
+        // 3. 互递归过程 (p1 -> p2 -> p1) -> 不下沉。
+        let mut mutual_rec = make_base();
+        mutual_rec["procedures"][0]["workspaceData"]["blocks"]["c12"] = json!({
+            "id": "c12", "type": "procedures_2_callnoreturn", "parent_id": "p_set", "fields": {"NAME": "p2"}, "is_output": false
+        });
+        mutual_rec["procedures"][0]["workspaceData"]["connections"]["p_set"]["c12"] =
+            json!({"type": "next"});
+        mutual_rec["procedures"].as_array_mut().unwrap().push(json!({
+            "id": "p2",
+            "name": "p2",
+            "workspaceData": {
+                "blocks": {
+                    "def2": {"id": "def2", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p2"}, "is_output": false},
+                    "c21": {"id": "c21", "type": "procedures_2_callnoreturn", "parent_id": "def2", "fields": {"NAME": "p1"}, "is_output": false}
+                },
+                "connections": {"def2": {"c21": statement("STACK")}}
+            }
+        }));
+        assert_eq!(sink::sink_globals(&mut mutual_rec), 0);
+
+        // 4. 在 tell 体内被调用的过程 -> 不下沉。
+        let mut tell_proc = make_base();
+        tell_proc["workspaceData"]["blocks"]["t"] = json!({"id": "t", "type": "tell", "parent_id": "call", "fields": {"sprite": "other"}, "is_output": false});
+        tell_proc["workspaceData"]["blocks"]["ct"] = json!({"id": "ct", "type": "procedures_2_callnoreturn", "parent_id": "t", "fields": {"NAME": "p1"}, "is_output": false});
+        tell_proc["workspaceData"]["connections"]["call"] = json!({"t": {"type": "next"}});
+        tell_proc["workspaceData"]["connections"]["t"] = json!({"ct": statement("DO")});
+        assert_eq!(sink::sink_globals(&mut tell_proc), 0);
+
+        // 5. 独占过程 p1 写 g，同时 S 还调用了不碰 g 的共享过程 p_ext：
+        //    g 仍可下沉，调用 p1 前不写回，调用 P(S) 以外的 p_ext 前仍写回。
+        let mut with_ext = make_base();
+        with_ext["workspaceData"]["blocks"]["call_ext"] = json!({
+            "id": "call_ext", "type": "procedures_2_callnoreturn", "parent_id": "call", "fields": {"NAME": "p_ext"}, "is_output": false
+        });
+        with_ext["workspaceData"]["connections"]["call"] = json!({"call_ext": {"type": "next"}});
+        with_ext["procedures"].as_array_mut().unwrap().push(json!({
+            "id": "p_ext",
+            "name": "p_ext",
+            "workspaceData": {
+                "blocks": {
+                    "def_e": {"id": "def_e", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_ext"}, "is_output": false}
+                },
+                "connections": {}
+            }
+        }));
+        with_ext["resources"] = json!({
+            "sprites": [{
+                "workspaceData": {
+                    "blocks": {
+                        "h2": {"id": "h2", "type": "on_keydown", "parent_id": "", "is_output": false},
+                        "c2": {"id": "c2", "type": "procedures_2_callnoreturn", "parent_id": "h2", "fields": {"NAME": "p_ext"}, "is_output": false}
+                    },
+                    "connections": {"h2": {"c2": {"type": "next"}}}
+                }
+            }]
+        });
+        assert_eq!(sink::sink_globals(&mut with_ext), 1);
+        let sg = Graph::lift(&with_ext["workspaceData"]).unwrap();
+        let chain = collect_chain(&sg, sg.next("hat"));
+        // load -> s1 -> call(p1, 不写回) -> flush(call_ext 前写回) -> call_ext
+        assert_eq!(chain.len(), 5);
+        assert_eq!(chain[1], "s1");
+        assert_eq!(chain[2], "call");
+        assert_eq!(sg.kind(&chain[3]), "variables_set");
+        assert_eq!(sg.field(&chain[3], "variable"), "g");
+        assert_eq!(chain[4], "call_ext");
     }
 }
 

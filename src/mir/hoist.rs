@@ -21,15 +21,14 @@
 //! 提升为脚本变量；无法提升或遇到不确定积木时保守跳过。
 use super::cse::collect_used_names;
 use super::sink::{
-    body_head, collect_sprite_workspace_indices, collect_tell_body_field, has_mirror_block,
-    is_loop, is_non_concurrent_hat, is_user_variable,
+    body_head, collect_tell_body_field, has_mirror_block, is_loop, is_non_concurrent_hat,
+    is_sinkable_var_name, is_user_variable,
 };
 use super::storage::{
-    LOCAL_PREFIXES, Workspace, body_of, collect, is_descriptor, promotable_variables, subtree,
+    Workspace, body_of, call_target, collect, is_descriptor, promotable_variables, subtree,
     write_back,
 };
 use super::{Graph, Slot};
-use crate::runtime::helpers::attr_value;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -238,34 +237,6 @@ fn is_safe_sync_expr(kind: &str) -> bool {
     )
 }
 
-fn is_frontend_global(name: &str) -> bool {
-    if matches!(name, "__nekocObjectHeap" | "__nekoc_ready" | "__discard") {
-        return true;
-    }
-    for prefix in [
-        "__flow_",
-        "__objectTarget",
-        "__tsfeatSequence",
-        "__choiceValue",
-    ] {
-        if let Some(rest) = name.strip_prefix(prefix) {
-            return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
-        }
-    }
-    name.starts_with("__nekocClass_")
-        || name.starts_with("__nekocMap_")
-        || name.starts_with("__tsfeatMethods")
-        || name.starts_with("__nekoc_local_")
-        || name.starts_with("__nekocBit_")
-}
-
-fn is_hoistable_var_name(name: &str) -> bool {
-    !name.is_empty()
-        && !is_descriptor(name)
-        && !LOCAL_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
-        && (!name.starts_with("__") || is_frontend_global(name))
-}
-
 fn static_list_name<'a>(graph: &'a Graph, id: &str) -> Option<&'a str> {
     matches!(graph.kind(id), "pure_list_get" | "list_get")
         .then(|| graph.field(id, "list"))
@@ -306,21 +277,6 @@ fn is_direct_list_input(graph: &Graph, id: &str) -> bool {
         Slot::Input(ref slot) if slot == "target_list" => pkind == "list_copy",
         _ => false,
     }
-}
-
-fn call_target<'a>(graph: &'a Graph, id: &str) -> Option<&'a str> {
-    let block = graph.block(id)?;
-    block
-        .get("mutation")
-        .and_then(Value::as_str)
-        .and_then(|m| attr_value(m, "def_id"))
-        .or_else(|| {
-            block
-                .get("fields")
-                .and_then(|f| f.get("NAME"))
-                .and_then(Value::as_str)
-        })
-        .filter(|s| !s.is_empty())
 }
 
 #[derive(Default)]
@@ -563,15 +519,12 @@ struct CandidatesByRoot {
     lists_by_root: BTreeMap<(usize, String), Vec<String>>,
 }
 
-fn analyze_candidates(report: &Value, workspaces: &[Workspace]) -> CandidatesByRoot {
+fn analyze_candidates(workspaces: &[Workspace]) -> CandidatesByRoot {
     let has_mirror = has_mirror_block(workspaces);
-    let mut sprite_workspaces = HashSet::new();
-    let mut idx = 0;
-    collect_sprite_workspace_indices(report, false, &mut idx, &mut sprite_workspaces);
 
     let mut valid_roots: BTreeSet<(usize, String)> = BTreeSet::new();
     for (index, workspace) in workspaces.iter().enumerate() {
-        if workspace.procedure || (has_mirror && sprite_workspaces.contains(&index)) {
+        if workspace.procedure || (has_mirror && workspace.sprite) {
             continue;
         }
         let graph = &workspace.graph;
@@ -678,7 +631,7 @@ fn analyze_candidates(report: &Value, workspaces: &[Workspace]) -> CandidatesByR
 
     let mut vars_by_root: BTreeMap<(usize, String), Vec<String>> = BTreeMap::new();
     for var in &all_vars {
-        if !is_hoistable_var_name(var) || pinned_vars.contains(var) {
+        if !is_sinkable_var_name(var) || pinned_vars.contains(var) {
             continue;
         }
         match var_writers.get(var) {
@@ -1259,7 +1212,7 @@ pub fn hoist_warp_reads(report: &mut Value) -> usize {
     let procs = analyze_procedures(report);
     let mut workspaces = Vec::new();
     collect(report, false, &mut workspaces);
-    let candidates = analyze_candidates(report, &workspaces);
+    let candidates = analyze_candidates(&workspaces);
 
     let mut roots: BTreeSet<(usize, String)> = BTreeSet::new();
     roots.extend(candidates.vars_by_root.keys().cloned());
