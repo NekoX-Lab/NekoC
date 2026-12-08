@@ -423,7 +423,10 @@ fn process_chain(graph: &mut Graph, first: Option<&str>, state: &mut State<'_>) 
     }
 }
 
-fn collect_used_names(initial: &BTreeSet<String>, workspaces: &[Workspace]) -> HashSet<String> {
+pub(super) fn collect_used_names(
+    initial: &BTreeSet<String>,
+    workspaces: &[Workspace],
+) -> HashSet<String> {
     let mut names: HashSet<String> = initial.iter().cloned().collect();
     for workspace in workspaces {
         for id in workspace.graph.ids() {
