@@ -21,14 +21,14 @@ fn is_write(kind: &str) -> bool {
     matches!(kind, "variables_set" | "change_variables")
 }
 
-fn is_user_variable(name: &str) -> bool {
+pub(super) fn is_user_variable(name: &str) -> bool {
     !name.is_empty()
         && !is_descriptor(name)
         && !name.starts_with("__")
         && !LOCAL_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
-fn is_loop(kind: &str) -> bool {
+pub(super) fn is_loop(kind: &str) -> bool {
     matches!(
         kind,
         "repeat_n_times"
@@ -39,7 +39,7 @@ fn is_loop(kind: &str) -> bool {
     )
 }
 
-fn is_non_concurrent_hat(kind: &str) -> bool {
+pub(super) fn is_non_concurrent_hat(kind: &str) -> bool {
     kind == "on_running_group_activated"
 }
 
@@ -209,7 +209,7 @@ fn is_flush_before_stmt(graph: &Graph, stmt: &str) -> bool {
         .any(|e| matches!(e.slot(), Slot::Input(_)) && expr_has_call_or_async(graph, &e.child))
 }
 
-fn has_mirror_block(workspaces: &[Workspace]) -> bool {
+pub(super) fn has_mirror_block(workspaces: &[Workspace]) -> bool {
     workspaces.iter().any(|w| {
         w.graph.ids().into_iter().any(|id| {
             matches!(
@@ -220,7 +220,7 @@ fn has_mirror_block(workspaces: &[Workspace]) -> bool {
     })
 }
 
-fn collect_sprite_workspace_indices(
+pub(super) fn collect_sprite_workspace_indices(
     value: &Value,
     in_sprites: bool,
     index: &mut usize,
@@ -254,7 +254,12 @@ fn collect_sprite_workspace_indices(
     }
 }
 
-fn collect_tell_body_vars(graph: &Graph, root: &str, pinned: &mut BTreeSet<String>) {
+pub(super) fn collect_tell_body_field(
+    graph: &Graph,
+    root: &str,
+    field: &str,
+    pinned: &mut BTreeSet<String>,
+) {
     let mut pending = vec![root.to_owned()];
     let mut visited = HashSet::new();
     while let Some(id) = pending.pop() {
@@ -268,7 +273,7 @@ fn collect_tell_body_vars(graph: &Graph, root: &str, pinned: &mut BTreeSet<Strin
                         if let Some(name) = graph
                             .block(&inner)
                             .and_then(|b| b.get("fields"))
-                            .and_then(|f| f.get("variable"))
+                            .and_then(|f| f.get(field))
                             .and_then(Value::as_str)
                         {
                             pinned.insert(name.to_owned());
@@ -340,7 +345,7 @@ pub fn analyze(report: &Value) -> Analysis {
         let graph = &workspace.graph;
         let mut reachable = HashSet::new();
         for root in graph.roots() {
-            collect_tell_body_vars(graph, &root, &mut pinned);
+            collect_tell_body_field(graph, &root, "variable", &mut pinned);
             for id in subtree(graph, &root) {
                 reachable.insert(id.clone());
                 let Some(fields) = graph
@@ -417,7 +422,7 @@ pub fn analyze(report: &Value) -> Analysis {
     analysis
 }
 
-fn body_head(graph: &Graph, root: &str) -> Option<String> {
+pub(super) fn body_head(graph: &Graph, root: &str) -> Option<String> {
     match body_of(graph, root)? {
         Body::Next => graph.next(root).map(str::to_owned),
         Body::Slot(slot) => graph.statement(root, &slot).map(str::to_owned),
@@ -610,15 +615,20 @@ fn rewrite_body_accesses(
     }
 }
 
-fn build_copy_stmt(graph: &mut Graph, target: &str, source: &str) -> String {
-    let set_id = graph.fresh_id("kn-sink-set-");
+pub(super) fn build_copy_stmt_with_prefix(
+    graph: &mut Graph,
+    prefix: &str,
+    target: &str,
+    source: &str,
+) -> String {
+    let set_id = graph.fresh_id(&format!("{prefix}-set-"));
     let mut set_block = Map::new();
     set_block.insert("type".into(), json!("variables_set"));
     set_block.insert("fields".into(), json!({"variable": target}));
     set_block.insert("is_output".into(), json!(false));
     graph.add_block(&set_id, set_block);
 
-    let get_id = graph.fresh_id("kn-sink-get-");
+    let get_id = graph.fresh_id(&format!("{prefix}-get-"));
     let mut get_block = Map::new();
     get_block.insert("type".into(), json!("variables_get"));
     get_block.insert("fields".into(), json!({"variable": source}));
@@ -627,6 +637,10 @@ fn build_copy_stmt(graph: &mut Graph, target: &str, source: &str) -> String {
 
     graph.connect_input(&set_id, &get_id, "value");
     set_id
+}
+
+fn build_copy_stmt(graph: &mut Graph, target: &str, source: &str) -> String {
+    build_copy_stmt_with_prefix(graph, "kn-sink", target, source)
 }
 
 fn stmt_writes_by_index(

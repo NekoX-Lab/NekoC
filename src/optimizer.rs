@@ -93,6 +93,7 @@ pub fn optimize_report_for_kn(report: &Value) -> Value {
     let dead_stores = crate::mir::constprop::eliminate_dead_stores(&mut report);
     let cse = crate::mir::cse::eliminate_common_subexpressions(&mut report);
     let sunk = crate::mir::sink::sink_globals(&mut report);
+    let hoisted = crate::mir::hoist::hoist_warp_reads(&mut report);
     let promoted = crate::mir::storage::promote_temporaries(&mut report);
     if let Some(stats) = report
         .get_mut("optimization")
@@ -106,6 +107,7 @@ pub fn optimize_report_for_kn(report: &Value) -> Value {
         stats.insert("deadStores".into(), json!(dead_stores));
         stats.insert("cse".into(), json!(cse));
         stats.insert("sunk".into(), json!(sunk));
+        stats.insert("hoisted".into(), json!(hoisted));
         stats.insert("scriptVariables".into(), json!(promoted));
     }
     report
