@@ -1,257 +1,40 @@
-//! 循环不变读外提（LICM）与 warp 区域只读外提：
+//! 循环不变读与复合纯表达式外提（LICM）与 `warp` 区域只读外提：
 //!
-//! 1. **全局变量读外提**：针对用户全局变量（非 `__` 库变量、非 `LOCAL_PREFIXES`）或
-//!    确认由 TS 前端生成的普通全局（如 `__nekocObjectHeap`、`__flow_*`、`__objectTarget*`、
-//!    `__nekocClass_*`、`__nekocMap_*` 等）。只要整份报告内所有写该变量的积木都在同一
-//!    非并发事件脚本 `S`（`on_running_group_activated`，且有 `mirror` 克隆时不处理角色脚本）
-//!    内、没有任何过程定义写它、且没有 `tell`/`show_hide_variables`/不可达/非读写引用，
-//!    则允许在 `S` 中任意不含写该变量积木、不含写它的过程调用、且无未知/扩展积木的循环 `L`
-//!    （嵌套循环取最外层满足条件的 `L`）前插入 `影子 = 全局`，并将 `L` 子树（`DO` 与条件）
-//!    内的读改读影子变量（静态读次数在每轮路径 ≥ 1 或全子树 ≥ 2）。其他脚本或过程只读
-//!    该变量不影响正确性。
-//! 2. **列表长度外提**：`list_length(列表)` 同样在满足列表无别名逃逸（所有引用都是直接列表
-//!    积木输入，不在 `tell`/`show_hide_list`/不可达/非静态引用中）、所有写列表积木都在 `S`
-//!    内且不在 `L` 子树及被调过程中、`L` 内无动态列表写且出现循环内 `list_length` 读时，
-//!    在 `L` 前插入 `影子 = list_length(列表)` 并改写 `L` 内的 `list_length`。
-//! 3. **安全 `warp` 区域外提**：未命中外层循环的安全 `warp` 区域（不含异步/让出/未知积木
-//!    或含让出的过程调用）仍可对其内部 ≥ 2 次静态读的候选变量或含内层循环的 `list_length`
-//!    在 `warp` 开头外提。
+//! 1. **过程副作用摘要穿透调用**：结合 [`super::effects::ProcAnalysis`]，循环内调用的过程
+//!    只要不写目标变量/脚本变量/列表且无未知积木，允许将不变读与复合纯表达式外提到循环前；
+//!    全局变量与列表读外提仍要求整份报告中所有写都在同一非并发脚本 `S` 内且不在循环里。
+//! 2. **复合纯表达式外提**：将外提对象从单个全局变量读与 `list_length` 扩展到包含至少一次
+//!    变量/脚本变量/参数/列表读、全子树纯且循环不变、位于循环必达路径、且满足官方代价模型
+//!    （`cost > 0.63 µs`）的最大公共纯子树（含 `math_arithmetic`、`math_function`、
+//!    `math_round`、`logic_compare`、`logic_operation`、`text_join`、`list_item` 等）。
+//!    在循环内不被写入（含被调用过程写入）的脚本变量（`hoist`/`sink` 影子、前端脚本变量、
+//!    外层 `traverse_number` 值）也作为循环不变叶子处理；外提赋值放在已外提叶子之后、循环之前。
+//!    非必达分支内的读（如 `controls_if` 分支或提前退出后的语句）不提前外提；
+//!    随机数、计时器、传感器、鼠标/键盘等读外部状态积木绝不处理。
+//! 3. **安全 `warp` 区域外提与不动点迭代**：未命中外层循环的安全 `warp` 区域（不含异步/让出/
+//!    未知积木或可能让出的过程调用）仍可对其内部循环或 `>= 2` 次必达读取外提；外提过程中
+//!    同步更新可提升脚本变量集合并迭代至不动点（上限 16 轮）。
 //!
 //! 影子变量使用 [`LOCAL_PREFIXES`] 前缀并确认可被 [`super::storage::promote_temporaries`]
 //! 提升为脚本变量；无法提升或遇到不确定积木时保守跳过。
 use super::cse::collect_used_names;
+use super::effects::{
+    ProcAnalysis, SCRIPT_VAR_READ_COST, VarRef, block_eval_cost, cse_profitable, is_control_stmt,
+    is_list_read_kind, is_pure_expr_kind, is_safe_sync_expr, is_safe_sync_stmt,
+    is_var_or_list_read_kind, is_yield_or_flow_stmt, list_write_input, node_expr_key,
+    parse_var_field, static_list_name, valid_list_read_node,
+};
 use super::sink::{
     body_head, collect_tell_body_field, has_mirror_block, is_loop, is_non_concurrent_hat,
     is_sinkable_var_name, is_user_variable,
 };
 use super::storage::{
-    Workspace, body_of, call_target, collect, is_descriptor, promotable_variables, subtree,
-    write_back,
+    Workspace, body_of, call_target, collect, collect_exclusive_procs, promotable_variables,
+    subtree, write_back,
 };
 use super::{Graph, Slot};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
-fn is_control_stmt(kind: &str) -> bool {
-    matches!(
-        kind,
-        "controls_if"
-            | "warp"
-            | "repeat_n_times"
-            | "repeat_forever"
-            | "repeat_forever_until"
-            | "controls_while"
-            | "traverse_number"
-    )
-}
-
-pub(super) fn is_safe_sync_stmt(kind: &str) -> bool {
-    matches!(
-        kind,
-        "variables_set"
-            | "change_variables"
-            | "script_variables"
-            | "list_append"
-            | "list_insert_value"
-            | "replace_list_item"
-            | "delete_list_item"
-            | "list_copy"
-            | "show_hide_list"
-            | "break"
-            | "__break__"
-            | "_break_statement"
-            | "_continue_statement"
-            | "_return_statement"
-            | "procedures_2_return_value"
-            | "self_go_forward"
-            | "self_move_to"
-            | "self_move_specify"
-            | "self_move_specify_sprite"
-            | "self_set_position_x"
-            | "self_set_position_y"
-            | "self_add_position_x"
-            | "self_add_position_y"
-            | "self_change_coordinate_x"
-            | "self_change_coordinate_y"
-            | "self_rotate"
-            | "self_point_towards"
-            | "self_face_to"
-            | "self_face_to_sprite"
-            | "self_bounce_off_edge"
-            | "face_to_body_part"
-            | "self_appear"
-            | "set_scale"
-            | "self_change_scale"
-            | "set_width_height_scale"
-            | "add_width_height_scale"
-            | "self_set_effect"
-            | "self_change_effect"
-            | "clear_all_effects"
-            | "kitten4_set_effect"
-            | "self_flip"
-            | "set_top_bottom_layer"
-            | "self_change_layer"
-            | "self_set_role_camp"
-            | "self_set_rotation_type"
-            | "clear_drawing"
-            | "self_pen_down"
-            | "self_pen_up"
-            | "self_set_pen_size"
-            | "self_change_pen_size"
-            | "self_set_pen_color"
-            | "self_set_pen_color_property"
-            | "self_change_pen_color_property"
-            | "pen_begin_path"
-            | "pen_close_path"
-            | "stamp"
-            | "image_stamp"
-            | "set_pen_layer"
-            | "set_fill_style"
-            | "self_prev_next_style"
-            | "set_sprite_style"
-            | "self_set_draggable"
-            | "self_text_effect_color"
-            | "self_text_effect_size"
-            | "self_text_effect_text"
-            | "set_timer_state"
-            | "set_screen_transition"
-            | "show_hide_timer"
-            | "show_hide_variables"
-            | "play_audio"
-            | "stop_audio"
-            | "set_volume_or_rate_2"
-            | "change_volume_or_rate_2"
-            | "close_self_dialog"
-            | "console_log"
-            | "kitten4_noop"
-    )
-}
-
-fn is_yield_or_flow_stmt(kind: &str) -> bool {
-    matches!(
-        kind,
-        "wait"
-            | "wait_until"
-            | "self_broadcast"
-            | "self_broadcast_with_param"
-            | "self_broadcast_and_wait"
-            | "self_ask"
-            | "ask_and_choose"
-            | "self_dialog"
-            | "self_dialog_wait"
-            | "create_stage_dialog"
-            | "self_glide_to"
-            | "self_glide_coordinate"
-            | "self_glide_coordinate_x"
-            | "self_glide_coordinate_y"
-            | "self_gradually_show_hide"
-            | "self_stress_animation"
-            | "self_appear_animation"
-            | "play_audio_and_wait"
-            | "play_word_audio_wait"
-            | "play_words_audio_wait"
-            | "stop"
-            | "restart"
-            | "dispose_clone"
-            | "kitten4_dispose"
-            | "switch_to_screen"
-            | "global_animation"
-    )
-}
-
-pub(super) fn is_safe_sync_expr(kind: &str) -> bool {
-    matches!(
-        kind,
-        "math_number"
-            | "math_arithmetic"
-            | "math_modulo"
-            | "math_round"
-            | "math_function"
-            | "math_trig"
-            | "math_arc_trig"
-            | "math_trig_rad"
-            | "math_number_property"
-            | "divisible_by"
-            | "random_num"
-            | "logic_compare"
-            | "logic_operation"
-            | "logic_negate"
-            | "logic_boolean"
-            | "logic_ternary"
-            | "text"
-            | "text_join"
-            | "text_length"
-            | "text_select"
-            | "text_contain"
-            | "text_split"
-            | "convert_type"
-            | "isNaN"
-            | "isFinite"
-            | "variables_get"
-            | "script_variables_value"
-            | "script_variables_param"
-            | "traverse_number_value"
-            | "traverse_number_param"
-            | "procedures_2_parameter"
-            | "procedures_2_stable_parameter"
-            | "procedures_2_actor_param"
-            | "pure_list_get"
-            | "list_get"
-            | "list_item"
-            | "list_length"
-            | "list_index_of"
-            | "list_is_exist"
-            | "temporary_list"
-            | "broadcast_input"
-            | "get_screens"
-            | "self_listen_value"
-            | "self_listen_param"
-            | "on_bump_actor_value"
-            | "received_broadcast"
-            | "check_key"
-            | "mouse_down"
-            | "get_mouse_info"
-            | "get_answer"
-            | "get_choice_and_index"
-            | "timer"
-            | "get_time"
-            | "get_stage_info"
-            | "coordinate_of_sprite"
-            | "distance_to"
-            | "get_orientation"
-            | "style_of_sprite"
-            | "appearance_of_sprite"
-            | "effect_of_sprite"
-            | "bump_into"
-            | "out_of_boundary"
-            | "bump_into_color"
-            | "bump_into_body_part"
-            | "get_clone_num"
-            | "get_current_clone_index"
-            | "get_clone_index_property"
-            | "get_appearance_of_part"
-            | "get_tilt_angle_of_face"
-            | "self_get_position_x"
-            | "self_get_position_y"
-            | "self_get_rotation"
-    )
-}
-
-fn static_list_name<'a>(graph: &'a Graph, id: &str) -> Option<&'a str> {
-    matches!(graph.kind(id), "pure_list_get" | "list_get")
-        .then(|| graph.field(id, "list"))
-        .filter(|name| !name.is_empty())
-}
-
-fn list_write_input(kind: &str) -> Option<&'static str> {
-    match kind {
-        "list_append" | "list_insert_value" | "replace_list_item" | "delete_list_item" => {
-            Some("list")
-        }
-        "list_copy" => Some("target_list"),
-        _ => None,
-    }
-}
 
 fn is_direct_list_input(graph: &Graph, id: &str) -> bool {
     let Some((parent, edge_idx)) = graph.incoming(id) else {
@@ -277,241 +60,6 @@ fn is_direct_list_input(graph: &Graph, id: &str) -> bool {
         Slot::Input(ref slot) if slot == "target_list" => pkind == "list_copy",
         _ => false,
     }
-}
-
-#[derive(Default)]
-struct ProcSummary {
-    written_vars: BTreeSet<String>,
-    written_lists: BTreeSet<String>,
-    dyn_list_write: bool,
-    has_yield: bool,
-    unsafe_effect: bool,
-}
-
-struct ProcAnalysis {
-    summaries: HashMap<String, ProcSummary>,
-}
-
-impl ProcAnalysis {
-    fn get(&self, target: &str) -> Option<&ProcSummary> {
-        self.summaries.get(target)
-    }
-}
-
-#[derive(Default)]
-struct RawProcInfo {
-    written_vars: BTreeSet<String>,
-    written_lists: BTreeSet<String>,
-    calls: BTreeSet<String>,
-    dyn_list_write: bool,
-    has_yield: bool,
-    unsafe_effect: bool,
-}
-
-fn scan_proc_expr(
-    graph: &Graph,
-    expr_id: &str,
-    visited: &mut HashSet<String>,
-    out: &mut RawProcInfo,
-) {
-    if !visited.insert(expr_id.to_owned()) || graph.block(expr_id).is_none() {
-        return;
-    }
-    let kind = graph.kind(expr_id);
-    if matches!(
-        kind,
-        "procedures_2_callreturn" | "procedures_2_callnoreturn"
-    ) {
-        match call_target(graph, expr_id) {
-            Some(target) => {
-                out.calls.insert(target.to_owned());
-            }
-            None => out.unsafe_effect = true,
-        }
-    } else if !is_safe_sync_expr(kind) {
-        out.unsafe_effect = true;
-    }
-    for edge in graph.edges(expr_id) {
-        match edge.slot() {
-            Slot::Input(_) => scan_proc_expr(graph, &edge.child, visited, out),
-            _ => out.unsafe_effect = true,
-        }
-    }
-}
-
-fn scan_proc_chain(
-    graph: &Graph,
-    first: Option<&str>,
-    stmt_guard: &mut HashSet<String>,
-    expr_guard: &mut HashSet<String>,
-    out: &mut RawProcInfo,
-) {
-    let mut current = first.map(str::to_owned);
-    while let Some(stmt) = current {
-        if !stmt_guard.insert(stmt.clone()) || graph.block(&stmt).is_none() {
-            out.unsafe_effect = true;
-            break;
-        }
-        let kind = graph.kind(&stmt);
-        let has_stmt_slot = graph
-            .edges(&stmt)
-            .iter()
-            .any(|e| matches!(e.slot(), Slot::Statement(_)));
-        if kind == "procedures_2_callnoreturn" {
-            match call_target(graph, &stmt) {
-                Some(target) => {
-                    out.calls.insert(target.to_owned());
-                }
-                None => out.unsafe_effect = true,
-            }
-            if has_stmt_slot {
-                out.unsafe_effect = true;
-            }
-        } else if has_stmt_slot {
-            if !is_control_stmt(kind) {
-                out.unsafe_effect = true;
-            }
-        } else if is_yield_or_flow_stmt(kind) {
-            out.has_yield = true;
-        } else if !is_control_stmt(kind) && !is_safe_sync_stmt(kind) {
-            out.unsafe_effect = true;
-        }
-
-        if matches!(kind, "variables_set" | "change_variables") {
-            let name = graph.field(&stmt, "variable");
-            if !name.is_empty() && !is_descriptor(name) {
-                out.written_vars.insert(name.to_owned());
-            }
-        }
-        if let Some(input_name) = list_write_input(kind) {
-            match graph
-                .input(&stmt, input_name)
-                .and_then(|id| static_list_name(graph, id))
-            {
-                Some(name) => {
-                    out.written_lists.insert(name.to_owned());
-                }
-                None => out.dyn_list_write = true,
-            }
-        }
-
-        for edge in graph.edges(&stmt) {
-            match edge.slot() {
-                Slot::Input(_) => scan_proc_expr(graph, &edge.child, expr_guard, out),
-                Slot::Statement(_) => {
-                    if !matches!(kind, "tell" | "sync_tell") {
-                        scan_proc_chain(graph, Some(&edge.child), stmt_guard, expr_guard, out);
-                    }
-                }
-                Slot::Next => {}
-                Slot::Unknown => out.unsafe_effect = true,
-            }
-        }
-
-        current = graph.next(&stmt).map(str::to_owned);
-    }
-}
-
-fn analyze_procedures(report: &Value) -> ProcAnalysis {
-    let mut raw: HashMap<String, RawProcInfo> = HashMap::new();
-    let Some(procs) = report.get("procedures").and_then(Value::as_array) else {
-        return ProcAnalysis {
-            summaries: HashMap::new(),
-        };
-    };
-
-    for proc_val in procs {
-        let Some(ws) = proc_val.get("workspaceData") else {
-            continue;
-        };
-        let Some(graph) = Graph::lift(ws) else {
-            continue;
-        };
-        let proc_id = proc_val
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                graph.roots().into_iter().find_map(|r| {
-                    graph
-                        .kind(&r)
-                        .starts_with("procedures_2_def")
-                        .then(|| graph.field(&r, "NAME").to_owned())
-                        .filter(|s| !s.is_empty())
-                })
-            });
-        let Some(proc_id) = proc_id else {
-            continue;
-        };
-        let mut info = RawProcInfo::default();
-        let mut stmt_guard = HashSet::new();
-        let mut expr_guard = HashSet::new();
-        for root in graph.roots() {
-            if graph.kind(&root).starts_with("procedures_2_def") {
-                for edge in graph.edges(&root) {
-                    if matches!(edge.slot(), Slot::Statement(_)) {
-                        scan_proc_chain(
-                            &graph,
-                            Some(&edge.child),
-                            &mut stmt_guard,
-                            &mut expr_guard,
-                            &mut info,
-                        );
-                    }
-                }
-                if let Some(next) = graph.next(&root) {
-                    scan_proc_chain(
-                        &graph,
-                        Some(next),
-                        &mut stmt_guard,
-                        &mut expr_guard,
-                        &mut info,
-                    );
-                }
-            } else {
-                scan_proc_chain(
-                    &graph,
-                    Some(&root),
-                    &mut stmt_guard,
-                    &mut expr_guard,
-                    &mut info,
-                );
-            }
-        }
-        raw.insert(proc_id, info);
-    }
-
-    let mut summaries = HashMap::new();
-    for id in raw.keys() {
-        let mut summary = ProcSummary::default();
-        let mut visited = HashSet::new();
-        let mut stack = vec![id.clone()];
-        while let Some(cur) = stack.pop() {
-            if !visited.insert(cur.clone()) {
-                continue;
-            }
-            let Some(info) = raw.get(&cur) else {
-                summary.unsafe_effect = true;
-                continue;
-            };
-            summary
-                .written_vars
-                .extend(info.written_vars.iter().cloned());
-            summary
-                .written_lists
-                .extend(info.written_lists.iter().cloned());
-            summary.dyn_list_write |= info.dyn_list_write;
-            summary.has_yield |= info.has_yield;
-            summary.unsafe_effect |= info.unsafe_effect;
-            for callee in &info.calls {
-                stack.push(callee.clone());
-            }
-        }
-        summaries.insert(id.clone(), summary);
-    }
-
-    ProcAnalysis { summaries }
 }
 
 struct CandidatesByRoot {
@@ -700,23 +248,17 @@ struct RegionScan {
     unsafe_region: bool,
     unsafe_warp: bool,
     written_vars: BTreeSet<String>,
+    written_script_vars: BTreeSet<String>,
+    unknown_script_written: bool,
+    written_traverse_vars: BTreeSet<String>,
+    any_traverse_written: bool,
     written_lists: BTreeSet<String>,
     any_dyn_list_written: bool,
-    var_total_reads: BTreeMap<String, usize>,
-    var_per_iter_reads: BTreeMap<String, usize>,
-    var_in_inner_loop: BTreeSet<String>,
-    var_get_ids: BTreeMap<String, Vec<String>>,
-    list_len_total: BTreeMap<String, usize>,
-    list_len_per_iter: BTreeSet<String>,
-    list_len_in_inner_loop: BTreeSet<String>,
-    list_len_ids: BTreeMap<String, Vec<String>>,
 }
 
 struct RegionScanner<'a> {
     graph: &'a Graph,
     procs: &'a ProcAnalysis,
-    cand_vars: &'a HashSet<&'a str>,
-    cand_lists: &'a HashSet<&'a str>,
     stmt_guard: HashSet<String>,
     expr_guard: HashSet<String>,
     scan: RegionScan,
@@ -736,22 +278,28 @@ impl RegionScanner<'_> {
             self.scan.unsafe_region = true;
             return false;
         }
-        if summary.has_yield {
+        if summary.may_yield {
             self.scan.unsafe_warp = true;
         }
         self.scan
             .written_vars
             .extend(summary.written_vars.iter().cloned());
         self.scan
+            .written_script_vars
+            .extend(summary.written_script_vars.iter().cloned());
+        self.scan.unknown_script_written |= summary.unknown_script_write;
+        self.scan
+            .written_traverse_vars
+            .extend(summary.written_traverse_vars.iter().cloned());
+        self.scan.any_traverse_written |= summary.any_traverse_write;
+        self.scan
             .written_lists
             .extend(summary.written_lists.iter().cloned());
-        if summary.dyn_list_write {
-            self.scan.any_dyn_list_written = true;
-        }
+        self.scan.any_dyn_list_written |= summary.dyn_list_write;
         true
     }
 
-    fn scan_expr(&mut self, expr_id: &str, in_per_iter: bool, in_inner_loop: bool) -> bool {
+    fn scan_expr(&mut self, expr_id: &str) -> bool {
         if !self.expr_guard.insert(expr_id.to_owned()) || self.graph.block(expr_id).is_none() {
             self.scan.unsafe_region = true;
             return false;
@@ -769,53 +317,10 @@ impl RegionScanner<'_> {
             return false;
         }
 
-        if kind == "variables_get" {
-            let name = self.graph.field(expr_id, "variable");
-            if self.cand_vars.contains(name) {
-                *self
-                    .scan
-                    .var_total_reads
-                    .entry(name.to_owned())
-                    .or_default() += 1;
-                if in_per_iter {
-                    *self
-                        .scan
-                        .var_per_iter_reads
-                        .entry(name.to_owned())
-                        .or_default() += 1;
-                }
-                if in_inner_loop {
-                    self.scan.var_in_inner_loop.insert(name.to_owned());
-                }
-                self.scan
-                    .var_get_ids
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push(expr_id.to_owned());
-            }
-        } else if kind == "list_length"
-            && let Some(list_id) = self.graph.input(expr_id, "list")
-            && let Some(name) = static_list_name(self.graph, list_id)
-            && self.cand_lists.contains(name)
-        {
-            *self.scan.list_len_total.entry(name.to_owned()).or_default() += 1;
-            if in_per_iter {
-                self.scan.list_len_per_iter.insert(name.to_owned());
-            }
-            if in_inner_loop {
-                self.scan.list_len_in_inner_loop.insert(name.to_owned());
-            }
-            self.scan
-                .list_len_ids
-                .entry(name.to_owned())
-                .or_default()
-                .push(expr_id.to_owned());
-        }
-
         for edge in self.graph.edges(expr_id) {
             match edge.slot() {
                 Slot::Input(_) => {
-                    if !self.scan_expr(&edge.child, in_per_iter, in_inner_loop) {
+                    if !self.scan_expr(&edge.child) {
                         return false;
                     }
                 }
@@ -828,7 +333,7 @@ impl RegionScanner<'_> {
         true
     }
 
-    fn scan_stmt(&mut self, stmt: &str, in_per_iter: bool, in_inner_loop: bool) -> bool {
+    fn scan_stmt(&mut self, stmt: &str) -> bool {
         if !self.stmt_guard.insert(stmt.to_owned()) || self.graph.block(stmt).is_none() {
             self.scan.unsafe_region = true;
             return false;
@@ -857,11 +362,47 @@ impl RegionScanner<'_> {
         }
 
         if matches!(kind, "variables_set" | "change_variables") {
-            let name = self.graph.field(stmt, "variable");
-            if !name.is_empty() && !is_descriptor(name) {
-                self.scan.written_vars.insert(name.to_owned());
+            match parse_var_field(self.graph.field(stmt, "variable")) {
+                Ok(Some(VarRef::Global(name))) => {
+                    self.scan.written_vars.insert(name);
+                }
+                Ok(Some(VarRef::Script(name))) => {
+                    self.scan.written_script_vars.insert(name);
+                }
+                Ok(None) | Err(()) => {
+                    self.scan.unknown_script_written = true;
+                    self.scan.unsafe_region = true;
+                    return false;
+                }
+            }
+        } else if kind == "script_variables" {
+            for edge in self.graph.edges(stmt) {
+                if matches!(edge.slot(), Slot::Input(_)) {
+                    let child = &edge.child;
+                    if self.graph.kind(child) == "script_variables_param" {
+                        let name = self.graph.field(child, "TEXT");
+                        if !name.is_empty() {
+                            self.scan.written_script_vars.insert(name.to_owned());
+                            continue;
+                        }
+                    }
+                    self.scan.unknown_script_written = true;
+                }
+            }
+        } else if kind == "traverse_number" {
+            match self.graph.input(stmt, "value") {
+                Some(p) if self.graph.kind(p) == "traverse_number_param" => {
+                    let name = self.graph.field(p, "TEXT");
+                    if !name.is_empty() {
+                        self.scan.written_traverse_vars.insert(name.to_owned());
+                    } else {
+                        self.scan.any_traverse_written = true;
+                    }
+                }
+                _ => self.scan.any_traverse_written = true,
             }
         }
+
         if let Some(input_name) = list_write_input(kind) {
             match self
                 .graph
@@ -875,23 +416,15 @@ impl RegionScanner<'_> {
             }
         }
 
-        let child_is_loop = is_loop(kind);
-        let child_per_iter = in_per_iter || child_is_loop;
-        let child_inner_loop = in_inner_loop || child_is_loop;
         for edge in self.graph.edges(stmt) {
             match edge.slot() {
-                Slot::Input(ref input_name) => {
-                    let is_loop_cond = (kind == "repeat_forever_until"
-                        && input_name == "condition")
-                        || (kind == "controls_while" && input_name == "BOOL");
-                    let expr_per_iter = in_per_iter || is_loop_cond;
-                    let expr_inner_loop = in_inner_loop || is_loop_cond;
-                    if !self.scan_expr(&edge.child, expr_per_iter, expr_inner_loop) {
+                Slot::Input(_) => {
+                    if !self.scan_expr(&edge.child) {
                         return false;
                     }
                 }
                 Slot::Statement(_) => {
-                    if !self.scan_chain(Some(&edge.child), child_per_iter, child_inner_loop) {
+                    if !self.scan_chain(Some(&edge.child)) {
                         return false;
                     }
                 }
@@ -905,15 +438,417 @@ impl RegionScanner<'_> {
         true
     }
 
-    fn scan_chain(&mut self, first: Option<&str>, in_per_iter: bool, in_inner_loop: bool) -> bool {
+    fn scan_chain(&mut self, first: Option<&str>) -> bool {
         let mut current = first.map(str::to_owned);
         while let Some(stmt) = current {
-            if !self.scan_stmt(&stmt, in_per_iter, in_inner_loop) {
+            if !self.scan_stmt(&stmt) {
                 return false;
             }
             current = self.graph.next(&stmt).map(str::to_owned);
         }
         true
+    }
+}
+
+#[derive(Clone)]
+struct ExprInfo {
+    is_pure_inv: bool,
+    has_read: bool,
+    is_cheap_leaf: bool,
+    is_global_var: bool,
+    is_list_len: bool,
+    cost: f64,
+    key: String,
+}
+
+impl ExprInfo {
+    fn is_hoistable_root(&self) -> bool {
+        self.is_pure_inv && !self.is_cheap_leaf && self.has_read && self.cost > SCRIPT_VAR_READ_COST
+    }
+}
+
+struct InvariantCtx<'a> {
+    scan: &'a RegionScan,
+    cand_vars: &'a HashSet<&'a str>,
+    cand_lists: &'a HashSet<&'a str>,
+    promotable: &'a BTreeSet<String>,
+}
+
+fn analyze_expr_info(
+    graph: &Graph,
+    node: &str,
+    is_list_slot: bool,
+    ctx: &InvariantCtx<'_>,
+    memo: &mut HashMap<(String, bool), ExprInfo>,
+) -> ExprInfo {
+    let cache_key = (node.to_owned(), is_list_slot);
+    if let Some(existing) = memo.get(&cache_key) {
+        return existing.clone();
+    }
+
+    let kind = graph.kind(node);
+    let mut input_edges: Vec<(String, String)> = graph
+        .edges(node)
+        .iter()
+        .filter_map(|e| match e.slot() {
+            Slot::Input(name) => Some((name, e.child.clone())),
+            _ => None,
+        })
+        .collect();
+    input_edges.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let expect_list_child = is_list_read_kind(kind);
+    let mut child_keys = Vec::with_capacity(input_edges.len());
+    let mut all_children_pure_inv = true;
+    let mut any_child_read = false;
+    let mut children_cost = 0.0;
+
+    for (input_name, child_id) in &input_edges {
+        let child_is_list = expect_list_child && input_name == "list";
+        let child_info = analyze_expr_info(graph, child_id, child_is_list, ctx, memo);
+        all_children_pure_inv &= child_info.is_pure_inv;
+        any_child_read |= child_info.has_read;
+        children_cost += child_info.cost;
+        child_keys.push((input_name.clone(), child_info.key));
+    }
+
+    let key = node_expr_key(graph, node, &child_keys);
+    let only_inputs = graph
+        .edges(node)
+        .iter()
+        .all(|e| matches!(e.slot(), Slot::Input(_)));
+
+    let mut is_pure_inv = only_inputs && is_pure_expr_kind(kind) && all_children_pure_inv;
+    let mut is_cheap_leaf = false;
+    let mut is_global_var = false;
+    let is_list_len = kind == "list_length";
+
+    match kind {
+        "math_number" | "logic_boolean" | "text" => {
+            is_cheap_leaf = true;
+        }
+        "pure_list_get" | "list_get" => {
+            is_cheap_leaf = true;
+            if !is_list_slot {
+                is_pure_inv = false;
+            } else if let Some(list_name) = static_list_name(graph, node) {
+                if !ctx.cand_lists.contains(list_name)
+                    || ctx.scan.any_dyn_list_written
+                    || ctx.scan.written_lists.contains(list_name)
+                {
+                    is_pure_inv = false;
+                }
+            } else {
+                is_pure_inv = false;
+            }
+        }
+        "variables_get" => {
+            is_pure_inv &= match parse_var_field(graph.field(node, "variable")) {
+                Ok(Some(VarRef::Global(name))) => {
+                    let is_promotable = ctx.promotable.contains(&name);
+                    is_cheap_leaf = is_promotable;
+                    is_global_var = !is_promotable;
+                    !ctx.scan.written_vars.contains(&name)
+                        && (!is_promotable
+                            || (!ctx.scan.unknown_script_written
+                                && !ctx.scan.written_script_vars.contains(&name)))
+                        && (ctx.cand_vars.contains(name.as_str()) || is_promotable)
+                }
+                Ok(Some(VarRef::Script(name))) => {
+                    is_cheap_leaf = true;
+                    !ctx.scan.unknown_script_written
+                        && !ctx.scan.written_script_vars.contains(&name)
+                }
+                Ok(None) | Err(()) => false,
+            };
+        }
+        "script_variables_value" => {
+            is_cheap_leaf = true;
+            let name = graph.field(node, "TEXT");
+            if name.is_empty()
+                || ctx.scan.unknown_script_written
+                || ctx.scan.written_script_vars.contains(name)
+            {
+                is_pure_inv = false;
+            }
+        }
+        "traverse_number_value" => {
+            is_cheap_leaf = true;
+            let name = graph.field(node, "TEXT");
+            if name.is_empty()
+                || ctx.scan.any_traverse_written
+                || ctx.scan.written_traverse_vars.contains(name)
+            {
+                is_pure_inv = false;
+            }
+        }
+        "procedures_2_parameter" | "procedures_2_stable_parameter" => {
+            is_cheap_leaf = true;
+        }
+        k if is_list_read_kind(k)
+            && (!valid_list_read_node(graph, node)
+                || graph
+                    .input(node, "list")
+                    .and_then(|lid| static_list_name(graph, lid))
+                    .is_none()) =>
+        {
+            is_pure_inv = false;
+        }
+        _ => {}
+    }
+
+    let has_read = any_child_read || is_var_or_list_read_kind(kind);
+    let cost = block_eval_cost(graph, node, |v| ctx.promotable.contains(v)) + children_cost;
+
+    let info = ExprInfo {
+        is_pure_inv,
+        has_read,
+        is_cheap_leaf,
+        is_global_var,
+        is_list_len,
+        cost,
+        key,
+    };
+    memo.insert(cache_key, info.clone());
+    info
+}
+
+struct HoistGroup {
+    first_order: usize,
+    total_count: usize,
+    per_iter_count: usize,
+    in_inner_loop: bool,
+    must_exec: bool,
+    cost: f64,
+    is_global_var: bool,
+    is_list_len: bool,
+    ids: Vec<String>,
+}
+
+fn stmt_may_exit_region(graph: &Graph, stmt: &str, in_inner_loop: bool) -> bool {
+    let mut pending = vec![(stmt.to_owned(), in_inner_loop)];
+    let mut visited = HashSet::new();
+    while let Some((id, inside_inner)) = pending.pop() {
+        if !visited.insert((id.clone(), inside_inner)) || graph.block(&id).is_none() {
+            continue;
+        }
+        let kind = graph.kind(&id);
+        if matches!(
+            kind,
+            "_return_statement"
+                | "procedures_2_return_value"
+                | "stop"
+                | "restart"
+                | "dispose_clone"
+                | "kitten4_dispose"
+        ) {
+            return true;
+        }
+        if !inside_inner
+            && matches!(
+                kind,
+                "break" | "__break__" | "_break_statement" | "_continue_statement"
+            )
+        {
+            return true;
+        }
+        let next_inside_inner = inside_inner || is_loop(kind);
+        for edge in graph.edges(&id) {
+            match edge.slot() {
+                Slot::Statement(_) => pending.push((edge.child.clone(), next_inside_inner)),
+                Slot::Next if id != stmt => pending.push((edge.child.clone(), inside_inner)),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_expr_hits(
+    graph: &Graph,
+    node: &str,
+    ctx: &InvariantCtx<'_>,
+    memo: &mut HashMap<(String, bool), ExprInfo>,
+    in_per_iter: bool,
+    in_inner_loop: bool,
+    must_exec: bool,
+    order: &mut usize,
+    groups: &mut HashMap<String, HoistGroup>,
+) {
+    let my_order = *order;
+    *order += 1;
+    let info = analyze_expr_info(graph, node, false, ctx, memo);
+    if info.is_hoistable_root() {
+        let entry = groups
+            .entry(info.key.clone())
+            .or_insert_with(|| HoistGroup {
+                first_order: my_order,
+                total_count: 0,
+                per_iter_count: 0,
+                in_inner_loop: false,
+                must_exec: false,
+                cost: info.cost,
+                is_global_var: info.is_global_var,
+                is_list_len: info.is_list_len,
+                ids: Vec::new(),
+            });
+        entry.total_count += 1;
+        entry.per_iter_count += usize::from(in_per_iter);
+        entry.in_inner_loop |= in_inner_loop;
+        entry.must_exec |= must_exec;
+        entry.ids.push(node.to_owned());
+        return;
+    }
+
+    let mut input_edges: Vec<(String, String)> = graph
+        .edges(node)
+        .iter()
+        .filter_map(|e| match e.slot() {
+            Slot::Input(name) => Some((name, e.child.clone())),
+            _ => None,
+        })
+        .collect();
+    input_edges.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, child_id) in input_edges {
+        collect_expr_hits(
+            graph,
+            &child_id,
+            ctx,
+            memo,
+            in_per_iter,
+            in_inner_loop,
+            must_exec,
+            order,
+            groups,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_stmt_hits(
+    graph: &Graph,
+    stmt: &str,
+    ctx: &InvariantCtx<'_>,
+    memo: &mut HashMap<(String, bool), ExprInfo>,
+    in_per_iter: bool,
+    in_inner_loop: bool,
+    must_exec: bool,
+    is_region_root_loop: bool,
+    order: &mut usize,
+    groups: &mut HashMap<String, HoistGroup>,
+) {
+    let kind = graph.kind(stmt);
+    let mut input_edges: Vec<(String, String)> = graph
+        .edges(stmt)
+        .iter()
+        .filter_map(|e| match e.slot() {
+            Slot::Input(name) => Some((name, e.child.clone())),
+            _ => None,
+        })
+        .collect();
+    input_edges.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let stmt_is_loop = is_loop(kind);
+    for (input_name, child_id) in input_edges {
+        let is_loop_cond = (kind == "repeat_forever_until" && input_name == "condition")
+            || (kind == "controls_while" && input_name == "BOOL");
+        let (expr_per_iter, expr_inner, expr_must) = if is_region_root_loop {
+            if is_loop_cond {
+                (true, false, true)
+            } else {
+                (false, false, false)
+            }
+        } else if stmt_is_loop && is_loop_cond {
+            (true, true, must_exec)
+        } else if kind == "controls_if" {
+            (in_per_iter, in_inner_loop, must_exec && input_name == "IF0")
+        } else {
+            (in_per_iter, in_inner_loop, must_exec)
+        };
+        collect_expr_hits(
+            graph,
+            &child_id,
+            ctx,
+            memo,
+            expr_per_iter,
+            expr_inner,
+            expr_must,
+            order,
+            groups,
+        );
+    }
+
+    let mut stmt_edges: Vec<(String, String)> = graph
+        .edges(stmt)
+        .iter()
+        .filter_map(|e| match e.slot() {
+            Slot::Statement(name) => Some((name, e.child.clone())),
+            _ => None,
+        })
+        .collect();
+    stmt_edges.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let child_per_iter = in_per_iter || stmt_is_loop;
+    let child_inner = if is_region_root_loop {
+        false
+    } else {
+        in_inner_loop || stmt_is_loop
+    };
+    for (_, child_head) in stmt_edges {
+        let child_must = if is_region_root_loop || kind == "warp" || stmt_is_loop {
+            must_exec
+        } else {
+            false
+        };
+        collect_chain_hits(
+            graph,
+            Some(&child_head),
+            ctx,
+            memo,
+            child_per_iter,
+            child_inner,
+            child_must,
+            order,
+            groups,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_chain_hits(
+    graph: &Graph,
+    first: Option<&str>,
+    ctx: &InvariantCtx<'_>,
+    memo: &mut HashMap<(String, bool), ExprInfo>,
+    in_per_iter: bool,
+    in_inner_loop: bool,
+    mut must_exec: bool,
+    order: &mut usize,
+    groups: &mut HashMap<String, HoistGroup>,
+) {
+    let mut current = first.map(str::to_owned);
+    let mut guard = HashSet::new();
+    while let Some(stmt) = current {
+        if !guard.insert(stmt.clone()) {
+            break;
+        }
+        collect_stmt_hits(
+            graph,
+            &stmt,
+            ctx,
+            memo,
+            in_per_iter,
+            in_inner_loop,
+            must_exec,
+            false,
+            order,
+            groups,
+        );
+        if must_exec && stmt_may_exit_region(graph, &stmt, in_inner_loop) {
+            must_exec = false;
+        }
+        current = graph.next(&stmt).map(str::to_owned);
     }
 }
 
@@ -927,11 +862,32 @@ fn fresh_hoist_name(used_names: &mut HashSet<String>, next_id: &mut usize) -> St
     }
 }
 
-fn build_var_load(graph: &mut Graph, target: &str, source: &str) -> String {
-    super::sink::build_copy_stmt_with_prefix(graph, "kn-hoist", target, source)
+fn clone_expr_subtree(graph: &mut Graph, root: &str, prefix: &str, is_root: bool) -> String {
+    let new_id = graph.fresh_id(prefix);
+    let mut block = graph.block(root).cloned().unwrap_or_default();
+    block.insert("id".into(), json!(new_id));
+    block.remove("location");
+    if is_root {
+        block.remove("is_shadow");
+    }
+    graph.add_block(&new_id, block);
+    let mut input_edges: Vec<(String, String)> = graph
+        .edges(root)
+        .iter()
+        .filter_map(|e| match e.slot() {
+            Slot::Input(name) => Some((name, e.child.clone())),
+            _ => None,
+        })
+        .collect();
+    input_edges.sort_by(|a, b| a.0.cmp(&b.0));
+    for (input_name, child_id) in input_edges {
+        let cloned_child = clone_expr_subtree(graph, &child_id, prefix, false);
+        graph.connect_input(&new_id, &cloned_child, &input_name);
+    }
+    new_id
 }
 
-fn build_list_len_load(graph: &mut Graph, target: &str, list_name: &str) -> String {
+fn build_expr_load(graph: &mut Graph, target: &str, expr_root: &str) -> String {
     let set_id = graph.fresh_id("kn-hoist-set-");
     let mut set_block = Map::new();
     set_block.insert("type".into(), json!("variables_set"));
@@ -939,22 +895,8 @@ fn build_list_len_load(graph: &mut Graph, target: &str, list_name: &str) -> Stri
     set_block.insert("is_output".into(), json!(false));
     graph.add_block(&set_id, set_block);
 
-    let len_id = graph.fresh_id("kn-hoist-len-");
-    let mut len_block = Map::new();
-    len_block.insert("type".into(), json!("list_length"));
-    len_block.insert("is_output".into(), json!(true));
-    graph.add_block(&len_id, len_block);
-
-    let list_id = graph.fresh_id("kn-hoist-list-");
-    let mut list_block = Map::new();
-    list_block.insert("type".into(), json!("pure_list_get"));
-    list_block.insert("fields".into(), json!({"list": list_name}));
-    list_block.insert("is_output".into(), json!(true));
-    list_block.insert("is_shadow".into(), json!(true));
-    graph.add_block(&list_id, list_block);
-
-    graph.connect_input(&len_id, &list_id, "list");
-    graph.connect_input(&set_id, &len_id, "value");
+    let cloned = clone_expr_subtree(graph, expr_root, "kn-hoist-val-", true);
+    graph.connect_input(&set_id, &cloned, "value");
     set_id
 }
 
@@ -963,51 +905,30 @@ fn apply_region_hoist(
     workspaces: &mut [Workspace],
     index: usize,
     initial: &BTreeSet<String>,
+    promotable: &mut BTreeSet<String>,
     used_names: &mut HashSet<String>,
     next_id: &mut usize,
     region_id: &str,
     insert_into_do: bool,
-    scan: &RegionScan,
-    chosen_vars: &[String],
-    chosen_lists: &[String],
+    chosen: Vec<HoistGroup>,
 ) -> usize {
-    if chosen_vars.is_empty() && chosen_lists.is_empty() {
+    if chosen.is_empty() {
         return 0;
     }
 
     let mut trial = workspaces[index].graph.clone();
-    let mut new_shadows = Vec::with_capacity(chosen_vars.len() + chosen_lists.len());
-    let mut load_stmts = Vec::with_capacity(chosen_vars.len() + chosen_lists.len());
+    let mut new_shadows = Vec::with_capacity(chosen.len());
+    let mut load_stmts = Vec::with_capacity(chosen.len());
 
-    for var in chosen_vars {
+    for group in chosen {
         let shadow = fresh_hoist_name(used_names, next_id);
-        if let Some(ids) = scan.var_get_ids.get(var) {
-            for get_id in ids {
-                if let Some(fields) = trial
-                    .blocks
-                    .get_mut(get_id)
-                    .and_then(|b| b.get_mut("fields"))
-                    .and_then(Value::as_object_mut)
-                {
-                    fields.insert("variable".into(), json!(shadow));
-                }
+        load_stmts.push(build_expr_load(&mut trial, &shadow, &group.ids[0]));
+        for expr_id in &group.ids {
+            trial.replace_with_literal(expr_id, "variables_get", json!({"variable": shadow}));
+            if let Some(block) = trial.blocks.get_mut(expr_id) {
+                block.remove("is_shadow");
             }
         }
-        load_stmts.push(build_var_load(&mut trial, &shadow, var));
-        new_shadows.push(shadow);
-    }
-
-    for list_name in chosen_lists {
-        let shadow = fresh_hoist_name(used_names, next_id);
-        if let Some(ids) = scan.list_len_ids.get(list_name) {
-            for len_id in ids {
-                trial.replace_with_literal(len_id, "variables_get", json!({"variable": shadow}));
-                if let Some(block) = trial.blocks.get_mut(len_id) {
-                    block.remove("is_shadow");
-                }
-            }
-        }
-        load_stmts.push(build_list_len_load(&mut trial, &shadow, list_name));
         new_shadows.push(shadow);
     }
 
@@ -1028,14 +949,13 @@ fn apply_region_hoist(
         }
     }
 
-    if !chosen_lists.is_empty() {
-        trial.remove_unreachable();
-    }
+    trial.remove_unreachable();
 
-    // 确认 storage::promote_temporaries 一定能把所有影子变量提升成脚本变量。
+    // 确认 storage::promote_temporaries 一定能把所有影子变量提升成脚本变量，并同步刷新可用集合。
     let saved = std::mem::replace(&mut workspaces[index].graph, trial);
-    let promotable = promotable_variables(initial, workspaces);
-    if new_shadows.iter().all(|s| promotable.contains(s)) {
+    let next_promotable = promotable_variables(initial, workspaces);
+    if new_shadows.iter().all(|s| next_promotable.contains(s)) {
+        *promotable = next_promotable;
         new_shadows.len()
     } else {
         workspaces[index].graph = saved;
@@ -1051,6 +971,7 @@ fn hoist_in_chain(
     procs: &ProcAnalysis,
     cand_vars: &[String],
     cand_lists: &[String],
+    promotable: &mut BTreeSet<String>,
     initial: &BTreeSet<String>,
     used_names: &mut HashSet<String>,
     next_id: &mut usize,
@@ -1066,110 +987,119 @@ fn hoist_in_chain(
         let kind = workspaces[index].graph.kind(&stmt).to_owned();
 
         if is_loop(&kind) {
-            let var_set: HashSet<&str> = cand_vars.iter().map(String::as_str).collect();
-            let list_set: HashSet<&str> = cand_lists.iter().map(String::as_str).collect();
-            let mut scanner = RegionScanner {
-                graph: &workspaces[index].graph,
-                procs,
-                cand_vars: &var_set,
-                cand_lists: &list_set,
-                stmt_guard: HashSet::new(),
-                expr_guard: HashSet::new(),
-                scan: RegionScan::default(),
-            };
-            if scanner.scan_stmt(&stmt, false, false) && !scanner.scan.unsafe_region {
-                let scan = scanner.scan;
-                let chosen_vars: Vec<String> = cand_vars
-                    .iter()
-                    .filter(|v| {
-                        !scan.written_vars.contains(*v)
-                            && (scan.var_per_iter_reads.get(*v).copied().unwrap_or(0) >= 1
-                                || scan.var_total_reads.get(*v).copied().unwrap_or(0) >= 2)
-                    })
-                    .cloned()
-                    .collect();
-                let chosen_lists: Vec<String> = if scan.any_dyn_list_written {
-                    Vec::new()
-                } else {
-                    cand_lists
-                        .iter()
-                        .filter(|l| {
-                            !scan.written_lists.contains(*l)
-                                && (scan.list_len_per_iter.contains(*l)
-                                    || scan.list_len_total.get(*l).copied().unwrap_or(0) >= 2)
-                        })
-                        .cloned()
-                        .collect()
+            let mut chosen = {
+                let mut scanner = RegionScanner {
+                    graph: &workspaces[index].graph,
+                    procs,
+                    stmt_guard: HashSet::new(),
+                    expr_guard: HashSet::new(),
+                    scan: RegionScan::default(),
                 };
-                *hoisted += apply_region_hoist(
-                    workspaces,
-                    index,
-                    initial,
-                    used_names,
-                    next_id,
-                    &stmt,
-                    false,
-                    &scan,
-                    &chosen_vars,
-                    &chosen_lists,
-                );
-            }
+                if scanner.scan_stmt(&stmt) && !scanner.scan.unsafe_region {
+                    let var_set: HashSet<&str> = cand_vars.iter().map(String::as_str).collect();
+                    let list_set: HashSet<&str> = cand_lists.iter().map(String::as_str).collect();
+                    let ctx = InvariantCtx {
+                        scan: &scanner.scan,
+                        cand_vars: &var_set,
+                        cand_lists: &list_set,
+                        promotable,
+                    };
+                    let mut memo = HashMap::new();
+                    let mut groups = HashMap::new();
+                    let mut order = 0;
+                    collect_stmt_hits(
+                        &workspaces[index].graph,
+                        &stmt,
+                        &ctx,
+                        &mut memo,
+                        false,
+                        false,
+                        true,
+                        true,
+                        &mut order,
+                        &mut groups,
+                    );
+                    groups
+                        .into_values()
+                        .filter(|g| {
+                            g.must_exec
+                                && (g.per_iter_count >= 1 || g.total_count >= 2)
+                                && g.cost > SCRIPT_VAR_READ_COST
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            chosen.sort_by_key(|g| g.first_order);
+            *hoisted += apply_region_hoist(
+                workspaces, index, initial, promotable, used_names, next_id, &stmt, false, chosen,
+            );
         } else if kind == "warp"
             && let Some(do_head) = workspaces[index]
                 .graph
                 .statement(&stmt, "DO")
                 .map(str::to_owned)
         {
-            let var_set: HashSet<&str> = cand_vars.iter().map(String::as_str).collect();
-            let list_set: HashSet<&str> = cand_lists.iter().map(String::as_str).collect();
-            let mut scanner = RegionScanner {
-                graph: &workspaces[index].graph,
-                procs,
-                cand_vars: &var_set,
-                cand_lists: &list_set,
-                stmt_guard: HashSet::new(),
-                expr_guard: HashSet::new(),
-                scan: RegionScan::default(),
-            };
-            if scanner.scan_chain(Some(&do_head), false, false)
-                && !scanner.scan.unsafe_region
-                && !scanner.scan.unsafe_warp
-            {
-                let scan = scanner.scan;
-                let chosen_vars: Vec<String> = cand_vars
-                    .iter()
-                    .filter(|v| {
-                        !scan.written_vars.contains(*v)
-                            && (scan.var_in_inner_loop.contains(*v)
-                                || scan.var_total_reads.get(*v).copied().unwrap_or(0) >= 2)
-                    })
-                    .cloned()
-                    .collect();
-                let chosen_lists: Vec<String> = if scan.any_dyn_list_written {
-                    Vec::new()
-                } else {
-                    cand_lists
-                        .iter()
-                        .filter(|l| {
-                            scan.list_len_in_inner_loop.contains(*l)
-                                && !scan.written_lists.contains(*l)
-                        })
-                        .cloned()
-                        .collect()
+            let mut chosen = {
+                let mut scanner = RegionScanner {
+                    graph: &workspaces[index].graph,
+                    procs,
+                    stmt_guard: HashSet::new(),
+                    expr_guard: HashSet::new(),
+                    scan: RegionScan::default(),
                 };
-                *hoisted += apply_region_hoist(
-                    workspaces,
-                    index,
-                    initial,
-                    used_names,
-                    next_id,
-                    &stmt,
-                    true,
-                    &scan,
-                    &chosen_vars,
-                    &chosen_lists,
-                );
-            }
+                if scanner.scan_chain(Some(&do_head))
+                    && !scanner.scan.unsafe_region
+                    && !scanner.scan.unsafe_warp
+                {
+                    let var_set: HashSet<&str> = cand_vars.iter().map(String::as_str).collect();
+                    let list_set: HashSet<&str> = cand_lists.iter().map(String::as_str).collect();
+                    let ctx = InvariantCtx {
+                        scan: &scanner.scan,
+                        cand_vars: &var_set,
+                        cand_lists: &list_set,
+                        promotable,
+                    };
+                    let mut memo = HashMap::new();
+                    let mut groups = HashMap::new();
+                    let mut order = 0;
+                    collect_chain_hits(
+                        &workspaces[index].graph,
+                        Some(&do_head),
+                        &ctx,
+                        &mut memo,
+                        false,
+                        false,
+                        true,
+                        &mut order,
+                        &mut groups,
+                    );
+                    groups
+                        .into_values()
+                        .filter(|g| {
+                            if !g.must_exec {
+                                return false;
+                            }
+                            if g.in_inner_loop {
+                                g.cost > SCRIPT_VAR_READ_COST
+                            } else if g.is_global_var {
+                                g.total_count >= 2
+                            } else if g.is_list_len {
+                                false
+                            } else {
+                                cse_profitable(g.cost, g.total_count)
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            chosen.sort_by_key(|g| g.first_order);
+            *hoisted += apply_region_hoist(
+                workspaces, index, initial, promotable, used_names, next_id, &stmt, true, chosen,
+            );
         }
 
         if !matches!(kind.as_str(), "tell" | "sync_tell") && is_control_stmt(&kind) {
@@ -1188,6 +1118,7 @@ fn hoist_in_chain(
                     procs,
                     cand_vars,
                     cand_lists,
+                    promotable,
                     initial,
                     used_names,
                     next_id,
@@ -1201,7 +1132,10 @@ fn hoist_in_chain(
     }
 }
 
-/// 对整份报告跑循环不变读外提（及安全 `warp` 区域外提），返回成功外提的全局变量与列表长度个数。
+const MAX_HOIST_ROUNDS: usize = 16;
+
+/// 对整份报告跑循环不变读与复合纯表达式外提（及安全 `warp` 区域外提），
+/// 迭代至不动点（上限 `MAX_HOIST_ROUNDS`），返回成功外提的表达式个数。
 pub fn hoist_warp_reads(report: &mut Value) -> usize {
     let initial: BTreeSet<String> = report
         .get("initialValues")
@@ -1209,51 +1143,74 @@ pub fn hoist_warp_reads(report: &mut Value) -> usize {
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
 
-    let procs = analyze_procedures(report);
     let mut workspaces = Vec::new();
     collect(report, false, &mut workspaces);
-    let candidates = analyze_candidates(&workspaces);
-
-    let mut roots: BTreeSet<(usize, String)> = BTreeSet::new();
-    roots.extend(candidates.vars_by_root.keys().cloned());
-    roots.extend(candidates.lists_by_root.keys().cloned());
-    if roots.is_empty() {
-        return 0;
-    }
-
     let mut used_names = collect_used_names(&initial, &workspaces);
     let mut next_id = 0;
     let mut hoisted = 0;
 
-    for (index, root) in roots {
-        let cand_vars = candidates
-            .vars_by_root
-            .get(&(index, root.clone()))
-            .cloned()
-            .unwrap_or_default();
-        let cand_lists = candidates
-            .lists_by_root
-            .get(&(index, root.clone()))
-            .cloned()
-            .unwrap_or_default();
-        if cand_vars.is_empty() && cand_lists.is_empty() {
-            continue;
+    for _ in 0..MAX_HOIST_ROUNDS {
+        let procs = ProcAnalysis::analyze(&workspaces);
+        let candidates = analyze_candidates(&workspaces);
+        let mut promotable = promotable_variables(&initial, &workspaces);
+        let has_mirror = has_mirror_block(&workspaces);
+        let exclusive = collect_exclusive_procs(&workspaces);
+
+        let mut roots: BTreeMap<(usize, String), (usize, String)> = BTreeMap::new();
+        for (index, workspace) in workspaces.iter().enumerate() {
+            if workspace.procedure || (has_mirror && workspace.sprite) {
+                continue;
+            }
+            let graph = &workspace.graph;
+            for root in graph.roots() {
+                if body_of(graph, &root).is_some() && is_non_concurrent_hat(graph.kind(&root)) {
+                    let key = (index, root);
+                    roots.insert(key.clone(), key);
+                }
+            }
         }
-        let first = body_head(&workspaces[index].graph, &root);
-        let mut guard = HashSet::new();
-        hoist_in_chain(
-            &mut workspaces,
-            index,
-            first.as_deref(),
-            &procs,
-            &cand_vars,
-            &cand_lists,
-            &initial,
-            &mut used_names,
-            &mut next_id,
-            &mut guard,
-            &mut hoisted,
-        );
+        for (proc_root, owner_script) in exclusive.proc_to_owner {
+            roots.insert(proc_root, owner_script);
+        }
+
+        if roots.is_empty() {
+            break;
+        }
+
+        let mut round_hoisted = 0;
+        for ((index, root), owner_script) in roots {
+            let cand_vars = candidates
+                .vars_by_root
+                .get(&owner_script)
+                .cloned()
+                .unwrap_or_default();
+            let cand_lists = candidates
+                .lists_by_root
+                .get(&owner_script)
+                .cloned()
+                .unwrap_or_default();
+            let first = body_head(&workspaces[index].graph, &root);
+            let mut guard = HashSet::new();
+            hoist_in_chain(
+                &mut workspaces,
+                index,
+                first.as_deref(),
+                &procs,
+                &cand_vars,
+                &cand_lists,
+                &mut promotable,
+                &initial,
+                &mut used_names,
+                &mut next_id,
+                &mut guard,
+                &mut round_hoisted,
+            );
+        }
+
+        hoisted += round_hoisted;
+        if round_hoisted == 0 {
+            break;
+        }
     }
 
     if hoisted > 0 {

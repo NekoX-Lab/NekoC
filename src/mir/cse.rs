@@ -1,63 +1,30 @@
 //! 公共子表达式消除（CSE）：
 //!
-//! 1. **跨语句 CSE**：在不含让出点（等待、非 warp 循环、过程调用、异步积木、广播并等待等）、
-//!    不含循环（包括 warp 内的 counted 循环）、不含未知积木的连续语句区间 `R`（允许
-//!    `controls_if` 等分支及无循环 `warp`）内，把重复读取 ≥ 2 次且期间未被写入的全局变量、
-//!    同一纯索引列表项 `list_item(L, e)` 或同一列表长度 `list_length(L)` 提到 `R` 首条语句前的
-//!    新建编译器临时变量里。
-//! 2. **单语句 CSE**：在单条普通语句的纯输入表达式树里，合并全局变量读 ≥ 3 次、同一列表项
-//!    或列表长度读 ≥ 2 次。
+//! 1. **跨语句 CSE**：在不含让出点（等待、非 warp 循环、可能让出的过程调用、异步积木、
+//!    广播并等待等）、不含循环（包括 warp 内的 counted 循环）、不含未知积木的连续语句区间 `R`
+//!    （允许 `controls_if` 分支、无循环 `warp` 与不让出的过程调用）内，按“最大公共子树”贪心匹配
+//!    把同一未提升全局变量、列表读（`list_item(L, e)` / `list_length(L)`）及复合纯表达式子树
+//!    （`math_arithmetic`、`math_function`、`math_round`、`logic_compare`、`logic_operation`、
+//!    `text_join` 等纯积木，排除随机数、计时器、传感器、鼠标/键盘等）提到 `R` 首条相关语句前的
+//!    新建编译器临时变量里。仅针对必达路径且满足官方代价模型
+//!    （`0.5 + cost(E) + k * 0.63 < k * cost(E)`）时消除。
+//! 2. **单语句 CSE**：在单条普通语句的纯输入表达式树里，合并全局变量读 `>= 3` 次或满足
+//!    代价模型的列表读与复合纯子树。
 //!
 //! 仅在新建临时变量确认可被 [`super::storage::promote_temporaries`] 提升为脚本变量时改写
 //! （包括单脚本以及 `storage` 支持的独占非递归过程 `P(S)`）；不满足时不会创建全局临时变量。
-use super::hoist::{is_safe_sync_expr, is_safe_sync_stmt};
+use super::effects::{
+    ProcAnalysis, VarRef, block_eval_cost, cse_profitable, is_list_read_kind, is_pure_expr_kind,
+    is_safe_sync_expr, is_safe_sync_stmt, is_var_or_list_read_kind, list_write_input,
+    node_expr_key, parse_var_field, static_list_name, valid_list_read_node,
+};
 use super::storage::{
-    Body, Workspace, body_of, collect, collect_exclusive_procs, is_descriptor,
+    Body, Workspace, body_of, call_target, collect, collect_exclusive_procs, is_descriptor,
     promotable_variables, write_back,
 };
 use super::{Graph, Slot};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
-/// 可以出现在被消除列表/单语句输入里的纯表达式积木（无副作用、不会让出、不调用自制积木）。
-fn pure_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "math_number"
-            | "math_arithmetic"
-            | "math_modulo"
-            | "math_round"
-            | "math_function"
-            | "math_trig"
-            | "math_arc_trig"
-            | "math_trig_rad"
-            | "math_number_property"
-            | "divisible_by"
-            | "logic_compare"
-            | "logic_operation"
-            | "logic_negate"
-            | "logic_boolean"
-            | "logic_ternary"
-            | "text"
-            | "text_join"
-            | "text_length"
-            | "text_select"
-            | "text_contain"
-            | "convert_type"
-            | "isNaN"
-            | "isFinite"
-            | "variables_get"
-            | "script_variables_value"
-            | "traverse_number_value"
-            | "procedures_2_parameter"
-            | "pure_list_get"
-            | "list_get"
-            | "list_item"
-            | "list_length"
-            | "list_index_of"
-            | "list_is_exist"
-    )
-}
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// 输入只求值一次、在执行自身前按顺序求值的普通语句（不含循环条件与等待判断）。
 fn single_evaluation_statement(graph: &Graph, stmt: &str) -> bool {
@@ -139,34 +106,88 @@ fn is_known_control_stmt(kind: &str) -> bool {
     )
 }
 
-fn pure_expression(graph: &Graph, root: &str) -> bool {
-    let mut pending = vec![root.to_owned()];
-    let mut visited = HashSet::new();
-    while let Some(id) = pending.pop() {
-        if !visited.insert(id.clone()) {
-            continue;
-        }
-        if graph.block(&id).is_none() || !pure_kind(graph.kind(&id)) {
-            return false;
-        }
-        for edge in graph.edges(&id) {
-            match edge.slot() {
-                Slot::Input(_) => pending.push(edge.child.clone()),
-                _ => return false,
+fn pure_expression_inner(
+    graph: &Graph,
+    node: &str,
+    is_list_slot: bool,
+    visited: &mut HashSet<(String, bool)>,
+) -> bool {
+    if !visited.insert((node.to_owned(), is_list_slot)) || graph.block(node).is_none() {
+        return false;
+    }
+    let kind = graph.kind(node);
+    if !is_pure_expr_kind(kind) {
+        return false;
+    }
+    if matches!(kind, "pure_list_get" | "list_get") {
+        return is_list_slot
+            && graph
+                .edges(node)
+                .iter()
+                .all(|e| matches!(e.slot(), Slot::Input(_)));
+    }
+    if is_list_read_kind(kind) && !valid_list_read_node(graph, node) {
+        return false;
+    }
+    let expect_list = is_list_read_kind(kind);
+    for edge in graph.edges(node) {
+        match edge.slot() {
+            Slot::Input(name) => {
+                let child_list = expect_list && name == "list";
+                if !pure_expression_inner(graph, &edge.child, child_list, visited) {
+                    return false;
+                }
             }
+            _ => return false,
         }
     }
     true
 }
 
-fn is_safe_sync_expr_tree(graph: &Graph, root: &str) -> bool {
+fn stmt_input_is_list_slot(stmt_kind: &str, input_name: &str) -> bool {
+    (input_name == "list"
+        && matches!(
+            stmt_kind,
+            "list_append"
+                | "list_insert_value"
+                | "replace_list_item"
+                | "delete_list_item"
+                | "list_copy"
+        ))
+        || (input_name == "target_list" && stmt_kind == "list_copy")
+}
+
+fn pure_expression_in_slot(graph: &Graph, root: &str, is_list_slot: bool) -> bool {
+    let mut visited = HashSet::new();
+    pure_expression_inner(graph, root, is_list_slot, &mut visited)
+}
+
+fn proc_allows_cse_crossing(graph: &Graph, call_id: &str, procs: &ProcAnalysis) -> bool {
+    let Some(target) = call_target(graph, call_id) else {
+        return false;
+    };
+    let Some(summary) = procs.get(target) else {
+        return false;
+    };
+    !summary.unsafe_effect && !summary.may_yield
+}
+
+fn is_r_safe_expr(graph: &Graph, root: &str, procs: &ProcAnalysis) -> bool {
     let mut pending = vec![root.to_owned()];
     let mut visited = HashSet::new();
     while let Some(id) = pending.pop() {
-        if !visited.insert(id.clone()) {
+        if !visited.insert(id.clone()) || graph.block(&id).is_none() {
             continue;
         }
-        if graph.block(&id).is_none() || !is_safe_sync_expr(graph.kind(&id)) {
+        let kind = graph.kind(&id);
+        if matches!(
+            kind,
+            "procedures_2_callreturn" | "procedures_2_callnoreturn"
+        ) {
+            if !proc_allows_cse_crossing(graph, &id, procs) {
+                return false;
+            }
+        } else if !is_safe_sync_expr(kind) {
             return false;
         }
         for edge in graph.edges(&id) {
@@ -183,11 +204,12 @@ fn is_r_safe_chain(
     graph: &Graph,
     first: Option<&str>,
     allow_terminal_return: bool,
+    procs: &ProcAnalysis,
     stmt_guard: &mut HashSet<String>,
 ) -> bool {
     let mut current = first.map(str::to_owned);
     while let Some(stmt) = current {
-        if !is_r_safe_stmt(graph, &stmt, allow_terminal_return, stmt_guard) {
+        if !is_r_safe_stmt(graph, &stmt, allow_terminal_return, procs, stmt_guard) {
             return false;
         }
         current = graph.next(&stmt).map(str::to_owned);
@@ -199,6 +221,7 @@ fn is_r_safe_stmt(
     graph: &Graph,
     stmt: &str,
     allow_terminal_return: bool,
+    procs: &ProcAnalysis,
     stmt_guard: &mut HashSet<String>,
 ) -> bool {
     if !stmt_guard.insert(stmt.to_owned()) || graph.block(stmt).is_none() {
@@ -209,7 +232,7 @@ fn is_r_safe_stmt(
     for edge in graph.edges(stmt) {
         match edge.slot() {
             Slot::Input(_) => {
-                if !is_safe_sync_expr_tree(graph, &edge.child) {
+                if !is_r_safe_expr(graph, &edge.child, procs) {
                     return false;
                 }
             }
@@ -217,6 +240,9 @@ fn is_r_safe_stmt(
             Slot::Next => {}
             Slot::Unknown => return false,
         }
+    }
+    if kind == "procedures_2_callnoreturn" {
+        return stmt_slots.is_empty() && proc_allows_cse_crossing(graph, stmt, procs);
     }
     if stmt_slots.is_empty() {
         return is_cse_safe_leaf_stmt(kind)
@@ -227,7 +253,7 @@ fn is_r_safe_stmt(
     }
     stmt_slots
         .into_iter()
-        .all(|head| is_r_safe_chain(graph, Some(&head), false, stmt_guard))
+        .all(|head| is_r_safe_chain(graph, Some(&head), false, procs, stmt_guard))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,17 +291,9 @@ impl WrittenLists {
     }
 }
 
-fn static_list_name<'a>(graph: &'a Graph, id: &str) -> Option<&'a str> {
-    matches!(graph.kind(id), "pure_list_get" | "list_get")
-        .then(|| graph.field(id, "list"))
-        .filter(|name| !name.is_empty())
-}
-
 fn written_list_of(graph: &Graph, stmt: &str) -> WrittenList {
-    let input_name = match graph.kind(stmt) {
-        "list_append" | "list_insert_value" | "replace_list_item" | "delete_list_item" => "list",
-        "list_copy" => "target_list",
-        _ => return WrittenList::None,
+    let Some(input_name) = list_write_input(graph.kind(stmt)) else {
+        return WrittenList::None;
     };
     let Some(list_id) = graph.input(stmt, input_name) else {
         return WrittenList::Any;
@@ -286,64 +304,83 @@ fn written_list_of(graph: &Graph, stmt: &str) -> WrittenList {
     }
 }
 
-fn list_conflicts(graph: &Graph, list_id: &str, written: &WrittenList) -> bool {
-    match written {
-        WrittenList::None => false,
-        WrittenList::Any => true,
-        WrittenList::Named(written_name) => match static_list_name(graph, list_id) {
-            Some(read_name) => read_name == written_name,
-            // 变量/参数可能与具名列表形成别名，保守排除。
-            None => true,
-        },
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum VarRef {
-    Global(String),
-    Script(String),
-}
-
-fn parse_var_field(raw: &str) -> Result<Option<VarRef>, ()> {
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    if is_descriptor(raw) {
-        let Ok(v) = serde_json::from_str::<Value>(raw) else {
-            return Err(());
-        };
-        let Some(name) = v
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(());
-        };
-        return Ok(Some(VarRef::Script(name.to_owned())));
-    }
-    Ok(Some(VarRef::Global(raw.to_owned())))
-}
-
 #[derive(Clone, Debug, Default)]
 struct StmtWrites {
     vars: HashSet<VarRef>,
     unknown_script: bool,
+    traverse_vars: HashSet<String>,
+    any_traverse: bool,
     lists: WrittenLists,
 }
 
-fn collect_writes_in_chain(graph: &Graph, first: Option<&str>, out: &mut StmtWrites) {
+fn record_proc_writes(graph: &Graph, call_id: &str, procs: &ProcAnalysis, out: &mut StmtWrites) {
+    let Some(target) = call_target(graph, call_id) else {
+        out.unknown_script = true;
+        out.any_traverse = true;
+        out.lists.any = true;
+        return;
+    };
+    let Some(summary) = procs.get(target) else {
+        out.unknown_script = true;
+        out.any_traverse = true;
+        out.lists.any = true;
+        return;
+    };
+    for v in &summary.written_vars {
+        out.vars.insert(VarRef::Global(v.clone()));
+    }
+    for sv in &summary.written_script_vars {
+        out.vars.insert(VarRef::Script(sv.clone()));
+    }
+    out.unknown_script |= summary.unknown_script_write;
+    out.traverse_vars
+        .extend(summary.written_traverse_vars.iter().cloned());
+    out.any_traverse |= summary.any_traverse_write;
+    out.lists
+        .names
+        .extend(summary.written_lists.iter().cloned());
+    out.lists.any |= summary.dyn_list_write;
+}
+
+fn collect_writes_in_expr(graph: &Graph, root: &str, procs: &ProcAnalysis, out: &mut StmtWrites) {
+    let mut pending = vec![root.to_owned()];
+    let mut visited = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id.clone()) || graph.block(&id).is_none() {
+            continue;
+        }
+        if matches!(
+            graph.kind(&id),
+            "procedures_2_callreturn" | "procedures_2_callnoreturn"
+        ) {
+            record_proc_writes(graph, &id, procs, out);
+        }
+        for edge in graph.edges(&id) {
+            if matches!(edge.slot(), Slot::Input(_)) {
+                pending.push(edge.child.clone());
+            }
+        }
+    }
+}
+
+fn collect_writes_in_chain(
+    graph: &Graph,
+    first: Option<&str>,
+    procs: &ProcAnalysis,
+    out: &mut StmtWrites,
+) {
     let mut current = first.map(str::to_owned);
     let mut guard = HashSet::new();
     while let Some(stmt) = current {
         if !guard.insert(stmt.clone()) {
             break;
         }
-        collect_writes_in_stmt(graph, &stmt, out);
+        collect_writes_in_stmt(graph, &stmt, procs, out);
         current = graph.next(&stmt).map(str::to_owned);
     }
 }
 
-fn collect_writes_in_stmt(graph: &Graph, stmt: &str, out: &mut StmtWrites) {
+fn collect_writes_in_stmt(graph: &Graph, stmt: &str, procs: &ProcAnalysis, out: &mut StmtWrites) {
     let kind = graph.kind(stmt);
     if matches!(kind, "variables_set" | "change_variables") {
         match parse_var_field(graph.field(stmt, "variable")) {
@@ -355,13 +392,18 @@ fn collect_writes_in_stmt(graph: &Graph, stmt: &str, out: &mut StmtWrites) {
                 out.unknown_script = true;
             }
         }
+    } else if kind == "procedures_2_callnoreturn" {
+        record_proc_writes(graph, stmt, procs, out);
     }
     out.lists.record(written_list_of(graph, stmt));
-    if matches!(kind, "controls_if" | "warp") {
-        for edge in graph.edges(stmt) {
-            if matches!(edge.slot(), Slot::Statement(_)) {
-                collect_writes_in_chain(graph, Some(&edge.child), out);
+
+    for edge in graph.edges(stmt) {
+        match edge.slot() {
+            Slot::Input(_) => collect_writes_in_expr(graph, &edge.child, procs, out),
+            Slot::Statement(_) if matches!(kind, "controls_if" | "warp") => {
+                collect_writes_in_chain(graph, Some(&edge.child), procs, out);
             }
+            _ => {}
         }
     }
 }
@@ -369,6 +411,7 @@ fn collect_writes_in_stmt(graph: &Graph, stmt: &str, out: &mut StmtWrites) {
 #[derive(Clone, Debug, Default)]
 struct ExprDeps {
     vars: HashSet<VarRef>,
+    traverse_vars: HashSet<String>,
     named_lists: HashSet<String>,
     any_dynamic_list: bool,
     unsafe_dep: bool,
@@ -383,6 +426,14 @@ impl ExprDeps {
             return true;
         }
         if writes.unknown_script && self.vars.iter().any(|v| matches!(v, VarRef::Script(_))) {
+            return true;
+        }
+        if (writes.any_traverse && !self.traverse_vars.is_empty())
+            || self
+                .traverse_vars
+                .iter()
+                .any(|t| writes.traverse_vars.contains(t))
+        {
             return true;
         }
         if self.any_dynamic_list && writes.lists.conflicts_with_dynamic() {
@@ -419,6 +470,12 @@ fn collect_expr_deps(graph: &Graph, root: &str) -> ExprDeps {
                     deps.vars.insert(VarRef::Script(name.to_owned()));
                 }
             }
+            "traverse_number_value" => {
+                let name = graph.field(&id, "TEXT");
+                if !name.is_empty() {
+                    deps.traverse_vars.insert(name.to_owned());
+                }
+            }
             "pure_list_get" | "list_get" => match static_list_name(graph, &id) {
                 Some(name) => {
                     deps.named_lists.insert(name.to_owned());
@@ -427,19 +484,17 @@ fn collect_expr_deps(graph: &Graph, root: &str) -> ExprDeps {
                     deps.any_dynamic_list = true;
                 }
             },
-            "list_item" | "list_length" | "list_index_of" | "list_is_exist" => {
-                match graph
-                    .input(&id, "list")
-                    .and_then(|lid| static_list_name(graph, lid))
-                {
-                    Some(name) => {
-                        deps.named_lists.insert(name.to_owned());
-                    }
-                    None => {
-                        deps.any_dynamic_list = true;
-                    }
+            k if is_list_read_kind(k) => match graph
+                .input(&id, "list")
+                .and_then(|lid| static_list_name(graph, lid))
+            {
+                Some(name) => {
+                    deps.named_lists.insert(name.to_owned());
                 }
-            }
+                None => {
+                    deps.any_dynamic_list = true;
+                }
+            },
             _ => {}
         }
         for edge in graph.edges(&id) {
@@ -453,103 +508,87 @@ fn collect_expr_deps(graph: &Graph, root: &str) -> ExprDeps {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CandidateKind {
+    GlobalVar,
     ListItem,
     ListLength,
-    GlobalVar,
+    Composite,
 }
 
 impl CandidateKind {
-    fn threshold(self) -> usize {
+    fn single_stmt_profitable(self, cost: f64, k: usize) -> bool {
         match self {
-            Self::ListItem | Self::ListLength => 2,
-            Self::GlobalVar => 3,
+            Self::GlobalVar => k >= 3,
+            Self::ListItem | Self::ListLength | Self::Composite => cse_profitable(cost, k),
         }
     }
+}
 
-    /// 一次缓存 + k 次脚本变量读是否比 k 次原读更便宜：
-    /// 全局读 2.7 µs，list_item 4.1 µs，list_length 2.5 µs，脚本变量读 0.63 µs，写 ≈ 0。
-    fn cross_stmt_profitable(self, k: usize) -> bool {
-        if k < 2 {
-            return false;
+fn classify_candidate(
+    graph: &Graph,
+    node: &str,
+    is_pure: bool,
+    has_read: bool,
+    cost: f64,
+    promotable: &BTreeSet<String>,
+    created_temps: &HashSet<String>,
+) -> Option<CandidateKind> {
+    if !is_pure {
+        return None;
+    }
+    match graph.kind(node) {
+        "variables_get" => {
+            let var_name = graph.field(node, "variable");
+            (!var_name.is_empty()
+                && !is_descriptor(var_name)
+                && !promotable.contains(var_name)
+                && !created_temps.contains(var_name))
+            .then_some(CandidateKind::GlobalVar)
         }
-        let orig = match self {
-            Self::GlobalVar => 2.7,
-            Self::ListItem => 4.1,
-            Self::ListLength => 2.5,
-        };
-        let cached = orig + (k as f64) * 0.63;
-        cached < (k as f64) * orig
+        "list_item" => Some(CandidateKind::ListItem),
+        "list_length" => Some(CandidateKind::ListLength),
+        "math_number"
+        | "logic_boolean"
+        | "text"
+        | "pure_list_get"
+        | "list_get"
+        | "script_variables_value"
+        | "traverse_number_value"
+        | "procedures_2_parameter"
+        | "procedures_2_stable_parameter" => None,
+        _ => (has_read && cost > 0.63).then_some(CandidateKind::Composite),
     }
 }
 
 struct CandidateGroup {
+    kind: CandidateKind,
     size: usize,
+    cost: f64,
     first_order: usize,
-    threshold: usize,
     ids: Vec<String>,
 }
 
 struct ScanContext<'a> {
-    written_var: Option<&'a str>,
-    written_list: &'a WrittenList,
+    stmt_writes: &'a StmtWrites,
     promotable: &'a BTreeSet<String>,
     created_temps: &'a HashSet<String>,
 }
 
-fn canonical_json(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let sorted: BTreeMap<String, Value> = map
-                .iter()
-                .map(|(k, v)| (k.clone(), canonical_json(v)))
-                .collect();
-            Value::Object(sorted.into_iter().collect())
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
-        other => other.clone(),
-    }
-}
-
-fn valid_list_item_node(graph: &Graph, node: &str) -> bool {
-    let item = graph.field(node, "item");
-    let has_index = matches!(item, "last" | "first")
-        || (matches!(item, "any" | "") && graph.input(node, "list_index").is_some());
-    has_index && graph.input(node, "list").is_some()
-}
-
-fn node_expr_key(graph: &Graph, node: &str, child_keys: &[(String, String)]) -> String {
-    let kind = graph.kind(node);
-    let block = graph.block(node);
-    let fields = block
-        .and_then(|b| b.get("fields"))
-        .map(canonical_json)
-        .unwrap_or(Value::Null);
-    let mutation = block
-        .and_then(|b| b.get("mutation"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let mut key = format!("[{},{},{},[", json!(kind), fields, mutation);
-    for (i, (input_name, child_key)) in child_keys.iter().enumerate() {
-        if i > 0 {
-            key.push(',');
-        }
-        key.push('[');
-        key.push_str(&json!(input_name).to_string());
-        key.push(',');
-        key.push_str(child_key);
-        key.push(']');
-    }
-    key.push_str("]]");
-    key
+struct ExprScanResult {
+    key: String,
+    size: usize,
+    cost: f64,
+    is_pure: bool,
+    has_read: bool,
 }
 
 fn collect_candidates(
     graph: &Graph,
     node: &str,
+    is_list_slot: bool,
     ctx: &ScanContext<'_>,
     order: &mut usize,
     groups: &mut HashMap<(CandidateKind, String), CandidateGroup>,
-) -> (String, usize) {
+) -> ExprScanResult {
     let my_order = *order;
     *order += 1;
     let kind = graph.kind(node);
@@ -563,51 +602,66 @@ fn collect_candidates(
         .collect();
     input_edges.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let expect_list = is_list_read_kind(kind);
     let mut size = 1;
+    let mut cost = block_eval_cost(graph, node, |v| {
+        ctx.promotable.contains(v) || ctx.created_temps.contains(v)
+    });
+    let mut children_pure = true;
+    let mut any_child_read = false;
     let mut child_keys = Vec::with_capacity(input_edges.len());
+
     for (input_name, child_id) in input_edges {
-        let (child_key, child_size) = collect_candidates(graph, &child_id, ctx, order, groups);
-        size += child_size;
-        child_keys.push((input_name, child_key));
+        let child_list = expect_list && input_name == "list";
+        let child = collect_candidates(graph, &child_id, child_list, ctx, order, groups);
+        size += child.size;
+        cost += child.cost;
+        children_pure &= child.is_pure;
+        any_child_read |= child.has_read;
+        child_keys.push((input_name, child.key));
     }
 
     let key = node_expr_key(graph, node, &child_keys);
+    let mut is_pure = is_pure_expr_kind(kind) && children_pure;
+    if matches!(kind, "pure_list_get" | "list_get") && !is_list_slot {
+        is_pure = false;
+    }
+    if is_list_read_kind(kind) && !valid_list_read_node(graph, node) {
+        is_pure = false;
+    }
+    let has_read = any_child_read || is_var_or_list_read_kind(kind);
 
-    let candidate_kind = match kind {
-        "variables_get" => {
-            let var_name = graph.field(node, "variable");
-            (!var_name.is_empty()
-                && !is_descriptor(var_name)
-                && !ctx.promotable.contains(var_name)
-                && !ctx.created_temps.contains(var_name)
-                && ctx.written_var != Some(var_name))
-            .then_some(CandidateKind::GlobalVar)
+    if let Some(ck) = classify_candidate(
+        graph,
+        node,
+        is_pure,
+        has_read,
+        cost,
+        ctx.promotable,
+        ctx.created_temps,
+    ) {
+        let deps = collect_expr_deps(graph, node);
+        if !deps.conflicts_with(ctx.stmt_writes) {
+            let entry = groups
+                .entry((ck, key.clone()))
+                .or_insert_with(|| CandidateGroup {
+                    kind: ck,
+                    size,
+                    cost,
+                    first_order: my_order,
+                    ids: Vec::new(),
+                });
+            entry.ids.push(node.to_owned());
         }
-        "list_item" => valid_list_item_node(graph, node)
-            .then(|| graph.input(node, "list"))
-            .flatten()
-            .filter(|list_id| !list_conflicts(graph, list_id, ctx.written_list))
-            .map(|_| CandidateKind::ListItem),
-        "list_length" => graph
-            .input(node, "list")
-            .filter(|list_id| !list_conflicts(graph, list_id, ctx.written_list))
-            .map(|_| CandidateKind::ListLength),
-        _ => None,
-    };
-
-    if let Some(ck) = candidate_kind {
-        let entry = groups
-            .entry((ck, key.clone()))
-            .or_insert_with(|| CandidateGroup {
-                size,
-                first_order: my_order,
-                threshold: ck.threshold(),
-                ids: Vec::new(),
-            });
-        entry.ids.push(node.to_owned());
     }
 
-    (key, size)
+    ExprScanResult {
+        key,
+        size,
+        cost,
+        is_pure,
+        has_read,
+    }
 }
 
 struct State<'a> {
@@ -674,57 +728,62 @@ fn extract_candidate_group(
     Some(set_id)
 }
 
-fn process_statement(graph: &mut Graph, stmt: &str, state: &mut State<'_>) {
+fn process_statement(graph: &mut Graph, stmt: &str, procs: &ProcAnalysis, state: &mut State<'_>) {
     if !single_evaluation_statement(graph, stmt) || graph.incoming(stmt).is_none() {
         return;
     }
-    let inputs: Vec<String> = graph
+    let stmt_kind = graph.kind(stmt).to_owned();
+    let inputs: Vec<(String, String)> = graph
         .edges(stmt)
         .iter()
         .filter_map(|e| match e.slot() {
-            Slot::Input(_) => Some(e.child.clone()),
+            Slot::Input(name) => Some((name, e.child.clone())),
             _ => None,
         })
         .collect();
-    if inputs.is_empty() || !inputs.iter().all(|id| pure_expression(graph, id)) {
+    if inputs.is_empty()
+        || !inputs.iter().all(|(name, id)| {
+            pure_expression_in_slot(graph, id, stmt_input_is_list_slot(&stmt_kind, name))
+        })
+    {
         return;
     }
 
-    let written_var = match graph.kind(stmt) {
-        "variables_set" | "change_variables" => {
-            let v = graph.field(stmt, "variable");
-            (!v.is_empty()).then(|| v.to_owned())
-        }
-        _ => None,
-    };
-    let written_list = written_list_of(graph, stmt);
+    let mut stmt_writes = StmtWrites::default();
+    collect_writes_in_stmt(graph, stmt, procs, &mut stmt_writes);
 
     loop {
         let mut order = 0;
         let mut groups: HashMap<(CandidateKind, String), CandidateGroup> = HashMap::new();
         let ctx = ScanContext {
-            written_var: written_var.as_deref(),
-            written_list: &written_list,
+            stmt_writes: &stmt_writes,
             promotable: state.promotable,
             created_temps: state.created_temps,
         };
-        let mut current_inputs: Vec<String> = graph
+        let mut current_inputs: Vec<(String, String)> = graph
             .edges(stmt)
             .iter()
             .filter_map(|e| match e.slot() {
-                Slot::Input(_) => Some(e.child.clone()),
+                Slot::Input(name) => Some((name, e.child.clone())),
                 _ => None,
             })
             .collect();
         // 固定按输入名顺序遍历，保证选出的首节点和计数顺序稳定。
-        current_inputs.sort();
-        for input_id in current_inputs {
-            collect_candidates(graph, &input_id, &ctx, &mut order, &mut groups);
+        current_inputs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (input_name, input_id) in current_inputs {
+            collect_candidates(
+                graph,
+                &input_id,
+                stmt_input_is_list_slot(&stmt_kind, &input_name),
+                &ctx,
+                &mut order,
+                &mut groups,
+            );
         }
 
         let Some(chosen) = groups
             .into_values()
-            .filter(|g| g.ids.len() >= g.threshold)
+            .filter(|g| g.kind.single_stmt_profitable(g.cost, g.ids.len()))
             .max_by(|a, b| {
                 a.size
                     .cmp(&b.size)
@@ -739,7 +798,7 @@ fn process_statement(graph: &mut Graph, stmt: &str, state: &mut State<'_>) {
         };
 
         // 新插入的赋值语句里可能仍有独立的重复子表达式（例如 a[g + g + g] 中的 g）。
-        process_statement(graph, &set_id, state);
+        process_statement(graph, &set_id, procs, state);
     }
 }
 
@@ -753,6 +812,7 @@ enum PartTag {
 struct Hit {
     id: String,
     size: usize,
+    cost: f64,
     order: usize,
     guaranteed: bool,
     part: PartTag,
@@ -770,6 +830,7 @@ struct StmtScan {
 fn scan_expr_hits(
     graph: &Graph,
     node: &str,
+    is_list_slot: bool,
     promotable: &BTreeSet<String>,
     created_temps: &HashSet<String>,
     guaranteed: bool,
@@ -778,7 +839,7 @@ fn scan_expr_hits(
     hits: &mut HashMap<(CandidateKind, String), Vec<Hit>>,
     deps_map: &mut HashMap<(CandidateKind, String), ExprDeps>,
     local_counts: &mut HashMap<(CandidateKind, String), usize>,
-) -> (String, usize) {
+) -> ExprScanResult {
     let my_order = *order;
     *order += 1;
     let kind = graph.kind(node);
@@ -792,12 +853,21 @@ fn scan_expr_hits(
         .collect();
     input_edges.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let expect_list = is_list_read_kind(kind);
     let mut size = 1;
+    let mut cost = block_eval_cost(graph, node, |v| {
+        promotable.contains(v) || created_temps.contains(v)
+    });
+    let mut children_pure = true;
+    let mut any_child_read = false;
     let mut child_keys = Vec::with_capacity(input_edges.len());
+
     for (input_name, child_id) in input_edges {
-        let (child_key, child_size) = scan_expr_hits(
+        let child_list = expect_list && input_name == "list";
+        let child = scan_expr_hits(
             graph,
             &child_id,
+            child_list,
             promotable,
             created_temps,
             guaranteed,
@@ -807,29 +877,32 @@ fn scan_expr_hits(
             deps_map,
             local_counts,
         );
-        size += child_size;
-        child_keys.push((input_name, child_key));
+        size += child.size;
+        cost += child.cost;
+        children_pure &= child.is_pure;
+        any_child_read |= child.has_read;
+        child_keys.push((input_name, child.key));
     }
 
     let key = node_expr_key(graph, node, &child_keys);
+    let mut is_pure = graph.block(node).is_some() && is_pure_expr_kind(kind) && children_pure;
+    if matches!(kind, "pure_list_get" | "list_get") && !is_list_slot {
+        is_pure = false;
+    }
+    if is_list_read_kind(kind) && !valid_list_read_node(graph, node) {
+        is_pure = false;
+    }
+    let has_read = any_child_read || is_var_or_list_read_kind(kind);
 
-    let candidate_kind = match kind {
-        "variables_get" => {
-            let var_name = graph.field(node, "variable");
-            (!var_name.is_empty()
-                && !is_descriptor(var_name)
-                && !promotable.contains(var_name)
-                && !created_temps.contains(var_name))
-            .then_some(CandidateKind::GlobalVar)
-        }
-        "list_item" => (valid_list_item_node(graph, node) && pure_expression(graph, node))
-            .then_some(CandidateKind::ListItem),
-        "list_length" => (graph.input(node, "list").is_some() && pure_expression(graph, node))
-            .then_some(CandidateKind::ListLength),
-        _ => None,
-    };
-
-    if let Some(ck) = candidate_kind {
+    if let Some(ck) = classify_candidate(
+        graph,
+        node,
+        is_pure,
+        has_read,
+        cost,
+        promotable,
+        created_temps,
+    ) {
         let ck_key = (ck, key.clone());
         let deps = deps_map.entry(ck_key.clone()).or_insert_with(|| match ck {
             CandidateKind::GlobalVar => {
@@ -838,12 +911,15 @@ fn scan_expr_hits(
                     .insert(VarRef::Global(graph.field(node, "variable").to_owned()));
                 d
             }
-            CandidateKind::ListItem | CandidateKind::ListLength => collect_expr_deps(graph, node),
+            CandidateKind::ListItem | CandidateKind::ListLength | CandidateKind::Composite => {
+                collect_expr_deps(graph, node)
+            }
         });
         if !deps.unsafe_dep {
             hits.entry(ck_key.clone()).or_default().push(Hit {
                 id: node.to_owned(),
                 size,
+                cost,
                 order: my_order,
                 guaranteed,
                 part: part.clone(),
@@ -852,7 +928,13 @@ fn scan_expr_hits(
         }
     }
 
-    (key, size)
+    ExprScanResult {
+        key,
+        size,
+        cost,
+        is_pure,
+        has_read,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -939,6 +1021,7 @@ fn scan_r_stmt(
                 scan_expr_hits(
                     graph,
                     if_id,
+                    false,
                     promotable,
                     created_temps,
                     guaranteed && m == 0,
@@ -1034,10 +1117,11 @@ fn scan_r_stmt(
             .collect();
         input_edges.sort_by(|a, b| a.0.cmp(&b.0));
         let part = outer_part.cloned().unwrap_or(PartTag::TopLevel);
-        for (_, input_id) in input_edges {
+        for (input_name, input_id) in input_edges {
             scan_expr_hits(
                 graph,
                 &input_id,
+                stmt_input_is_list_slot(kind, &input_name),
                 promotable,
                 created_temps,
                 guaranteed,
@@ -1054,12 +1138,13 @@ fn scan_r_stmt(
 fn scan_seg_statement(
     graph: &Graph,
     stmt: &str,
+    procs: &ProcAnalysis,
     promotable: &BTreeSet<String>,
     created_temps: &HashSet<String>,
     order: &mut usize,
 ) -> StmtScan {
     let mut scan = StmtScan::default();
-    collect_writes_in_stmt(graph, stmt, &mut scan.writes);
+    collect_writes_in_stmt(graph, stmt, procs, &mut scan.writes);
     scan_r_stmt(
         graph,
         stmt,
@@ -1095,7 +1180,6 @@ fn pick_cross_stmt_candidate(
     let mut best: Option<CrossChoice> = None;
 
     for ck_key in all_keys {
-        let ck = ck_key.0;
         let deps = scans
             .iter()
             .find_map(|s| s.deps.get(&ck_key))
@@ -1107,6 +1191,7 @@ fn pick_cross_stmt_candidate(
         let mut run_last_stmt = 0usize;
         let mut run_path_count = 0usize;
         let mut run_size = 0usize;
+        let mut run_cost = 0.0f64;
         let mut run_first_order = 0usize;
         let mut run_guaranteed = false;
 
@@ -1117,9 +1202,10 @@ fn pick_cross_stmt_candidate(
                          run_last_stmt: usize,
                          run_path_count: &mut usize,
                          run_size: usize,
+                         run_cost: f64,
                          run_first_order: usize,
                          run_guaranteed: &mut bool| {
-            if run_ids.len() >= 2 && ck.cross_stmt_profitable(*run_path_count) {
+            if run_ids.len() >= 2 && cse_profitable(run_cost, *run_path_count) {
                 let valid_span = if run_first_stmt < run_last_stmt {
                     true
                 } else {
@@ -1127,8 +1213,7 @@ fn pick_cross_stmt_candidate(
                         && run_parts.len() >= 2
                         && run_parts.contains(&PartTag::IfCond(0))
                 };
-                let safe_speculation = ck != CandidateKind::ListItem || *run_guaranteed;
-                if valid_span && safe_speculation {
+                if valid_span && *run_guaranteed {
                     let take = match best {
                         None => true,
                         Some(cur) => {
@@ -1162,6 +1247,7 @@ fn pick_cross_stmt_candidate(
                     run_last_stmt,
                     &mut run_path_count,
                     run_size,
+                    run_cost,
                     run_first_order,
                     &mut run_guaranteed,
                 );
@@ -1173,6 +1259,7 @@ fn pick_cross_stmt_candidate(
                 if run_ids.is_empty() {
                     run_first_stmt = i;
                     run_size = hits[0].size;
+                    run_cost = hits[0].cost;
                     run_first_order = hits[0].order;
                 }
                 run_last_stmt = i;
@@ -1193,6 +1280,7 @@ fn pick_cross_stmt_candidate(
             run_last_stmt,
             &mut run_path_count,
             run_size,
+            run_cost,
             run_first_order,
             &mut run_guaranteed,
         );
@@ -1201,7 +1289,12 @@ fn pick_cross_stmt_candidate(
     best
 }
 
-fn process_segment(graph: &mut Graph, seg: &mut Vec<String>, state: &mut State<'_>) {
+fn process_segment(
+    graph: &mut Graph,
+    seg: &mut Vec<String>,
+    procs: &ProcAnalysis,
+    state: &mut State<'_>,
+) {
     loop {
         let mut order = 0usize;
         let scans: Vec<StmtScan> = seg
@@ -1210,6 +1303,7 @@ fn process_segment(graph: &mut Graph, seg: &mut Vec<String>, state: &mut State<'
                 scan_seg_statement(
                     graph,
                     stmt,
+                    procs,
                     state.promotable,
                     state.created_temps,
                     &mut order,
@@ -1228,7 +1322,12 @@ fn process_segment(graph: &mut Graph, seg: &mut Vec<String>, state: &mut State<'
     }
 }
 
-fn process_chain(graph: &mut Graph, first: Option<&str>, state: &mut State<'_>) {
+fn process_chain(
+    graph: &mut Graph,
+    first: Option<&str>,
+    procs: &ProcAnalysis,
+    state: &mut State<'_>,
+) {
     let mut chain = Vec::new();
     let mut current = first.map(str::to_owned);
     let mut guard = HashSet::new();
@@ -1246,23 +1345,23 @@ fn process_chain(graph: &mut Graph, first: Option<&str>, state: &mut State<'_>) 
     let mut seg: Vec<String> = Vec::new();
     for stmt in chain {
         let mut r_guard = HashSet::new();
-        if is_r_safe_stmt(graph, &stmt, true, &mut r_guard) {
+        if is_r_safe_stmt(graph, &stmt, true, procs, &mut r_guard) {
             let ends_seg = is_cse_terminal_stmt(graph.kind(&stmt));
             seg.push(stmt);
             if ends_seg {
-                process_segment(graph, &mut seg, state);
+                process_segment(graph, &mut seg, procs, state);
                 updated_chain.append(&mut seg);
             }
         } else {
             if !seg.is_empty() {
-                process_segment(graph, &mut seg, state);
+                process_segment(graph, &mut seg, procs, state);
                 updated_chain.append(&mut seg);
             }
             updated_chain.push(stmt);
         }
     }
     if !seg.is_empty() {
-        process_segment(graph, &mut seg, state);
+        process_segment(graph, &mut seg, procs, state);
         updated_chain.append(&mut seg);
     }
 
@@ -1276,10 +1375,10 @@ fn process_chain(graph: &mut Graph, first: Option<&str>, state: &mut State<'_>) 
                 .map(|e| e.child.clone())
                 .collect();
             for head in slot_heads {
-                process_chain(graph, Some(&head), state);
+                process_chain(graph, Some(&head), procs, state);
             }
         }
-        process_statement(graph, &stmt, state);
+        process_statement(graph, &stmt, procs, state);
     }
 }
 
@@ -1317,6 +1416,7 @@ pub fn eliminate_common_subexpressions(report: &mut Value) -> usize {
     let mut workspaces: Vec<Workspace> = Vec::new();
     collect(report, false, &mut workspaces);
 
+    let procs = ProcAnalysis::analyze(&workspaces);
     let promotable = promotable_variables(&initial, &workspaces);
     let proc_to_owner = collect_exclusive_procs(&workspaces).proc_to_owner;
     let mut used_names = collect_used_names(&initial, &workspaces);
@@ -1365,7 +1465,12 @@ pub fn eliminate_common_subexpressions(report: &mut Value) -> usize {
                     next_id: &mut next_id,
                     cse_count: &mut cse_count,
                 };
-                process_chain(&mut workspaces[ws_idx].graph, first.as_deref(), &mut state);
+                process_chain(
+                    &mut workspaces[ws_idx].graph,
+                    first.as_deref(),
+                    &procs,
+                    &mut state,
+                );
             }
 
             if !root_temps.is_empty() {

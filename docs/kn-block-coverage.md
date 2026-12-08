@@ -165,7 +165,7 @@
 | 34 | `check_emotion` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅人脸缓存为空时 numeric NaN，不是 false；检测后端未实现 |
 | 35 | `check_face_shape` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅人脸缓存为空时 numeric NaN，不是 false；检测后端未实现 |
 | 36 | `check_gender` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅人脸缓存为空时 numeric NaN，不是 false；检测后端未实现 |
-| 37 | `check_key` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3068` | T10, T53 | 有路径；完整语义未验证 |
+| 37 | `check_key` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3068` | T10, T52, T53 | 有路径；完整语义未验证 |
 | 38 | `check_tilt_direction_of_face` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅无检测结果时 false；检测后端未实现 |
 | 39 | `clearInterval` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:3925` | T21, T39 | 官方0.27.4原生取消主路径配对，见 docs/kn-partial2-timers.md；未验证边界：浏览器句柄数值一致性及真实function回调竞争 |
 | 40 | `clearTimeout` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:3925` | T21, T39 | 官方0.27.4原生取消主路径配对，见 docs/kn-partial2-timers.md；未验证边界：浏览器句柄数值一致性及真实function回调竞争 |
@@ -242,7 +242,7 @@
 | 111 | `math_modulo` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3341` | T53 | 有路径；完整语义未验证 |
 | 112 | `math_mul_assign` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:4071` | T25 | 有路径；完整语义未验证 |
 | 113 | `math_number_property` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2180`<br>`src/engine.rs:3320` | T9, T10, T53 | 有路径；完整语义未验证 |
-| 114 | `math_round` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3402` | T10, T53 | 有路径；完整语义未验证 |
+| 114 | `math_round` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3402` | T10, T52, T53 | 有路径；完整语义未验证 |
 | 115 | `math_sub_assign` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:4071` | T25 | 有路径；完整语义未验证 |
 | 116 | `math_trig` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3402` | T10, T53 | 有路径；完整语义未验证 |
 | 117 | `math_trig_rad` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:3387` | T10 | 有路径；完整语义未验证 |
@@ -406,12 +406,12 @@
 | 275 | `text_length` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3002` | T10, T13, T46, T53, T67, T69, T70 | 有路径；完整语义未验证 |
 | 276 | `text_select` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2478`<br>`src/engine.rs:3018` | T10, T53, T54, T61 | 有路径；完整语义未验证 |
 | 277 | `text_split` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2256` | T10, T53 | 有路径；完整语义未验证 |
-| 278 | `timer` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3098` | T10, T23, T53 | 有路径；完整语义未验证 |
+| 278 | `timer` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3098` | T10, T23, T52, T53 | 有路径；完整语义未验证 |
 | 279 | `translate` | 部分语义 | 普通面板配置／默认未隐藏 | `src/engine.rs:3895` | T36, T43 | 仅离线传输失败/空白提前返回；成功翻译与对话框未实现，Promise 相位未验证 |
 | 280 | `translate_result` | 部分语义 | 普通面板配置／默认未隐藏 | `src/engine.rs:2036`<br>`src/engine.rs:2912` | T33, T34, T36, T43, T57 | 仅离线失败/空白返回空文本并求值输入；成功翻译后端未实现，Promise 相位未验证 |
-| 281 | `traverse_number` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:5019` | T10, T16, T19, T23, T49, T53 | 有路径；完整语义未验证 |
-| 282 | `traverse_number_param` | 元数据 | 已注册／本次面板未列出 | `src/engine.rs:1894 (compiler metadata)` | T10, T16, T23, T49, T53 | 非独立指令；由过程/循环编译消费 |
-| 283 | `traverse_number_value` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:3077` | T3, T10, T53 | 有路径；完整语义未验证 |
+| 281 | `traverse_number` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:5019` | T10, T16, T19, T23, T49, T52, T53 | 有路径；完整语义未验证 |
+| 282 | `traverse_number_param` | 元数据 | 已注册／本次面板未列出 | `src/engine.rs:1894 (compiler metadata)` | T10, T16, T23, T49, T52, T53 | 非独立指令；由过程/循环编译消费 |
+| 283 | `traverse_number_value` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:3077` | T3, T10, T52, T53 | 有路径；完整语义未验证 |
 | 284 | `update_ranking` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:3895` | T33, T36 | 仅本地未发布作品的无榜单提前返回；真实分数提交/持久化未实现 |
 | 285 | `user_id_get` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅无账户后端 profile：官方未登录返回字符串 0；已登录用户未实现 |
 | 286 | `user_info_of_th` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2036`<br>`src/engine.rs:2912` | T36 | 仅无 KN 榜单后端的 numeric NaN，order 仍求值；真实用户查询未实现 |
