@@ -9,6 +9,7 @@
 pub mod cse;
 pub mod fold;
 pub mod forward;
+pub mod sink;
 pub mod storage;
 
 use serde_json::{Map, Value, json};

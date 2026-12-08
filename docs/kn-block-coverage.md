@@ -132,7 +132,7 @@
 | 1 | `__break__` | 有执行路径／未完整验证 | 官方代码API／非同名积木 | `src/engine.rs:5050` | T23 | 官方类型声明/API 伪名；编辑器实际积木为 break。此分派仅为兼容输入，非同名积木支持 |
 | 2 | `_array_literal` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:2155`<br>`src/engine.rs:3018` | T23, T24, T40, T46, T47 | 官方 Object.values 与 items0… 已核实；NekoC 保留输入顺序/类型，完整参数绑定差分未验证 |
 | 3 | `_break_statement` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:5050` | T23 | 官方注册/JS 转换已验证；KN 原生播放中的嵌套退出与调度差分未验证 |
-| 4 | `_continue_statement` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:5058` | T23, T49 | 官方注册/JS 转换已验证；KN 原生播放中的作用域与调度差分未验证 |
+| 4 | `_continue_statement` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:5058` | T23, T49, T52 | 官方注册/JS 转换已验证；KN 原生播放中的作用域与调度差分未验证 |
 | 5 | `_execute` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:3958` | T23, T48 | 官方域函数空体；NekoC 先求值 action 再丢弃结果，完整官方输入求值管线差分未验证 |
 | 6 | `_object_get` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:2157`<br>`src/engine.rs:3018` | T13, T24, T26, T27, T30, T32, T33, T36, T45, T46, T47, T48, T67 | KN 共享引用对象；属性缺失保留 undefined，完整 JS 原型链及特殊键未验证 |
 | 7 | `_object_literal` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:2156`<br>`src/engine.rs:3018` | T7, T13, T24, T32, T45, T46, T67 | KN 共享引用对象；官方字面量/属性读写有限样例有证据，完整 JS 原型链及全部 JSON 边界未验证 |
@@ -172,8 +172,8 @@
 | 41 | `clear_all_effects` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4251` | T53 | 有路径；完整语义未验证 |
 | 42 | `clear_drawing` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4778` | T10, T17, T53, T63 | 有路径；完整语义未验证 |
 | 43 | `close_self_dialog` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4430` | T20, T53 | 有路径；完整语义未验证 |
-| 44 | `console_log` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4955` | T2, T6, T9, T10, T13, T20, T21, T23, T24, T25, T26, T27, T29, T30, T33, T36, T42, T44, T45, T46, T47, T48, T49, T51, T53, T56, T61, T64, T69 | 有路径；完整语义未验证 |
-| 45 | `controls_while` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:4992` | T16, T23, T48, T49 | 官方注册/JS 转换已验证；NekoC 前测循环有回归，KN 原生播放调度差分未验证 |
+| 44 | `console_log` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4955` | T2, T6, T9, T10, T13, T20, T21, T23, T24, T25, T26, T27, T29, T30, T33, T36, T42, T44, T45, T46, T47, T48, T49, T51, T52, T53, T56, T61, T64, T69 | 有路径；完整语义未验证 |
+| 45 | `controls_while` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:4992` | T16, T23, T48, T49, T52 | 官方注册/JS 转换已验证；NekoC 前测循环有回归，KN 原生播放调度差分未验证 |
 | 46 | `convert_type` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2506`<br>`src/engine.rs:3018` | T9, T10, T24, T40, T46, T53 | 常见类型/空值/列表对象的官方0.27.4主路径配对，见 docs/kn-partial2-timers.md；未验证边界：callable原型、Symbol、稀疏数组、孤立UTF-16及错误UI |
 | 47 | `coordinate_of_sprite` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3110`<br>`src/engine.rs:3120` | T10, T29, T38, T41, T53 | 有路径；完整语义未验证 |
 | 48 | `create_stage_dialog` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4404`<br>`src/engine.rs:4412` | T53, T57 | 有路径；完整语义未验证 |
@@ -284,13 +284,13 @@
 | 153 | `microbit_sound_level` | 部分语义 | 官方硬件扩展定义／未安装 | `src/engine.rs:2045`<br>`src/engine.rs:2921` | T48 | 仅无连接 Promise 兑现为 numeric NaN；子表达式逐次跨 update 恢复，真实传感器未实现，复杂过程/调度组合未验证 |
 | 154 | `microbit_stop` | 部分语义 | 官方硬件扩展定义／未安装 | `src/engine.rs:3846` | T48 | 仅无连接 Promise 早退，求值输入后下一 update 继续；真实设备未实现，完整微任务/调度组合未验证 |
 | 155 | `microbit_temperature` | 部分语义 | 官方硬件扩展定义／未安装 | `src/engine.rs:2045`<br>`src/engine.rs:2921` | T48 | 仅无连接 Promise 兑现为 numeric NaN；子表达式逐次跨 update 恢复，真实传感器未实现，复杂过程/调度组合未验证 |
-| 156 | `mirror` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4371` | T1, T10, T16, T18, T20, T22, T42, T43, T53, T63, T65 | 有路径；完整语义未验证 |
+| 156 | `mirror` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4371` | T1, T10, T16, T18, T20, T22, T42, T43, T52, T53, T63, T65 | 有路径；完整语义未验证 |
 | 157 | `mouse_down` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2267`<br>`src/engine.rs:3285` | T15, T42, T53, T60 | 官方0.27.4完整原创工程/浏览器按下和无效目标实测见 docs/kn-partial.md；非法目标返回false，触摸/失焦及完整事件顺序未验证 |
 | 158 | `move_to_body_part` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:3935` | T33 | 仅无检测结果时不修改位置；检测后端未实现 |
 | 159 | `new_conversation` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:3895` | T33, T34, T36, T43 | 仅显式离线匿名 profile 的拒绝且保留缓存；真实新会话后端未实现 |
-| 160 | `on_bump_actor` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3538` | T10, T50, T53 | 有路径；完整语义未验证 |
+| 160 | `on_bump_actor` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3538` | T10, T50, T52, T53 | 有路径；完整语义未验证 |
 | 161 | `on_bump_actor_value` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:2413`<br>`src/engine.rs:3236` | T10, T53 | 有路径；完整语义未验证 |
-| 162 | `on_keydown` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3530` | T2, T3, T6, T10, T53, T59, T60, T64, T66 | 有路径；完整语义未验证 |
+| 162 | `on_keydown` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3530` | T2, T3, T6, T10, T52, T53, T59, T60, T64, T66 | 有路径；完整语义未验证 |
 | 163 | `on_running_group_activated` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3491` | T1, T2, T3, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T16, T17, T18, T20, T21, T22, T23, T24, T25, T26, T27, T28, T29, T30, T31, T33, T36, T37, T38, T39, T40, T41, T42, T43, T44, T45, T46, T47, T48, T49, T52, T53, T54, T55, T56, T57, T58, T60, T61, T63, T64, T65, T66, T67, T68, T69, T70, T71 | 有路径；完整语义未验证 |
 | 164 | `on_swipe` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3520` | T10, T60 | 有路径；完整语义未验证 |
 | 165 | `open_close_webcam` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:3895` | T34, T35, T36, T43, T44 | 仅无摄像头后端时 turn_on 可恢复提示并异步续行；失败后 turn_off 重置 alpha；官方证据见 kn-r3-camera.md，真实采集未实现 |
@@ -310,7 +310,7 @@
 | 179 | `recognize_gesture` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:2081`<br>`src/engine.rs:2921` | T33 | 仅无检测结果时 false；检测后端未实现 |
 | 180 | `repeat_forever` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4992` | T10, T16, T23, T42, T43, T49, T52, T53, T65, T68, T70 | 有路径；完整语义未验证 |
 | 181 | `repeat_forever_until` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4992` | T10, T48, T49, T52, T53 | 有路径；完整语义未验证 |
-| 182 | `repeat_n_times` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4992` | T1, T6, T9, T10, T12, T13, T16, T17, T18, T21, T22, T23, T24, T25, T26, T27, T29, T30, T32, T33, T36, T46, T47, T48, T49, T53, T65, T67, T68, T69, T70 | 有路径；完整语义未验证 |
+| 182 | `repeat_n_times` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4992` | T1, T6, T9, T10, T12, T13, T16, T17, T18, T21, T22, T23, T24, T25, T26, T27, T29, T30, T32, T33, T36, T46, T47, T48, T49, T52, T53, T65, T67, T68, T69, T70 | 有路径；完整语义未验证 |
 | 183 | `replace_list_item` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4802` | T10, T16, T52, T53, T58, T59, T67, T72 | 有路径；完整语义未验证 |
 | 184 | `reset_timer` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:3960` | T23 | 只重置独立 block timer，不改变舞台计时器；官方墙钟与 VM 仿真时钟差异未验证 |
 | 185 | `restart` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4370` | T10, T16, T51, T53 | 有路径；完整语义未验证 |
@@ -385,9 +385,9 @@
 | 254 | `show_hide_list` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4538` | T28, T53, T59 | 有路径；完整语义未验证 |
 | 255 | `show_hide_ranking` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:3895` | T36 | 仅本地未发布作品的无榜单提前返回；真实榜单 UI/网络未实现 |
 | 256 | `show_hide_timer` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4815` | T10, T53 | 有路径；完整语义未验证 |
-| 257 | `show_hide_variables` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4538` | T9, T10, T53 | 有路径；完整语义未验证 |
+| 257 | `show_hide_variables` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4538` | T9, T10, T52, T53 | 有路径；完整语义未验证 |
 | 258 | `sound_color` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4521` | T2, T64 | 有路径；完整语义未验证 |
-| 259 | `sprite_on_tap` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3553` | T6, T10, T53, T60 | 有路径；完整语义未验证 |
+| 259 | `sprite_on_tap` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3553` | T6, T10, T52, T53, T60 | 有路径；完整语义未验证 |
 | 260 | `stamp` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4843`<br>`src/engine.rs:4869` | T10, T17, T41, T53 | 有路径；完整语义未验证 |
 | 261 | `start_as_a_mirror` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3506` | T1, T10, T16, T18, T63, T65, T66 | 有路径；完整语义未验证 |
 | 262 | `start_on_click` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:3491` | T9, T10, T14, T53, T57, T66, T74 | 有路径；完整语义未验证 |
@@ -399,7 +399,7 @@
 | 268 | `style_of_sprite` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3110`<br>`src/engine.rs:3160` | T29, T38, T41, T53 | 有路径；完整语义未验证 |
 | 269 | `switch_to_screen` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4377` | T10, T53 | 有路径；完整语义未验证 |
 | 270 | `sync_tell` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:4726` | T1, T10, T16, T17, T18, T53, T73 | 有路径；完整语义未验证 |
-| 271 | `tell` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:4726` | T53, T73 | 有路径；完整语义未验证 |
+| 271 | `tell` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:4726` | T52, T53, T73 | 有路径；完整语义未验证 |
 | 272 | `temporary_list` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:2376` | T10, T16, T45, T53, T61, T65 | 有路径；完整语义未验证 |
 | 273 | `text_contain` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2212`<br>`src/engine.rs:3018` | T10, T46, T53 | 有路径；完整语义未验证 |
 | 274 | `text_join` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2376`<br>`src/engine.rs:3018` | T10, T13, T19, T46, T47, T53, T60, T66, T67, T69, T70 | 有路径；完整语义未验证 |
@@ -420,15 +420,15 @@
 | 289 | `variables_get` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2307`<br>`src/engine.rs:2979` | T1, T7, T9, T10, T11, T12, T13, T16, T17, T18, T23, T24, T25, T26, T27, T30, T32, T33, T36, T38, T40, T43, T45, T46, T47, T48, T49, T52, T53, T58, T60, T66, T67, T69, T70, T72 | 有路径；完整语义未验证 |
 | 290 | `variables_set` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3964` | T1, T3, T7, T8, T9, T10, T12, T13, T16, T17, T18, T24, T25, T28, T31, T32, T37, T38, T39, T40, T41, T43, T45, T46, T49, T52, T53, T54, T55, T58, T60, T61, T63, T66, T67, T69, T70, T71, T72 | 有路径；完整语义未验证 |
 | 291 | `voice_recognition` | 部分语义 | 普通面板配置／默认未隐藏 | `src/engine.rs:3895` | T33, T34, T35, T36 | 仅未登录提前返回与宿主提示；真实权限/识别/登录 UI 未实现 |
-| 292 | `wait` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4896` | T1, T6, T10, T13, T16, T17, T23, T41, T43, T53, T54, T60, T65, T66 | 有路径；完整语义未验证 |
+| 292 | `wait` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4896` | T1, T6, T10, T13, T16, T17, T23, T41, T43, T52, T53, T54, T60, T65, T66 | 有路径；完整语义未验证 |
 | 293 | `wait_until` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4897` | T10, T13, T48, T52, T53 | 有路径；完整语义未验证 |
 | 294 | `wand_button_is_pressed` | 部分语义 | 官方硬件扩展定义／未安装 | `src/engine.rs:2045`<br>`src/engine.rs:2921` | T27 | 仅空硬件 Map 时同步 boolean false；真实按键与未连接提示 UI 未实现 |
 | 295 | `wand_coordinate` | 部分语义 | 官方硬件扩展定义／未安装 | `src/engine.rs:2045`<br>`src/engine.rs:2921` | T27 | 仅空硬件 Map 时同步 numeric NaN；真实坐标与未连接提示 UI 未实现 |
 | 296 | `wand_direction_when` | 部分语义 | 官方硬件扩展定义／未安装 | `src/engine.rs:3473` | T48 | 仅无硬件后端时注册休眠事件并验证事件体；自然设备事件不触发，真实派发未实现 |
 | 297 | `wand_reset_position` | 部分语义 | 官方硬件扩展定义／未安装 | `src/engine.rs:3846` | T48 | 仅无连接 Promise 早退，求值输入后下一 update 继续；真实设备未实现，完整微任务/调度组合未验证 |
 | 298 | `wand_rotation` | 部分语义 | 官方硬件扩展定义／未安装 | `src/engine.rs:2045`<br>`src/engine.rs:2921` | T27 | 仅空硬件 Map 时同步 numeric NaN；真实旋转与未连接提示 UI 未实现 |
-| 299 | `warp` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:4977` | T1, T6, T9, T10, T12, T13, T16, T17, T18, T21, T22, T23, T25, T27, T32, T49, T53, T65, T67, T68, T69, T70 | 有路径；完整语义未验证 |
-| 300 | `when` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3483`<br>`src/engine.rs:4717` | T10, T53, T66 | 有路径；完整语义未验证 |
+| 299 | `warp` | 有执行路径／未完整验证 | 可配置面板／默认隐藏 | `src/engine.rs:4977` | T1, T6, T9, T10, T12, T13, T16, T17, T18, T21, T22, T23, T25, T27, T32, T49, T52, T53, T65, T67, T68, T69, T70 | 有路径；完整语义未验证 |
+| 300 | `when` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3483`<br>`src/engine.rs:4717` | T10, T52, T53, T66 | 有路径；完整语义未验证 |
 
 ## 复现与更新
 
