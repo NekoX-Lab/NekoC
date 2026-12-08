@@ -177,7 +177,7 @@
 | 46 | `convert_type` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2506`<br>`src/engine.rs:3018` | T9, T10, T24, T40, T46, T53 | 常见类型/空值/列表对象的官方0.27.4主路径配对，见 docs/kn-partial2-timers.md；未验证边界：callable原型、Symbol、稀疏数组、孤立UTF-16及错误UI |
 | 47 | `coordinate_of_sprite` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3110`<br>`src/engine.rs:3120` | T10, T29, T38, T41, T53 | 有路径；完整语义未验证 |
 | 48 | `create_stage_dialog` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4404`<br>`src/engine.rs:4412` | T53, T57 | 有路径；完整语义未验证 |
-| 49 | `delete_list_item` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4784` | T10, T45, T53, T58, T59, T65 | 有路径；完整语义未验证 |
+| 49 | `delete_list_item` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4784` | T10, T45, T52, T53, T58, T59, T65 | 有路径；完整语义未验证 |
 | 50 | `dispose_clone` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4671` | T1, T10, T43, T51, T52, T53, T65 | 有路径；完整语义未验证 |
 | 51 | `distance_to` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3164`<br>`src/engine.rs:3173` | T29, T38, T53 | 有路径；完整语义未验证 |
 | 52 | `divisible_by` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2275`<br>`src/engine.rs:3319` | T10, T53 | 有路径；完整语义未验证 |
@@ -218,11 +218,11 @@
 | 87 | `image_stamp` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4493` | T10, T17, T53 | 有路径；完整语义未验证 |
 | 88 | `isFinite` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:2357`<br>`src/engine.rs:3018` | T16, T25 | 有路径；完整语义未验证 |
 | 89 | `isNaN` | 有执行路径／未完整验证 | 已注册／本次面板未列出 | `src/engine.rs:2356`<br>`src/engine.rs:3018` | T16, T25 | 有路径；完整语义未验证 |
-| 90 | `list_append` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4793` | T1, T7, T10, T16, T23, T32, T45, T53, T58, T59, T65, T67 | 有路径；完整语义未验证 |
-| 91 | `list_copy` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4811` | T10, T45, T53, T58 | 官方0.27.4原生夹具及局部域函数核对深拷贝共享引用、自复制、源隔离及对象回指快照根，见 docs/kn-r3-partial.md；其他循环拓扑、特殊JS对象、错误UI及持久化未验证 |
-| 92 | `list_get` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2358` | T53, T66 | 有路径；完整语义未验证 |
+| 90 | `list_append` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4793` | T1, T7, T10, T16, T23, T32, T45, T52, T53, T58, T59, T65, T67 | 有路径；完整语义未验证 |
+| 91 | `list_copy` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4811` | T10, T45, T52, T53, T58 | 官方0.27.4原生夹具及局部域函数核对深拷贝共享引用、自复制、源隔离及对象回指快照根，见 docs/kn-r3-partial.md；其他循环拓扑、特殊JS对象、错误UI及持久化未验证 |
+| 92 | `list_get` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2358` | T52, T53, T66 | 有路径；完整语义未验证 |
 | 93 | `list_index_of` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2220`<br>`src/engine.rs:3018` | T10, T45, T53 | 官方0.27.4局部域函数核对严格相等、首个位置、NaN及引用身份，见 docs/kn-r3-partial.md；非法列表的VM降级、输入求值顺序及完整原生组合未验证 |
-| 94 | `list_insert_value` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4797` | T10, T53, T58 | 有路径；完整语义未验证 |
+| 94 | `list_insert_value` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4797` | T10, T52, T53, T58 | 有路径；完整语义未验证 |
 | 95 | `list_is_exist` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2220`<br>`src/engine.rs:3018` | T10, T45, T53 | 官方0.27.4局部域函数核对严格相等、NaN及引用身份，见 docs/kn-r3-partial.md；非法列表的VM降级、输入求值顺序及完整原生组合未验证 |
 | 96 | `list_item` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:2368`<br>`src/engine.rs:3087`<br>`src/engine.rs:3090` | T1, T8, T10, T16, T45, T52, T53, T55, T58, T61, T72 | 有路径；完整语义未验证 |
 | 97 | `list_length` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:3084` | T10, T16, T23, T41, T43, T45, T52, T53, T58, T69 | 有路径；完整语义未验证 |
@@ -382,7 +382,7 @@
 | 251 | `set_top_bottom_layer` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4673` | T10, T53 | 有路径；完整语义未验证 |
 | 252 | `set_webcam_alpha` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:3895` | T35, T36, T44 | 仅共享离线 alpha 控制值，严格 Number 与夹取；实际摄像/渲染未实现，异步相位未验证 |
 | 253 | `set_width_height_scale` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4255` | T10, T20, T29, T53 | 有路径；完整语义未验证 |
-| 254 | `show_hide_list` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4538` | T28, T53, T59 | 有路径；完整语义未验证 |
+| 254 | `show_hide_list` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4538` | T28, T52, T53, T59 | 有路径；完整语义未验证 |
 | 255 | `show_hide_ranking` | 部分语义 | 可配置面板／默认隐藏 | `src/engine.rs:3895` | T36 | 仅本地未发布作品的无榜单提前返回；真实榜单 UI/网络未实现 |
 | 256 | `show_hide_timer` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4815` | T10, T53 | 有路径；完整语义未验证 |
 | 257 | `show_hide_variables` | 有执行路径／未完整验证 | 普通面板配置／默认未隐藏 | `src/engine.rs:4538` | T9, T10, T52, T53 | 有路径；完整语义未验证 |

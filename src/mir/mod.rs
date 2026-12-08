@@ -10,6 +10,7 @@ pub mod constprop;
 pub mod cse;
 pub mod fold;
 pub mod forward;
+pub mod hoist;
 pub mod sink;
 pub mod storage;
 

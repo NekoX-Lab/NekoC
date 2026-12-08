@@ -2143,3 +2143,879 @@ mod sink {
         assert_eq!(sink::sink_globals(&mut single_write), 0);
     }
 }
+
+mod hoist {
+    use super::{block, input, num, statement};
+    use nekoc::mir::{Graph, hoist, storage};
+    use nekoc::optimizer::optimize_report_for_kn;
+    use serde_json::{Value, json};
+
+    fn var(id: &str, parent: &str, kind: &str, name: &str) -> (String, Value) {
+        block(
+            id,
+            parent,
+            kind,
+            json!({"variable": name}),
+            kind == "variables_get",
+        )
+    }
+
+    fn list_ref(id: &str, parent: &str, name: &str) -> (String, Value) {
+        (
+            id.into(),
+            json!({"id": id, "type": "pure_list_get", "parent_id": parent, "fields": {"list": name}, "is_output": true, "is_shadow": true}),
+        )
+    }
+
+    fn edges(pairs: &[(&str, &str, Value)]) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        for (parent, child, edge) in pairs {
+            map.entry(parent.to_string()).or_insert_with(|| json!({}))[*child] = edge.clone();
+        }
+        map
+    }
+
+    fn report(
+        hat_kind: &str,
+        chain: &[&str],
+        blocks: Vec<(String, Value)>,
+        mut edges: serde_json::Map<String, Value>,
+    ) -> Value {
+        let mut all: serde_json::Map<String, Value> =
+            [block("hat", "", hat_kind, json!({}), false)]
+                .into_iter()
+                .collect();
+        all.extend(blocks);
+        let mut previous = "hat".to_owned();
+        for id in chain {
+            edges.entry(previous.clone()).or_insert_with(|| json!({}))[*id] =
+                json!({"type": "next"});
+            previous = (*id).to_owned();
+        }
+        json!({
+            "workspaceData": {"blocks": all, "connections": edges},
+            "initialValues": {"g": 3, "xs": [1, 2, 3], "ys": [4, 5]},
+            "procedures": [],
+        })
+    }
+
+    fn collect_chain(graph: &Graph, first: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = first.map(str::to_owned);
+        while let Some(id) = cur {
+            out.push(id.clone());
+            cur = graph.next(&id).map(str::to_owned);
+        }
+        out
+    }
+
+    #[test]
+    fn hoists_readonly_global_in_warp_loop_and_multi_read_warp() {
+        // 1. warp 嵌套循环内读只读全局 g，经完整 KN 优化后只触发 hoisted + scriptVariables。
+        let r = report(
+            "on_running_group_activated",
+            &["w"],
+            vec![
+                block("w", "hat", "warp", json!({}), false),
+                block("lp", "w", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                block(
+                    "inc",
+                    "lp",
+                    "change_variables",
+                    json!({"variable": "__total", "increase": "increase"}),
+                    false,
+                ),
+                var("get_g", "inc", "variables_get", "g"),
+            ],
+            edges(&[
+                ("w", "lp", statement("DO")),
+                ("lp", "times", input("times")),
+                ("lp", "inc", statement("DO")),
+                ("inc", "get_g", input("value")),
+            ]),
+        );
+
+        let optimized = optimize_report_for_kn(&r);
+        assert_eq!(optimized["optimization"]["sunk"], 0);
+        assert_eq!(optimized["optimization"]["hoisted"], 1);
+        assert_eq!(optimized["optimization"]["scriptVariables"], 1);
+
+        let g = Graph::lift(&optimized["workspaceData"]).unwrap();
+        let top = collect_chain(&g, g.next("hat"));
+        assert_eq!(top.len(), 2);
+        assert_eq!(g.kind(&top[0]), "script_variables");
+        assert_eq!(
+            g.field(g.input(&top[0], "PARAMS0").unwrap(), "TEXT"),
+            "__nekoc_ts_hoist_0"
+        );
+        assert_eq!(top[1], "w");
+
+        let w_do = collect_chain(&g, g.statement("w", "DO"));
+        assert_eq!(w_do.len(), 2);
+        assert_eq!(g.kind(&w_do[0]), "variables_set");
+        assert_eq!(
+            g.field(&w_do[0], "variable"),
+            storage::descriptor("__nekoc_ts_hoist_0")
+        );
+        let load_rhs = g.input(&w_do[0], "value").unwrap();
+        assert_eq!(g.kind(load_rhs), "variables_get");
+        assert_eq!(g.field(load_rhs, "variable"), "g");
+        assert_eq!(w_do[1], "lp");
+
+        assert_eq!(collect_chain(&g, g.statement("lp", "DO")), vec!["inc"]);
+        assert_eq!(g.kind("get_g"), "script_variables_value");
+        assert_eq!(g.field("get_g", "TEXT"), "__nekoc_ts_hoist_0");
+
+        // 2. warp 内无循环但静态读 >= 2 次时也会外提。
+        let mut two_reads = report(
+            "on_running_group_activated",
+            &["w"],
+            vec![
+                block("w", "hat", "warp", json!({}), false),
+                var("s1", "w", "variables_set", "__a"),
+                var("g1", "s1", "variables_get", "g"),
+                var("s2", "s1", "variables_set", "__b"),
+                var("g2", "s2", "variables_get", "g"),
+            ],
+            edges(&[
+                ("w", "s1", statement("DO")),
+                ("s1", "g1", input("value")),
+                ("s1", "s2", json!({"type": "next"})),
+                ("s2", "g2", input("value")),
+            ]),
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut two_reads), 1);
+        let g2 = Graph::lift(&two_reads["workspaceData"]).unwrap();
+        let w_do2 = collect_chain(&g2, g2.statement("w", "DO"));
+        assert_eq!(w_do2.len(), 3);
+        assert_eq!(g2.kind(&w_do2[0]), "variables_set");
+        assert_eq!(g2.field(&w_do2[0], "variable"), "__nekoc_ts_hoist_0");
+        assert_eq!(
+            g2.field(g2.input(&w_do2[0], "value").unwrap(), "variable"),
+            "g"
+        );
+        assert_eq!(w_do2[1], "s1");
+        assert_eq!(w_do2[2], "s2");
+        assert_eq!(g2.field("g1", "variable"), "__nekoc_ts_hoist_0");
+        assert_eq!(g2.field("g2", "variable"), "__nekoc_ts_hoist_0");
+    }
+
+    #[test]
+    fn hoists_list_length_in_warp_loop_including_loop_condition_and_other_list_writes() {
+        // warp 内：先在循环外读一次 list_length(xs)，随后在 repeat_forever_until 条件里再读 list_length(xs)，
+        // 循环体里修改另一列表 ys 并把 xs 复制到 ys（只读 xs，不改 xs）；warp 外也允许写 xs。
+        let r = report(
+            "on_running_group_activated",
+            &["init_push", "w", "post_push"],
+            vec![
+                block("init_push", "hat", "list_append", json!({}), false),
+                list_ref("il", "init_push", "xs"),
+                num("iv", "init_push", "9"),
+                block("w", "init_push", "warp", json!({}), false),
+                var("pre", "w", "variables_set", "__a"),
+                block("len1", "pre", "list_length", json!({}), true),
+                list_ref("l1", "len1", "xs"),
+                block("lp", "pre", "repeat_forever_until", json!({}), false),
+                block("cmp", "lp", "logic_compare", json!({"OP": "GTE"}), true),
+                var("gi", "cmp", "variables_get", "__i"),
+                block("len2", "cmp", "list_length", json!({}), true),
+                list_ref("l2", "len2", "xs"),
+                block("app_y", "lp", "list_append", json!({}), false),
+                list_ref("ly", "app_y", "ys"),
+                num("vy", "app_y", "1"),
+                block("cpy", "app_y", "list_copy", json!({}), false),
+                list_ref("c_src", "cpy", "xs"),
+                list_ref("c_dst", "cpy", "ys"),
+                block(
+                    "inc",
+                    "cpy",
+                    "change_variables",
+                    json!({"variable": "__i", "increase": "increase"}),
+                    false,
+                ),
+                num("one", "inc", "1"),
+                block("post_push", "w", "list_append", json!({}), false),
+                list_ref("pl", "post_push", "xs"),
+                num("pv", "post_push", "8"),
+            ],
+            edges(&[
+                ("init_push", "il", input("list")),
+                ("init_push", "iv", input("list_item_value")),
+                ("w", "pre", statement("DO")),
+                ("pre", "len1", input("value")),
+                ("len1", "l1", input("list")),
+                ("pre", "lp", json!({"type": "next"})),
+                ("lp", "cmp", input("condition")),
+                ("cmp", "gi", input("A")),
+                ("cmp", "len2", input("B")),
+                ("len2", "l2", input("list")),
+                ("lp", "app_y", statement("DO")),
+                ("app_y", "ly", input("list")),
+                ("app_y", "vy", input("list_item_value")),
+                ("app_y", "cpy", json!({"type": "next"})),
+                ("cpy", "c_src", input("list")),
+                ("cpy", "c_dst", input("target_list")),
+                ("cpy", "inc", json!({"type": "next"})),
+                ("inc", "one", input("value")),
+                ("post_push", "pl", input("list")),
+                ("post_push", "pv", input("list_item_value")),
+            ]),
+        );
+
+        let optimized = optimize_report_for_kn(&r);
+        assert_eq!(optimized["optimization"]["sunk"], 0);
+        assert_eq!(optimized["optimization"]["hoisted"], 1);
+        assert_eq!(optimized["optimization"]["scriptVariables"], 1);
+
+        let g = Graph::lift(&optimized["workspaceData"]).unwrap();
+        let top = collect_chain(&g, g.next("hat"));
+        assert_eq!(top.len(), 4);
+        assert_eq!(g.kind(&top[0]), "script_variables");
+        assert_eq!(top[1], "init_push");
+        assert_eq!(top[2], "w");
+        assert_eq!(top[3], "post_push");
+
+        let w_do = collect_chain(&g, g.statement("w", "DO"));
+        assert_eq!(w_do.len(), 3);
+        assert_eq!(g.kind(&w_do[0]), "variables_set");
+        assert_eq!(
+            g.field(&w_do[0], "variable"),
+            storage::descriptor("__nekoc_ts_hoist_0")
+        );
+        let rhs = g.input(&w_do[0], "value").unwrap();
+        assert_eq!(g.kind(rhs), "list_length");
+        let rhs_list = g.input(rhs, "list").unwrap();
+        assert_eq!(g.kind(rhs_list), "pure_list_get");
+        assert_eq!(g.field(rhs_list, "list"), "xs");
+        assert_eq!(w_do[1], "pre");
+        assert_eq!(w_do[2], "lp");
+
+        assert_eq!(g.kind("len1"), "script_variables_value");
+        assert_eq!(g.field("len1", "TEXT"), "__nekoc_ts_hoist_0");
+        assert_eq!(g.kind("len2"), "script_variables_value");
+        assert_eq!(g.field("len2", "TEXT"), "__nekoc_ts_hoist_0");
+        assert!(g.block("l1").is_none() && g.block("l2").is_none());
+    }
+
+    #[test]
+    fn hoists_loop_invariant_reads_across_nested_loops_and_readonly_peers() {
+        // 1. 非 warp 嵌套循环：g 和 xs 在同一脚本循环外有写，且被另一脚本和过程只读；
+        //    内层循环调用只读过程 p_read，最终应外提到最外层循环 outer 之前。
+        let mut r = report(
+            "on_running_group_activated",
+            &["set_g", "init_push", "outer", "set_g_after"],
+            vec![
+                var("set_g", "hat", "variables_set", "g"),
+                num("g0", "set_g", "10"),
+                block("init_push", "set_g", "list_append", json!({}), false),
+                list_ref("il", "init_push", "xs"),
+                num("iv", "init_push", "9"),
+                block("outer", "init_push", "repeat_n_times", json!({}), false),
+                num("t_out", "outer", "3"),
+                block("inner", "outer", "repeat_n_times", json!({}), false),
+                num("t_in", "inner", "4"),
+                block(
+                    "inc",
+                    "inner",
+                    "change_variables",
+                    json!({"variable": "__total", "increase": "increase"}),
+                    false,
+                ),
+                block(
+                    "sum",
+                    "inc",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                var("get_g", "sum", "variables_get", "g"),
+                block("len_xs", "sum", "list_length", json!({}), true),
+                list_ref("lr", "len_xs", "xs"),
+                block(
+                    "call_ro",
+                    "inc",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_read"}),
+                    false,
+                ),
+                var("set_g_after", "outer", "variables_set", "g"),
+                num("g1", "set_g_after", "20"),
+            ],
+            edges(&[
+                ("set_g", "g0", input("value")),
+                ("init_push", "il", input("list")),
+                ("init_push", "iv", input("list_item_value")),
+                ("outer", "t_out", input("times")),
+                ("outer", "inner", statement("DO")),
+                ("inner", "t_in", input("times")),
+                ("inner", "inc", statement("DO")),
+                ("inc", "sum", input("value")),
+                ("sum", "get_g", input("A")),
+                ("sum", "len_xs", input("B")),
+                ("len_xs", "lr", input("list")),
+                ("inc", "call_ro", json!({"type": "next"})),
+            ]),
+        );
+        r["procedures"] = json!([{
+            "id": "p_read",
+            "name": "p_read",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_read"}, "is_output": false},
+                    "ps": {"id": "ps", "type": "variables_set", "parent_id": "def", "fields": {"variable": "__out"}, "is_output": false},
+                    "padd": {"id": "padd", "type": "math_arithmetic", "parent_id": "ps", "fields": {"type": "add"}, "is_output": true},
+                    "pg": {"id": "pg", "type": "variables_get", "parent_id": "padd", "fields": {"variable": "g"}, "is_output": true},
+                    "plen": {"id": "plen", "type": "list_length", "parent_id": "padd", "is_output": true},
+                    "plr": {"id": "plr", "type": "pure_list_get", "parent_id": "plen", "fields": {"list": "xs"}, "is_output": true, "is_shadow": true}
+                },
+                "connections": {
+                    "def": {"ps": statement("STACK")},
+                    "ps": {"padd": input("value")},
+                    "padd": {"pg": input("A"), "plen": input("B")},
+                    "plen": {"plr": input("list")}
+                }
+            }
+        }]);
+        r["resources"] = json!({
+            "sprites": [{
+                "workspaceData": {
+                    "blocks": {
+                        "h2": {"id": "h2", "type": "on_keydown", "parent_id": "", "is_output": false},
+                        "s2": {"id": "s2", "type": "variables_set", "parent_id": "h2", "fields": {"variable": "__obs"}, "is_output": false},
+                        "add2": {"id": "add2", "type": "math_arithmetic", "parent_id": "s2", "fields": {"type": "add"}, "is_output": true},
+                        "g2": {"id": "g2", "type": "variables_get", "parent_id": "add2", "fields": {"variable": "g"}, "is_output": true},
+                        "len2": {"id": "len2", "type": "list_length", "parent_id": "add2", "is_output": true},
+                        "lr2": {"id": "lr2", "type": "pure_list_get", "parent_id": "len2", "fields": {"list": "xs"}, "is_output": true, "is_shadow": true}
+                    },
+                    "connections": {
+                        "h2": {"s2": {"type": "next"}},
+                        "s2": {"add2": input("value")},
+                        "add2": {"g2": input("A"), "len2": input("B")},
+                        "len2": {"lr2": input("list")}
+                    }
+                }
+            }]
+        });
+
+        let optimized = optimize_report_for_kn(&r);
+        assert_eq!(optimized["optimization"]["sunk"], 0);
+        assert_eq!(optimized["optimization"]["hoisted"], 2);
+        assert_eq!(optimized["optimization"]["scriptVariables"], 2);
+
+        let g = Graph::lift(&optimized["workspaceData"]).unwrap();
+        let top = collect_chain(&g, g.next("hat"));
+        assert_eq!(top.len(), 7);
+        assert_eq!(g.kind(&top[0]), "script_variables");
+        assert_eq!(
+            g.field(g.input(&top[0], "PARAMS0").unwrap(), "TEXT"),
+            "__nekoc_ts_hoist_0"
+        );
+        assert_eq!(
+            g.field(g.input(&top[0], "PARAMS1").unwrap(), "TEXT"),
+            "__nekoc_ts_hoist_1"
+        );
+        assert_eq!(top[1], "set_g");
+        assert_eq!(top[2], "init_push");
+        assert_eq!(g.kind(&top[3]), "variables_set");
+        assert_eq!(
+            g.field(&top[3], "variable"),
+            storage::descriptor("__nekoc_ts_hoist_0")
+        );
+        assert_eq!(g.field(g.input(&top[3], "value").unwrap(), "variable"), "g");
+        assert_eq!(g.kind(&top[4]), "variables_set");
+        assert_eq!(
+            g.field(&top[4], "variable"),
+            storage::descriptor("__nekoc_ts_hoist_1")
+        );
+        let len_rhs = g.input(&top[4], "value").unwrap();
+        assert_eq!(g.kind(len_rhs), "list_length");
+        assert_eq!(g.field(g.input(len_rhs, "list").unwrap(), "list"), "xs");
+        assert_eq!(top[5], "outer");
+        assert_eq!(top[6], "set_g_after");
+
+        assert_eq!(collect_chain(&g, g.statement("outer", "DO")), vec!["inner"]);
+        assert_eq!(
+            collect_chain(&g, g.statement("inner", "DO")),
+            vec!["inc", "call_ro"]
+        );
+        assert_eq!(g.kind("get_g"), "script_variables_value");
+        assert_eq!(g.field("get_g", "TEXT"), "__nekoc_ts_hoist_0");
+        assert_eq!(g.kind("len_xs"), "script_variables_value");
+        assert_eq!(g.field("len_xs", "TEXT"), "__nekoc_ts_hoist_1");
+        assert!(g.block("lr").is_none());
+
+        // 2. 外层循环写 g 而内层循环不写时，外提到内层循环之前（外层循环体内）。
+        let mut outer_writes = report(
+            "on_running_group_activated",
+            &["outer"],
+            vec![
+                block("outer", "hat", "repeat_n_times", json!({}), false),
+                num("t0", "outer", "3"),
+                block("inner", "outer", "repeat_n_times", json!({}), false),
+                num("t1", "inner", "4"),
+                block(
+                    "inc",
+                    "inner",
+                    "change_variables",
+                    json!({"variable": "__total", "increase": "increase"}),
+                    false,
+                ),
+                var("get_g", "inc", "variables_get", "g"),
+                var("set_g", "inner", "variables_set", "g"),
+                num("n5", "set_g", "5"),
+            ],
+            edges(&[
+                ("outer", "t0", input("times")),
+                ("outer", "inner", statement("DO")),
+                ("inner", "t1", input("times")),
+                ("inner", "inc", statement("DO")),
+                ("inc", "get_g", input("value")),
+                ("inner", "set_g", json!({"type": "next"})),
+                ("set_g", "n5", input("value")),
+            ]),
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut outer_writes), 1);
+        let go = Graph::lift(&outer_writes["workspaceData"]).unwrap();
+        let outer_do = collect_chain(&go, go.statement("outer", "DO"));
+        assert_eq!(outer_do.len(), 3);
+        assert_eq!(go.kind(&outer_do[0]), "variables_set");
+        assert_eq!(go.field(&outer_do[0], "variable"), "__nekoc_ts_hoist_0");
+        assert_eq!(
+            go.field(go.input(&outer_do[0], "value").unwrap(), "variable"),
+            "g"
+        );
+        assert_eq!(outer_do[1], "inner");
+        assert_eq!(outer_do[2], "set_g");
+        assert_eq!(go.field("get_g", "variable"), "__nekoc_ts_hoist_0");
+
+        // 3. 确认前端生成的普通全局（如 __flow_1）在循环内只读时可外提。
+        let mut frontend_global = report(
+            "on_running_group_activated",
+            &["lp"],
+            vec![
+                block("lp", "hat", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                block(
+                    "inc",
+                    "lp",
+                    "change_variables",
+                    json!({"variable": "__total", "increase": "increase"}),
+                    false,
+                ),
+                var("get_flow", "inc", "variables_get", "__flow_1"),
+            ],
+            edges(&[
+                ("lp", "times", input("times")),
+                ("lp", "inc", statement("DO")),
+                ("inc", "get_flow", input("value")),
+            ]),
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut frontend_global), 1);
+        let gf = Graph::lift(&frontend_global["workspaceData"]).unwrap();
+        assert_eq!(gf.field("get_flow", "variable"), "__nekoc_ts_hoist_0");
+    }
+
+    #[test]
+    fn skips_all_safety_and_profitability_counterexamples() {
+        let ro_loop = |hat_kind: &str, name: &str| {
+            report(
+                hat_kind,
+                &["lp"],
+                vec![
+                    block("lp", "hat", "repeat_n_times", json!({}), false),
+                    num("times", "lp", "5"),
+                    var("s1", "lp", "variables_set", "__total"),
+                    var("g1", "s1", "variables_get", name),
+                ],
+                edges(&[
+                    ("lp", "times", input("times")),
+                    ("lp", "s1", statement("DO")),
+                    ("s1", "g1", input("value")),
+                ]),
+            )
+        };
+
+        let len_loop = |hat_kind: &str, list_name: &str| {
+            report(
+                hat_kind,
+                &["lp"],
+                vec![
+                    block("lp", "hat", "repeat_n_times", json!({}), false),
+                    num("times", "lp", "5"),
+                    var("s1", "lp", "variables_set", "__total"),
+                    block("len", "s1", "list_length", json!({}), true),
+                    list_ref("lr", "len", list_name),
+                ],
+                edges(&[
+                    ("lp", "times", input("times")),
+                    ("lp", "s1", statement("DO")),
+                    ("s1", "len", input("value")),
+                    ("len", "lr", input("list")),
+                ]),
+            )
+        };
+
+        // 1. 循环内写该变量不外提（包括 variables_set、change_variables 与条件内写）。
+        let mut written_in_loop = ro_loop("on_running_group_activated", "g");
+        written_in_loop["workspaceData"]["blocks"]["wg"] = json!({
+            "id": "wg", "type": "variables_set", "parent_id": "s1", "fields": {"variable": "g"}, "is_output": false
+        });
+        written_in_loop["workspaceData"]["blocks"]["wn"] = json!({
+            "id": "wn", "type": "math_number", "parent_id": "wg", "fields": {"NUM": "1"}, "is_output": true
+        });
+        written_in_loop["workspaceData"]["connections"]["s1"]["wg"] = json!({"type": "next"});
+        written_in_loop["workspaceData"]["connections"]["wg"] = json!({"wn": input("value")});
+        assert_eq!(hoist::hoist_warp_reads(&mut written_in_loop), 0);
+
+        // 2. 其他脚本写该变量不外提。
+        let mut written_other_script = ro_loop("on_running_group_activated", "g");
+        written_other_script["workspaceData"]["blocks"]["h2"] =
+            json!({"id": "h2", "type": "on_keydown", "parent_id": "", "is_output": false});
+        written_other_script["workspaceData"]["blocks"]["ws"] = json!({
+            "id": "ws", "type": "variables_set", "parent_id": "h2", "fields": {"variable": "g"}, "is_output": false
+        });
+        written_other_script["workspaceData"]["blocks"]["wn"] = json!({
+            "id": "wn", "type": "math_number", "parent_id": "ws", "fields": {"NUM": "2"}, "is_output": true
+        });
+        written_other_script["workspaceData"]["connections"]["h2"] =
+            json!({"ws": {"type": "next"}});
+        written_other_script["workspaceData"]["connections"]["ws"] = json!({"wn": input("value")});
+        assert_eq!(hoist::hoist_warp_reads(&mut written_other_script), 0);
+
+        // 3. 仅在 repeat_n_times.times 求值 1 次时不外提；list_length 不在每轮执行路径也不外提。
+        let mut single_in_times = report(
+            "on_running_group_activated",
+            &["lp"],
+            vec![
+                block("lp", "hat", "repeat_n_times", json!({}), false),
+                var("g1", "lp", "variables_get", "g"),
+                var("noop", "lp", "variables_set", "__a"),
+                num("n1", "noop", "1"),
+            ],
+            edges(&[
+                ("lp", "g1", input("times")),
+                ("lp", "noop", statement("DO")),
+                ("noop", "n1", input("value")),
+            ]),
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut single_in_times), 0);
+
+        let mut len_non_loop = report(
+            "on_running_group_activated",
+            &["w"],
+            vec![
+                block("w", "hat", "warp", json!({}), false),
+                var("s1", "w", "variables_set", "__a"),
+                block("len1", "s1", "list_length", json!({}), true),
+                list_ref("l1", "len1", "xs"),
+                block("lp", "s1", "repeat_n_times", json!({}), false),
+                block("len2", "lp", "list_length", json!({}), true),
+                list_ref("l2", "len2", "xs"),
+                var("s2", "lp", "variables_set", "__b"),
+                num("n2", "s2", "1"),
+            ],
+            edges(&[
+                ("w", "s1", statement("DO")),
+                ("s1", "len1", input("value")),
+                ("len1", "l1", input("list")),
+                ("s1", "lp", json!({"type": "next"})),
+                ("lp", "len2", input("times")),
+                ("lp", "s2", statement("DO")),
+                ("len2", "l2", input("list")),
+                ("s2", "n2", input("value")),
+            ]),
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut len_non_loop), 0);
+
+        // 4. __ 库变量与 LOCAL_PREFIXES 不外提。
+        assert_eq!(
+            hoist::hoist_warp_reads(&mut ro_loop("on_running_group_activated", "__lib")),
+            0
+        );
+        assert_eq!(
+            hoist::hoist_warp_reads(&mut ro_loop("on_running_group_activated", "__nekoc_ts_1_x")),
+            0
+        );
+        assert_eq!(
+            hoist::hoist_warp_reads(&mut len_loop(
+                "on_running_group_activated",
+                "__nekoc_object_heap"
+            )),
+            0
+        );
+
+        // 5. 过程定义写变量/写列表（含循环内调用写它的过程）不外提。
+        let mut proc_writes_var = ro_loop("on_running_group_activated", "g");
+        proc_writes_var["workspaceData"]["blocks"]["call"] = json!({
+            "id": "call", "type": "procedures_2_callnoreturn", "parent_id": "s1", "fields": {"NAME": "p_write"}, "is_output": false
+        });
+        proc_writes_var["workspaceData"]["connections"]["s1"]["call"] = json!({"type": "next"});
+        proc_writes_var["procedures"] = json!([{
+            "id": "p_write",
+            "name": "p_write",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_write"}, "is_output": false},
+                    "ps": {"id": "ps", "type": "variables_set", "parent_id": "def", "fields": {"variable": "g"}, "is_output": false},
+                    "pn": {"id": "pn", "type": "math_number", "parent_id": "ps", "fields": {"NUM": "9"}, "is_output": true}
+                },
+                "connections": {"def": {"ps": statement("STACK")}, "ps": {"pn": input("value")}}
+            }
+        }]);
+        assert_eq!(hoist::hoist_warp_reads(&mut proc_writes_var), 0);
+
+        let mut proc_writes_list = len_loop("on_running_group_activated", "xs");
+        proc_writes_list["workspaceData"]["blocks"]["call"] = json!({
+            "id": "call", "type": "procedures_2_callnoreturn", "parent_id": "s1", "fields": {"NAME": "p_list"}, "is_output": false
+        });
+        proc_writes_list["workspaceData"]["connections"]["s1"]["call"] = json!({"type": "next"});
+        proc_writes_list["procedures"] = json!([{
+            "id": "p_list",
+            "name": "p_list",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_list"}, "is_output": false},
+                    "papp": {"id": "papp", "type": "list_append", "parent_id": "def", "is_output": false},
+                    "plr": {"id": "plr", "type": "pure_list_get", "parent_id": "papp", "fields": {"list": "xs"}, "is_output": true, "is_shadow": true},
+                    "pn": {"id": "pn", "type": "math_number", "parent_id": "papp", "fields": {"NUM": "1"}, "is_output": true}
+                },
+                "connections": {"def": {"papp": statement("STACK")}, "papp": {"plr": input("list"), "pn": input("list_item_value")}}
+            }
+        }]);
+        assert_eq!(hoist::hoist_warp_reads(&mut proc_writes_list), 0);
+
+        // 6. 其他脚本 / 角色写列表不外提。
+        let mut other_sprite_list = len_loop("on_running_group_activated", "xs");
+        other_sprite_list["resources"] = json!({
+            "sprites": [{
+                "workspaceData": {
+                    "blocks": {
+                        "h2": {"id": "h2", "type": "on_running_group_activated", "parent_id": "", "is_output": false},
+                        "app": {"id": "app", "type": "list_append", "parent_id": "h2", "is_output": false},
+                        "lr2": {"id": "lr2", "type": "pure_list_get", "parent_id": "app", "fields": {"list": "xs"}, "is_output": true, "is_shadow": true},
+                        "n2": {"id": "n2", "type": "math_number", "parent_id": "app", "fields": {"NUM": "1"}, "is_output": true}
+                    },
+                    "connections": {"h2": {"app": {"type": "next"}}, "app": {"lr2": input("list"), "n2": input("list_item_value")}}
+                }
+            }]
+        });
+        assert_eq!(hoist::hoist_warp_reads(&mut other_sprite_list), 0);
+
+        // 7. 显示积木 show_hide_variables / show_hide_list 不外提。
+        let mut with_show_var = ro_loop("on_running_group_activated", "g");
+        with_show_var["workspaceData"]["blocks"]["show"] = json!({
+            "id": "show", "type": "show_hide_variables", "parent_id": "lp", "fields": {"variable": "g", "show_hide": "show"}, "is_output": false
+        });
+        with_show_var["workspaceData"]["connections"]["lp"]["show"] = json!({"type": "next"});
+        assert_eq!(hoist::hoist_warp_reads(&mut with_show_var), 0);
+
+        let mut with_show_list = len_loop("on_running_group_activated", "xs");
+        with_show_list["workspaceData"]["blocks"]["show"] = json!({
+            "id": "show", "type": "show_hide_list", "parent_id": "lp", "fields": {"list": "xs", "show_hide": "show"}, "is_output": false
+        });
+        with_show_list["workspaceData"]["connections"]["lp"]["show"] = json!({"type": "next"});
+        assert_eq!(hoist::hoist_warp_reads(&mut with_show_list), 0);
+
+        // 8. 并发启动帽子不外提。
+        for hat in [
+            "on_keydown",
+            "self_listen",
+            "when",
+            "sprite_on_tap",
+            "start_as_clone",
+        ] {
+            assert_eq!(hoist::hoist_warp_reads(&mut ro_loop(hat, "g")), 0);
+            assert_eq!(hoist::hoist_warp_reads(&mut len_loop(hat, "xs")), 0);
+        }
+
+        // 9. 含 mirror 克隆的工程里，角色自己的脚本不外提（变量与列表均跳过）。
+        let mut cloned_sprite = json!({
+            "workspaceData": {
+                "blocks": {
+                    "h0": {"id": "h0", "type": "on_running_group_activated", "parent_id": "", "is_output": false},
+                    "m": {"id": "m", "type": "mirror", "parent_id": "h0", "fields": {"sprite": "s"}, "is_output": false}
+                },
+                "connections": {"h0": {"m": {"type": "next"}}}
+            },
+            "resources": {
+                "sprites": [{
+                    "workspaceData": len_loop("on_running_group_activated", "xs")["workspaceData"].clone()
+                }]
+            },
+            "initialValues": {"xs": [1, 2]},
+            "procedures": []
+        });
+        assert_eq!(hoist::hoist_warp_reads(&mut cloned_sprite), 0);
+
+        // 10. tell 体内的引用不外提。
+        let mut in_tell = len_loop("on_running_group_activated", "xs");
+        in_tell["workspaceData"]["blocks"]["t"] = json!({"id": "t", "type": "tell", "parent_id": "lp", "fields": {"sprite": "other"}, "is_output": false});
+        in_tell["workspaceData"]["blocks"]["tl"] =
+            json!({"id": "tl", "type": "list_append", "parent_id": "t", "is_output": false});
+        in_tell["workspaceData"]["blocks"]["tlr"] = json!({"id": "tlr", "type": "pure_list_get", "parent_id": "tl", "fields": {"list": "xs"}, "is_output": true, "is_shadow": true});
+        in_tell["workspaceData"]["blocks"]["tv"] = json!({"id": "tv", "type": "math_number", "parent_id": "tl", "fields": {"NUM": "1"}, "is_output": true});
+        in_tell["workspaceData"]["connections"]["lp"]["t"] = json!({"type": "next"});
+        in_tell["workspaceData"]["connections"]["t"] = json!({"tl": statement("DO")});
+        in_tell["workspaceData"]["connections"]["tl"] =
+            json!({"tlr": input("list"), "tv": input("list_item_value")});
+        assert_eq!(hoist::hoist_warp_reads(&mut in_tell), 0);
+
+        // 11. list_get 逃逸到变量赋值（别名）不外提。
+        let mut escaped_list = len_loop("on_running_group_activated", "xs");
+        escaped_list["workspaceData"]["blocks"]["alias"] = json!({
+            "id": "alias", "type": "variables_set", "parent_id": "lp", "fields": {"variable": "__alias"}, "is_output": false
+        });
+        escaped_list["workspaceData"]["blocks"]["lg"] = json!({
+            "id": "lg", "type": "list_get", "parent_id": "alias", "fields": {"list": "xs"}, "is_output": true
+        });
+        escaped_list["workspaceData"]["connections"]["lp"]["alias"] = json!({"type": "next"});
+        escaped_list["workspaceData"]["connections"]["alias"] = json!({"lg": input("value")});
+        assert_eq!(hoist::hoist_warp_reads(&mut escaped_list), 0);
+
+        // 12. 循环内修改同一列表（append/insert/delete/replace/copy target/动态写）不外提。
+        for write_kind in [
+            "list_append",
+            "list_insert_value",
+            "replace_list_item",
+            "delete_list_item",
+            "list_copy",
+        ] {
+            let mut mut_in_loop = len_loop("on_running_group_activated", "xs");
+            mut_in_loop["workspaceData"]["blocks"]["wr"] = json!({
+                "id": "wr", "type": write_kind, "parent_id": "lp", "fields": {"item": "all"}, "is_output": false
+            });
+            mut_in_loop["workspaceData"]["blocks"]["wlr"] = json!({
+                "id": "wlr", "type": "pure_list_get", "parent_id": "wr", "fields": {"list": "xs"}, "is_output": true, "is_shadow": true
+            });
+            let slot = if write_kind == "list_copy" {
+                "target_list"
+            } else {
+                "list"
+            };
+            mut_in_loop["workspaceData"]["connections"]["s1"]["wr"] = json!({"type": "next"});
+            mut_in_loop["workspaceData"]["connections"]["wr"] = json!({"wlr": input(slot)});
+            if write_kind == "list_copy" {
+                mut_in_loop["workspaceData"]["blocks"]["wsrc"] = json!({
+                    "id": "wsrc", "type": "pure_list_get", "parent_id": "wr", "fields": {"list": "ys"}, "is_output": true, "is_shadow": true
+                });
+                mut_in_loop["workspaceData"]["connections"]["wr"]["wsrc"] = input("list");
+            }
+            assert_eq!(
+                hoist::hoist_warp_reads(&mut mut_in_loop),
+                0,
+                "{write_kind} inside loop must block hoisting"
+            );
+        }
+
+        // 动态目标列表写（list_append 的 list 输入是 variables_get）阻止本循环外提。
+        let mut dyn_write = len_loop("on_running_group_activated", "xs");
+        dyn_write["workspaceData"]["blocks"]["wr"] =
+            json!({"id": "wr", "type": "list_append", "parent_id": "lp", "is_output": false});
+        dyn_write["workspaceData"]["blocks"]["wvar"] = json!({
+            "id": "wvar", "type": "variables_get", "parent_id": "wr", "fields": {"variable": "__dyn"}, "is_output": true
+        });
+        dyn_write["workspaceData"]["blocks"]["wv"] = json!({"id": "wv", "type": "math_number", "parent_id": "wr", "fields": {"NUM": "1"}, "is_output": true});
+        dyn_write["workspaceData"]["connections"]["s1"]["wr"] = json!({"type": "next"});
+        dyn_write["workspaceData"]["connections"]["wr"] =
+            json!({"wvar": input("list"), "wv": input("list_item_value")});
+        assert_eq!(hoist::hoist_warp_reads(&mut dyn_write), 0);
+
+        // 13. 循环内出现未知过程调用或未知积木时跳过整块循环。
+        for (unsafe_id, unsafe_block, edge_parent, edge_slot) in [
+            (
+                "call_stmt",
+                json!({"id": "call_stmt", "type": "procedures_2_callnoreturn", "parent_id": "lp", "is_output": false}),
+                "s1",
+                json!({"type": "next"}),
+            ),
+            (
+                "unk_stmt",
+                json!({"id": "unk_stmt", "type": "mystery_plugin_stmt", "parent_id": "lp", "is_output": false}),
+                "s1",
+                json!({"type": "next"}),
+            ),
+            (
+                "call_expr",
+                json!({"id": "call_expr", "type": "procedures_2_callreturn", "parent_id": "lp", "is_output": true}),
+                "lp",
+                input("times"),
+            ),
+            (
+                "unk_expr",
+                json!({"id": "unk_expr", "type": "mystery_plugin_expr", "parent_id": "lp", "is_output": true}),
+                "lp",
+                input("times"),
+            ),
+        ] {
+            let mut unsafe_var = ro_loop("on_running_group_activated", "g");
+            unsafe_var["workspaceData"]["blocks"][unsafe_id] = unsafe_block.clone();
+            if edge_slot == input("times") {
+                unsafe_var["workspaceData"]["connections"][edge_parent]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("times");
+            }
+            unsafe_var["workspaceData"]["connections"][edge_parent][unsafe_id] = edge_slot.clone();
+            assert_eq!(
+                hoist::hoist_warp_reads(&mut unsafe_var),
+                0,
+                "{unsafe_id} must block variable hoist"
+            );
+
+            let mut unsafe_list = len_loop("on_running_group_activated", "xs");
+            unsafe_list["workspaceData"]["blocks"][unsafe_id] = unsafe_block;
+            if edge_slot == input("times") {
+                unsafe_list["workspaceData"]["connections"][edge_parent]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("times");
+            }
+            unsafe_list["workspaceData"]["connections"][edge_parent][unsafe_id] = edge_slot;
+            assert_eq!(
+                hoist::hoist_warp_reads(&mut unsafe_list),
+                0,
+                "{unsafe_id} must block list length hoist"
+            );
+        }
+
+        // 14. 外层 warp 含未知过程调用被跳过时，内层安全 warp 仍可独立外提。
+        let mut nested = report(
+            "on_running_group_activated",
+            &["w_outer"],
+            vec![
+                block("w_outer", "hat", "warp", json!({}), false),
+                block(
+                    "call",
+                    "w_outer",
+                    "procedures_2_callnoreturn",
+                    json!({}),
+                    false,
+                ),
+                block("w_inner", "call", "warp", json!({}), false),
+                block("lp", "w_inner", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                var("s1", "lp", "variables_set", "__total"),
+                var("g1", "s1", "variables_get", "g"),
+            ],
+            edges(&[
+                ("w_outer", "call", statement("DO")),
+                ("call", "w_inner", json!({"type": "next"})),
+                ("w_inner", "lp", statement("DO")),
+                ("lp", "times", input("times")),
+                ("lp", "s1", statement("DO")),
+                ("s1", "g1", input("value")),
+            ]),
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut nested), 1);
+        let gn = Graph::lift(&nested["workspaceData"]).unwrap();
+        let outer_do = collect_chain(&gn, gn.statement("w_outer", "DO"));
+        assert_eq!(outer_do, vec!["call", "w_inner"]);
+        let inner_do = collect_chain(&gn, gn.statement("w_inner", "DO"));
+        assert_eq!(inner_do.len(), 2);
+        assert_eq!(gn.kind(&inner_do[0]), "variables_set");
+        assert_eq!(gn.field(&inner_do[0], "variable"), "__nekoc_ts_hoist_0");
+        assert_eq!(inner_do[1], "lp");
+        assert_eq!(gn.field("g1", "variable"), "__nekoc_ts_hoist_0");
+    }
+}
