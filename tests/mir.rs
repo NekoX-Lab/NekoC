@@ -3009,6 +3009,402 @@ mod sink {
         assert_eq!(sg.field(&chain[3], "variable"), "g");
         assert_eq!(chain[4], "call_ext");
     }
+
+    #[test]
+    fn flushes_only_dirty_variables_across_branches_loops_and_unmodified_skip() {
+        // 1. 未写变量不写回：g = 1; h = 2; h = 4; wait(1); g = 3; wait(1);
+        //    第一个 wait 前写回 g 和 h；第二个 wait 前只写回 g，未写过的 h 不写回；末尾无写回。
+        let r = report(
+            "on_running_group_activated",
+            &["s1", "h1", "h2", "w1", "s3", "w2"],
+            vec![
+                var("s1", "hat", "variables_set", "g"),
+                num("n1", "s1", "1"),
+                var("h1", "s1", "variables_set", "h"),
+                num("n2", "h1", "2"),
+                var("h2", "h1", "variables_set", "h"),
+                num("n4", "h2", "4"),
+                block("w1", "h2", "wait", json!({}), false),
+                num("wt1", "w1", "1"),
+                var("s3", "w1", "variables_set", "g"),
+                num("n3", "s3", "3"),
+                block("w2", "s3", "wait", json!({}), false),
+                num("wt2", "w2", "1"),
+            ],
+            edges(&[
+                ("s1", "n1", input("value")),
+                ("h1", "n2", input("value")),
+                ("h2", "n4", input("value")),
+                ("w1", "wt1", input("time")),
+                ("s3", "n3", input("value")),
+                ("w2", "wt2", input("time")),
+            ]),
+        );
+        let optimized = optimize_report_for_kn(&r);
+        assert_eq!(optimized["optimization"]["sunk"], 2);
+        let g = Graph::lift(&optimized["workspaceData"]).unwrap();
+        let chain = collect_chain(&g, g.next("hat"));
+        // decl -> load(g) -> load(h) -> s1 -> h1 -> h2 -> flush(g) -> flush(h) -> w1 -> s3 -> flush(g) -> w2
+        assert_eq!(chain.len(), 12);
+        assert_eq!(g.kind(&chain[0]), "script_variables");
+        assert_eq!(chain[3], "s1");
+        assert_eq!(chain[5], "h2");
+        assert_eq!(g.kind(&chain[6]), "variables_set");
+        assert_eq!(g.field(&chain[6], "variable"), "g");
+        assert_eq!(g.kind(&chain[7]), "variables_set");
+        assert_eq!(g.field(&chain[7], "variable"), "h");
+        assert_eq!(chain[8], "w1");
+        assert_eq!(chain[9], "s3");
+        assert_eq!(g.kind(&chain[10]), "variables_set");
+        assert_eq!(g.field(&chain[10], "variable"), "g");
+        assert_eq!(chain[11], "w2");
+
+        // 2. 分支一边写 → 写回；另一边未写的变量不写回。
+        let mut branch_r = report(
+            "on_running_group_activated",
+            &["g0", "h0", "h1", "w1", "ifb", "w2"],
+            vec![
+                var("g0", "hat", "variables_set", "g"),
+                num("n0", "g0", "0"),
+                var("h0", "g0", "variables_set", "h"),
+                num("hn0", "h0", "0"),
+                var("h1", "h0", "variables_set", "h"),
+                num("hn1", "h1", "1"),
+                block("w1", "h1", "wait", json!({}), false),
+                num("wt1", "w1", "1"),
+                block("ifb", "w1", "controls_if", json!({}), false),
+                var("cond", "ifb", "variables_get", "c"),
+                var("g1", "ifb", "variables_set", "g"),
+                num("n1", "g1", "1"),
+                block("w2", "ifb", "wait", json!({}), false),
+                num("wt2", "w2", "1"),
+            ],
+            edges(&[
+                ("g0", "n0", input("value")),
+                ("h0", "hn0", input("value")),
+                ("h1", "hn1", input("value")),
+                ("w1", "wt1", input("time")),
+                ("ifb", "cond", input("IF0")),
+                ("ifb", "g1", statement("DO0")),
+                ("g1", "n1", input("value")),
+                ("w2", "wt2", input("time")),
+            ]),
+        );
+        branch_r["initialValues"] = json!({"g": 0, "h": 0, "c": 1});
+        let branch_opt = optimize_report_for_kn(&branch_r);
+        assert_eq!(branch_opt["optimization"]["sunk"], 2);
+        let bg = Graph::lift(&branch_opt["workspaceData"]).unwrap();
+        let bchain = collect_chain(&bg, bg.next("hat"));
+        // decl -> load(g) -> load(h) -> g0 -> h0 -> h1 -> flush(g) -> flush(h) -> w1 -> ifb -> flush(g) -> w2
+        assert_eq!(bchain.len(), 12);
+        assert_eq!(bchain[9], "ifb");
+        assert_eq!(bg.kind(&bchain[10]), "variables_set");
+        assert_eq!(bg.field(&bchain[10], "variable"), "g");
+        assert_eq!(bchain[11], "w2");
+
+        // 3. warp 循环不动点：warp { repeat(5) { h = 1; wait(1); g = 2; } }
+        //    g 在 wait(1) 之后写，绕回下轮入口使 wait(1) 前写回 g 与 h；循环末尾只写回 g，不写回 h。
+        let mut loop_r = report(
+            "on_running_group_activated",
+            &["w"],
+            vec![
+                block("w", "hat", "warp", json!({}), false),
+                block("lp", "w", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                var("sh", "lp", "variables_set", "h"),
+                num("nh", "sh", "1"),
+                block("w1", "sh", "wait", json!({}), false),
+                num("wt1", "w1", "1"),
+                var("sg", "w1", "variables_set", "g"),
+                num("ng", "sg", "2"),
+            ],
+            edges(&[
+                ("w", "lp", statement("DO")),
+                ("lp", "times", input("times")),
+                ("lp", "sh", statement("DO")),
+                ("sh", "nh", input("value")),
+                ("sh", "w1", json!({"type": "next"})),
+                ("w1", "wt1", input("time")),
+                ("w1", "sg", json!({"type": "next"})),
+                ("sg", "ng", input("value")),
+            ]),
+        );
+        loop_r["initialValues"] = json!({"g": 0, "h": 0});
+        let loop_opt = optimize_report_for_kn(&loop_r);
+        assert_eq!(loop_opt["optimization"]["sunk"], 2);
+        let lg = Graph::lift(&loop_opt["workspaceData"]).unwrap();
+        let ltop = collect_chain(&lg, lg.next("hat"));
+        assert_eq!(ltop.len(), 4);
+        let w_do = collect_chain(&lg, lg.statement("w", "DO"));
+        // lp -> flush(g)（h 在 wait(1) 前已写回，此处不写回）
+        assert_eq!(w_do.len(), 2);
+        assert_eq!(w_do[0], "lp");
+        assert_eq!(lg.kind(&w_do[1]), "variables_set");
+        assert_eq!(lg.field(&w_do[1], "variable"), "g");
+        let lp_do = collect_chain(&lg, lg.statement("lp", "DO"));
+        // sh -> flush(g) -> flush(h) -> w1 -> sg
+        assert_eq!(lp_do.len(), 5);
+        assert_eq!(lp_do[0], "sh");
+        assert_eq!(lg.field(&lp_do[1], "variable"), "g");
+        assert_eq!(lg.field(&lp_do[2], "variable"), "h");
+        assert_eq!(lp_do[3], "w1");
+        assert_eq!(lp_do[4], "sg");
+
+        // 4. warp 循环内 break 跳过 wait(1) 时，循环后仍需写回 break 前写过的 g。
+        let mut break_r = report(
+            "on_running_group_activated",
+            &["w"],
+            vec![
+                block("w", "hat", "warp", json!({}), false),
+                block("lp", "w", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                block("ifb", "lp", "controls_if", json!({}), false),
+                var("cond", "ifb", "variables_get", "c"),
+                var("sg", "ifb", "variables_set", "g"),
+                num("ng", "sg", "1"),
+                block("brk", "sg", "break", json!({}), false),
+                block("w1", "ifb", "wait", json!({}), false),
+                num("wt1", "w1", "1"),
+                var("sh", "w1", "variables_set", "h"),
+                num("nh", "sh", "2"),
+            ],
+            edges(&[
+                ("w", "lp", statement("DO")),
+                ("lp", "times", input("times")),
+                ("lp", "ifb", statement("DO")),
+                ("ifb", "cond", input("IF0")),
+                ("ifb", "sg", statement("DO0")),
+                ("sg", "ng", input("value")),
+                ("sg", "brk", json!({"type": "next"})),
+                ("ifb", "w1", json!({"type": "next"})),
+                ("w1", "wt1", input("time")),
+                ("w1", "sh", json!({"type": "next"})),
+                ("sh", "nh", input("value")),
+            ]),
+        );
+        break_r["initialValues"] = json!({"g": 0, "h": 0, "c": 1});
+        let break_opt = optimize_report_for_kn(&break_r);
+        assert_eq!(break_opt["optimization"]["sunk"], 2);
+        let brg = Graph::lift(&break_opt["workspaceData"]).unwrap();
+        let br_w_do = collect_chain(&brg, brg.statement("w", "DO"));
+        assert_eq!(br_w_do.len(), 3);
+        assert_eq!(br_w_do[0], "lp");
+        assert_eq!(brg.field(&br_w_do[1], "variable"), "g");
+        assert_eq!(brg.field(&br_w_do[2], "variable"), "h");
+    }
+
+    #[test]
+    fn flushes_procedure_writes_precisely_across_calls_and_yields() {
+        // 1. 过程写了 g → 调用后写回 g，未写 h → 不写回 h。
+        let mut r1 = report(
+            "on_running_group_activated",
+            &["s1", "h1", "h2", "w1", "call", "w2"],
+            vec![
+                var("s1", "hat", "variables_set", "g"),
+                num("n1", "s1", "1"),
+                var("h1", "s1", "variables_set", "h"),
+                num("n2", "h1", "2"),
+                var("h2", "h1", "variables_set", "h"),
+                num("n4", "h2", "4"),
+                block("w1", "h2", "wait", json!({}), false),
+                num("wt1", "w1", "1"),
+                block(
+                    "call",
+                    "w1",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_write_g"}),
+                    false,
+                ),
+                block("w2", "call", "wait", json!({}), false),
+                num("wt2", "w2", "1"),
+            ],
+            edges(&[
+                ("s1", "n1", input("value")),
+                ("h1", "n2", input("value")),
+                ("h2", "n4", input("value")),
+                ("w1", "wt1", input("time")),
+                ("w2", "wt2", input("time")),
+            ]),
+        );
+        r1["initialValues"] = json!({"g": 0, "h": 0});
+        r1["procedures"] = json!([{
+            "id": "p_write_g",
+            "name": "p_write_g",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_write_g"}, "is_output": false},
+                    "pg": {"id": "pg", "type": "variables_set", "parent_id": "def", "fields": {"variable": "g"}, "is_output": false},
+                    "pn": {"id": "pn", "type": "math_number", "parent_id": "pg", "fields": {"NUM": "9"}, "is_output": true}
+                },
+                "connections": {
+                    "def": {"pg": statement("STACK")},
+                    "pg": {"pn": input("value")}
+                }
+            }
+        }]);
+        let opt1 = optimize_report_for_kn(&r1);
+        assert_eq!(opt1["optimization"]["sunk"], 2);
+        let g1 = Graph::lift(&opt1["workspaceData"]).unwrap();
+        let chain1 = collect_chain(&g1, g1.next("hat"));
+        // decl -> load(g) -> load(h) -> s1 -> h1 -> h2 -> flush(g) -> flush(h) -> w1 -> call -> flush(g) -> w2
+        assert_eq!(chain1.len(), 12);
+        assert_eq!(chain1[9], "call");
+        assert_eq!(g1.kind(&chain1[10]), "variables_set");
+        assert_eq!(g1.field(&chain1[10], "variable"), "g");
+        assert_eq!(chain1[11], "w2");
+
+        // 2. 过程内让出点写回过程写过及入参脏集合的变量；必定写回过程返回后调用点清空已写回集合，
+        //    后续调用 p2 时不再重复写回 g、h，只写回 p2 之前写的 k。
+        let mut r2 = report(
+            "on_running_group_activated",
+            &["s1", "s2", "s2b", "c1", "s3", "c2"],
+            vec![
+                var("s1", "hat", "variables_set", "g"),
+                num("n1", "s1", "1"),
+                var("s2", "s1", "variables_set", "h"),
+                num("n2", "s2", "2"),
+                var("s2b", "s2", "variables_set", "h"),
+                num("n5", "s2b", "5"),
+                block(
+                    "c1",
+                    "s2b",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p1"}),
+                    false,
+                ),
+                var("s3", "c1", "variables_set", "k"),
+                num("n3", "s3", "3"),
+                block(
+                    "c2",
+                    "s3",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p2"}),
+                    false,
+                ),
+            ],
+            edges(&[
+                ("s1", "n1", input("value")),
+                ("s2", "n2", input("value")),
+                ("s2b", "n5", input("value")),
+                ("s3", "n3", input("value")),
+            ]),
+        );
+        r2["initialValues"] = json!({"g": 0, "h": 0, "k": 0});
+        r2["procedures"] = json!([
+            {
+                "id": "p1",
+                "name": "p1",
+                "workspaceData": {
+                    "blocks": {
+                        "def1": {"id": "def1", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p1"}, "is_output": false},
+                        "p1_inc": {"id": "p1_inc", "type": "change_variables", "parent_id": "def1", "fields": {"variable": "g", "increase": "increase"}, "is_output": false},
+                        "p1_one": {"id": "p1_one", "type": "math_number", "parent_id": "p1_inc", "fields": {"NUM": "1"}, "is_output": true},
+                        "p1_wait": {"id": "p1_wait", "type": "wait", "parent_id": "p1_inc", "is_output": false},
+                        "p1_wt": {"id": "p1_wt", "type": "math_number", "parent_id": "p1_wait", "fields": {"NUM": "1"}, "is_output": true}
+                    },
+                    "connections": {
+                        "def1": {"p1_inc": statement("STACK")},
+                        "p1_inc": {"p1_one": input("value"), "p1_wait": {"type": "next"}},
+                        "p1_wait": {"p1_wt": input("time")}
+                    }
+                }
+            },
+            {
+                "id": "p2",
+                "name": "p2",
+                "workspaceData": {
+                    "blocks": {
+                        "def2": {"id": "def2", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p2"}, "is_output": false},
+                        "p2_inc": {"id": "p2_inc", "type": "change_variables", "parent_id": "def2", "fields": {"variable": "k", "increase": "increase"}, "is_output": false},
+                        "p2_one": {"id": "p2_one", "type": "math_number", "parent_id": "p2_inc", "fields": {"NUM": "1"}, "is_output": true},
+                        "p2_wait": {"id": "p2_wait", "type": "wait", "parent_id": "p2_inc", "is_output": false},
+                        "p2_wt": {"id": "p2_wt", "type": "math_number", "parent_id": "p2_wait", "fields": {"NUM": "1"}, "is_output": true}
+                    },
+                    "connections": {
+                        "def2": {"p2_inc": statement("STACK")},
+                        "p2_inc": {"p2_one": input("value"), "p2_wait": {"type": "next"}},
+                        "p2_wait": {"p2_wt": input("time")}
+                    }
+                }
+            }
+        ]);
+        let opt2 = optimize_report_for_kn(&r2);
+        assert_eq!(opt2["optimization"]["sunk"], 3);
+        let sg = Graph::lift(&opt2["workspaceData"]).unwrap();
+        let top = collect_chain(&sg, sg.next("hat"));
+        // decl -> load(g) -> load(h) -> load(k) -> s1 -> s2 -> s2b -> c1 -> s3 -> c2（p2 已写回，末尾无多余写回）
+        assert_eq!(top.len(), 10);
+        assert_eq!(top[7], "c1");
+        assert_eq!(top[8], "s3");
+        assert_eq!(top[9], "c2");
+
+        let p1g = Graph::lift(&opt2["procedures"][0]["workspaceData"]).unwrap();
+        let p1_chain = collect_chain(&p1g, p1g.statement("def1", "STACK"));
+        // p1_inc -> flush(g) -> flush(h) -> p1_wait（不写回 k）
+        assert_eq!(p1_chain.len(), 4);
+        assert_eq!(p1_chain[0], "p1_inc");
+        assert_eq!(p1g.field(&p1_chain[1], "variable"), "g");
+        assert_eq!(p1g.field(&p1_chain[2], "variable"), "h");
+        assert_eq!(p1_chain[3], "p1_wait");
+
+        let p2g = Graph::lift(&opt2["procedures"][1]["workspaceData"]).unwrap();
+        let p2_chain = collect_chain(&p2g, p2g.statement("def2", "STACK"));
+        // p2_inc -> flush(k) -> p2_wait（不再重复写回 g、h）
+        assert_eq!(p2_chain.len(), 3);
+        assert_eq!(p2_chain[0], "p2_inc");
+        assert_eq!(p2g.field(&p2_chain[1], "variable"), "k");
+        assert_eq!(p2_chain[2], "p2_wait");
+    }
+
+    #[test]
+    fn sinks_verified_dunder_module_and_destructure_globals_but_keeps_unknown_excluded() {
+        let two_writes = |name: &str| {
+            let mut r = report(
+                "on_running_group_activated",
+                &["s1", "s2"],
+                vec![
+                    var("s1", "hat", "variables_set", name),
+                    num("n1", "s1", "1"),
+                    var("s2", "s1", "variables_set", name),
+                    num("n2", "s2", "2"),
+                ],
+                edges(&[("s1", "n1", input("value")), ("s2", "n2", input("value"))]),
+            );
+            r["initialValues"] = json!({name: 0});
+            r
+        };
+
+        for allowed in [
+            "__pd_color",
+            "__pf_x0",
+            "__pc_0_y",
+            "__arrDestructure1",
+            "__discardTimer",
+            "__flow_12_value",
+            "__flow_12_case",
+        ] {
+            let opt = optimize_report_for_kn(&two_writes(allowed));
+            assert_eq!(opt["optimization"]["sunk"], 1, "{allowed} should be sunk");
+            assert_eq!(
+                opt["optimization"]["scriptVariables"], 1,
+                "{allowed} shadow should promote"
+            );
+        }
+
+        for excluded in [
+            "__lib_state",
+            "__nekoc_pack_buf",
+            "__nekocFrame",
+            "__eventFrame_1",
+        ] {
+            let mut r = two_writes(excluded);
+            assert_eq!(
+                sink::sink_globals(&mut r),
+                0,
+                "{excluded} must stay excluded"
+            );
+        }
+    }
 }
 
 mod hoist {
