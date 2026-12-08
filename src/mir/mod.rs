@@ -8,6 +8,7 @@
 //! pass 的取舍按官方 Kitten N 运行时的实测代价来定，见 docs/compiler-ir-design.md。
 pub mod constprop;
 pub mod cse;
+mod effects;
 pub mod fold;
 pub mod forward;
 pub mod hoist;

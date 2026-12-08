@@ -1693,6 +1693,463 @@ mod cse {
             0
         );
     }
+
+    #[test]
+    fn cross_statement_cse_crosses_non_yielding_procs_and_stops_at_yielding_or_conflicting_procs() {
+        // 1. 跨越不让出、只写无关变量 h 与无关列表 ys 的非独占过程调用，合并 g + 1 并提升为脚本变量。
+        let mut cross_proc = report(
+            &["s1", "call", "s2"],
+            vec![
+                var("s1", "hat", "variables_set", "a"),
+                add("a1", "s1"),
+                var("g1", "a1", "variables_get", "g"),
+                num("n1", "a1", "1"),
+                block(
+                    "call",
+                    "s1",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_other"}),
+                    false,
+                ),
+                var("s2", "call", "variables_set", "b"),
+                add("a2", "s2"),
+                var("g2", "a2", "variables_get", "g"),
+                num("n2", "a2", "1"),
+            ],
+            edges(&[
+                ("s1", "a1", input("value")),
+                ("a1", "g1", input("A")),
+                ("a1", "n1", input("B")),
+                ("s2", "a2", input("value")),
+                ("a2", "g2", input("A")),
+                ("a2", "n2", input("B")),
+            ]),
+        );
+        cross_proc["initialValues"] = json!({"g": 1, "h": 0, "a": 0, "b": 0, "ys": [1]});
+        cross_proc["procedures"] = json!([{
+            "id": "p_other",
+            "name": "p_other",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_other"}, "is_output": false},
+                    "wh": {"id": "wh", "type": "variables_set", "parent_id": "def", "fields": {"variable": "h"}, "is_output": false},
+                    "hn": {"id": "hn", "type": "math_number", "parent_id": "wh", "fields": {"NUM": "2"}, "is_output": true},
+                    "app": {"id": "app", "type": "list_append", "parent_id": "wh", "is_output": false},
+                    "yl": {"id": "yl", "type": "pure_list_get", "parent_id": "app", "fields": {"list": "ys"}, "is_output": true, "is_shadow": true},
+                    "yv": {"id": "yv", "type": "math_number", "parent_id": "app", "fields": {"NUM": "9"}, "is_output": true},
+                },
+                "connections": {
+                    "def": {"wh": statement("STACK")},
+                    "wh": {"hn": input("value"), "app": {"type": "next"}},
+                    "app": {"yl": input("list"), "yv": input("list_item_value")},
+                }
+            }
+        }]);
+        cross_proc["resources"] = json!({
+            "sprites": [{
+                "workspaceData": {
+                    "blocks": {
+                        "h2": {"id": "h2", "type": "on_keydown", "parent_id": "", "is_output": false},
+                        "c2": {"id": "c2", "type": "procedures_2_callnoreturn", "parent_id": "h2", "fields": {"NAME": "p_other"}, "is_output": false},
+                    },
+                    "connections": {"h2": {"c2": {"type": "next"}}}
+                }
+            }]
+        });
+        assert_eq!(cse::eliminate_common_subexpressions(&mut cross_proc), 1);
+        assert_eq!(storage::promote_temporaries(&mut cross_proc), 1);
+        let g = graph(&cross_proc);
+        let decl = g.next("hat").unwrap();
+        assert_eq!(g.kind(decl), "script_variables");
+        let tmp = g
+            .field(g.input(decl, "PARAMS0").unwrap(), "TEXT")
+            .to_owned();
+        assert!(tmp.starts_with("__nekoc_ts_cse_"));
+        let cse_set = g.next(decl).unwrap();
+        assert_eq!(g.kind(cse_set), "variables_set");
+        assert_eq!(g.field(cse_set, "variable"), storage::descriptor(&tmp));
+        assert_eq!(g.input(cse_set, "value"), Some("a1"));
+        assert_eq!(g.kind("a1"), "math_arithmetic");
+        assert_eq!(g.next(cse_set), Some("s1"));
+        assert_eq!(g.next("s1"), Some("call"));
+        assert_eq!(g.next("call"), Some("s2"));
+        let s1_rhs = g.input("s1", "value").unwrap();
+        assert_eq!(g.kind(s1_rhs), "script_variables_value");
+        assert_eq!(g.field(s1_rhs, "TEXT"), tmp);
+        assert_eq!(g.kind("a2"), "script_variables_value");
+        assert_eq!(g.field("a2", "TEXT"), tmp);
+        assert!(g.block("g2").is_none() && g.block("n2").is_none());
+
+        // 2. 过程传递写 g 阻断 g 的跨调用合并，但无关全局变量 z 仍可跨越该调用。
+        let mut partial_block = report(
+            &["s0", "s1", "call", "s2", "s3"],
+            vec![
+                var("s0", "hat", "variables_set", "x"),
+                var("z1", "s0", "variables_get", "z"),
+                var("s1", "s0", "variables_set", "a"),
+                var("g1", "s1", "variables_get", "g"),
+                block(
+                    "call",
+                    "s1",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_outer"}),
+                    false,
+                ),
+                var("s2", "call", "variables_set", "b"),
+                var("g2", "s2", "variables_get", "g"),
+                var("s3", "s2", "variables_set", "y"),
+                var("z2", "s3", "variables_get", "z"),
+            ],
+            edges(&[
+                ("s0", "z1", input("value")),
+                ("s1", "g1", input("value")),
+                ("s2", "g2", input("value")),
+                ("s3", "z2", input("value")),
+            ]),
+        );
+        partial_block["initialValues"] = json!({"g": 1, "z": 2, "a": 0, "b": 0, "x": 0, "y": 0});
+        partial_block["procedures"] = json!([
+            {
+                "id": "p_outer",
+                "name": "p_outer",
+                "workspaceData": {
+                    "blocks": {
+                        "def1": {"id": "def1", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_outer"}, "is_output": false},
+                        "c_in": {"id": "c_in", "type": "procedures_2_callnoreturn", "parent_id": "def1", "fields": {"NAME": "p_inner"}, "is_output": false},
+                    },
+                    "connections": {"def1": {"c_in": statement("STACK")}}
+                }
+            },
+            {
+                "id": "p_inner",
+                "name": "p_inner",
+                "workspaceData": {
+                    "blocks": {
+                        "def2": {"id": "def2", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_inner"}, "is_output": false},
+                        "wg": {"id": "wg", "type": "variables_set", "parent_id": "def2", "fields": {"variable": "g"}, "is_output": false},
+                        "gn": {"id": "gn", "type": "math_number", "parent_id": "wg", "fields": {"NUM": "5"}, "is_output": true},
+                    },
+                    "connections": {"def2": {"wg": statement("STACK")}, "wg": {"gn": input("value")}}
+                }
+            }
+        ]);
+        assert_eq!(cse::eliminate_common_subexpressions(&mut partial_block), 1);
+        let gp = graph(&partial_block);
+        let cse_z = gp.next("hat").unwrap();
+        assert_eq!(gp.kind(cse_z), "variables_set");
+        assert_eq!(gp.field(gp.input(cse_z, "value").unwrap(), "variable"), "z");
+        assert_eq!(gp.next(cse_z), Some("s0"));
+        assert_eq!(gp.field("g1", "variable"), "g");
+        assert_eq!(gp.field("g2", "variable"), "g");
+
+        // 3. 会让出的过程（wait / 非 warp 循环 / 未知积木）仍然是 CSE 边界。
+        for (proc_blocks, proc_edges) in [
+            (
+                json!({
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_yield"}, "is_output": false},
+                    "w": {"id": "w", "type": "wait", "parent_id": "def", "is_output": false},
+                    "wt": {"id": "wt", "type": "math_number", "parent_id": "w", "fields": {"NUM": "1"}, "is_output": true},
+                }),
+                json!({"def": {"w": statement("STACK")}, "w": {"wt": input("time")}}),
+            ),
+            (
+                json!({
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_yield"}, "is_output": false},
+                    "lp": {"id": "lp", "type": "repeat_n_times", "parent_id": "def", "is_output": false},
+                    "n": {"id": "n", "type": "math_number", "parent_id": "lp", "fields": {"NUM": "2"}, "is_output": true},
+                    "noop": {"id": "noop", "type": "kitten4_noop", "parent_id": "lp", "is_output": false},
+                }),
+                json!({"def": {"lp": statement("STACK")}, "lp": {"n": input("times"), "noop": statement("DO")}}),
+            ),
+            (
+                json!({
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_yield"}, "is_output": false},
+                    "unk": {"id": "unk", "type": "mystery_plugin_stmt", "parent_id": "def", "is_output": false},
+                }),
+                json!({"def": {"unk": statement("STACK")}}),
+            ),
+        ] {
+            let mut yield_case = report(
+                &["s1", "call", "s2"],
+                vec![
+                    var("s1", "hat", "variables_set", "a"),
+                    var("g1", "s1", "variables_get", "g"),
+                    block(
+                        "call",
+                        "s1",
+                        "procedures_2_callnoreturn",
+                        json!({"NAME": "p_yield"}),
+                        false,
+                    ),
+                    var("s2", "call", "variables_set", "b"),
+                    var("g2", "s2", "variables_get", "g"),
+                ],
+                edges(&[("s1", "g1", input("value")), ("s2", "g2", input("value"))]),
+            );
+            yield_case["procedures"] = json!([{
+                "id": "p_yield",
+                "name": "p_yield",
+                "workspaceData": {"blocks": proc_blocks, "connections": proc_edges}
+            }]);
+            assert_eq!(cse::eliminate_common_subexpressions(&mut yield_case), 0);
+        }
+    }
+
+    #[test]
+    fn composite_pure_expressions_greedy_cse_cost_gate_and_impure_rejection() {
+        let x_var = "__nekoc_ts_1_x";
+        let y_var = "__nekoc_ts_1_y";
+        let mul = |id: &str, parent: &str| {
+            block(
+                id,
+                parent,
+                "math_arithmetic",
+                json!({"type": "multiply"}),
+                true,
+            )
+        };
+
+        // 1. 最大公共子树贪心匹配：s1 = (x+y)*2, s2 = (x+y)*2 + 1, s3 = (x+y) + 5
+        //    先提 (x+y)*2（size=5），再提复用的 x+y（size=3）。
+        let mut greedy = report(
+            &["ix", "iy", "s1", "s2", "s3"],
+            vec![
+                var("ix", "hat", "variables_set", x_var),
+                var("px", "ix", "variables_get", "p_in1"),
+                var("iy", "ix", "variables_set", y_var),
+                var("py", "iy", "variables_get", "p_in2"),
+                var("s1", "iy", "variables_set", "a"),
+                mul("m1", "s1"),
+                add("xy1", "m1"),
+                var("x1", "xy1", "variables_get", x_var),
+                var("y1", "xy1", "variables_get", y_var),
+                num("two1", "m1", "2"),
+                var("s2", "s1", "variables_set", "b"),
+                add("b_add", "s2"),
+                mul("m2", "b_add"),
+                add("xy2", "m2"),
+                var("x2", "xy2", "variables_get", x_var),
+                var("y2", "xy2", "variables_get", y_var),
+                num("two2", "m2", "2"),
+                num("one2", "b_add", "1"),
+                var("s3", "s2", "variables_set", "c"),
+                add("c_add", "s3"),
+                add("xy3", "c_add"),
+                var("x3", "xy3", "variables_get", x_var),
+                var("y3", "xy3", "variables_get", y_var),
+                num("five3", "c_add", "5"),
+            ],
+            edges(&[
+                ("ix", "px", input("value")),
+                ("iy", "py", input("value")),
+                ("s1", "m1", input("value")),
+                ("m1", "xy1", input("A")),
+                ("m1", "two1", input("B")),
+                ("xy1", "x1", input("A")),
+                ("xy1", "y1", input("B")),
+                ("s2", "b_add", input("value")),
+                ("b_add", "m2", input("A")),
+                ("b_add", "one2", input("B")),
+                ("m2", "xy2", input("A")),
+                ("m2", "two2", input("B")),
+                ("xy2", "x2", input("A")),
+                ("xy2", "y2", input("B")),
+                ("s3", "c_add", input("value")),
+                ("c_add", "xy3", input("A")),
+                ("c_add", "five3", input("B")),
+                ("xy3", "x3", input("A")),
+                ("xy3", "y3", input("B")),
+            ]),
+        );
+        greedy["initialValues"] = json!({"p_in1": 3, "p_in2": 4, "a": 0, "b": 0, "c": 0});
+        assert_eq!(cse::eliminate_common_subexpressions(&mut greedy), 2);
+        assert_eq!(storage::promote_temporaries(&mut greedy), 4);
+        let gg = graph(&greedy);
+        let decl = gg.next("hat").unwrap();
+        assert_eq!(gg.kind(decl), "script_variables");
+        assert_eq!(gg.next(decl), Some("ix"));
+        assert_eq!(gg.next("ix"), Some("iy"));
+        let cse_xy = gg.next("iy").unwrap();
+        let cse_mul = gg.next(cse_xy).unwrap();
+        assert_eq!(gg.next(cse_mul), Some("s1"));
+        assert_eq!(gg.next("s1"), Some("s2"));
+        assert_eq!(gg.next("s2"), Some("s3"));
+        assert_eq!(gg.input(cse_xy, "value"), Some("xy1"));
+        assert_eq!(gg.input(cse_mul, "value"), Some("m1"));
+        let xy_tmp = {
+            let v = gg.field(cse_xy, "variable");
+            let parsed: Value = serde_json::from_str(v).unwrap();
+            parsed["name"].as_str().unwrap().to_owned()
+        };
+        assert!(xy_tmp.starts_with("__nekoc_ts_cse_"));
+        let mul_tmp = {
+            let v = gg.field(cse_mul, "variable");
+            let parsed: Value = serde_json::from_str(v).unwrap();
+            parsed["name"].as_str().unwrap().to_owned()
+        };
+        assert!(mul_tmp.starts_with("__nekoc_ts_cse_"));
+        assert_eq!(
+            gg.kind(gg.input("m1", "A").unwrap()),
+            "script_variables_value"
+        );
+        assert_eq!(gg.field(gg.input("m1", "A").unwrap(), "TEXT"), xy_tmp);
+        assert_eq!(
+            gg.kind(gg.input("s1", "value").unwrap()),
+            "script_variables_value"
+        );
+        assert_eq!(gg.field(gg.input("s1", "value").unwrap(), "TEXT"), mul_tmp);
+        assert_eq!(gg.kind("m2"), "script_variables_value");
+        assert_eq!(gg.field("m2", "TEXT"), mul_tmp);
+        assert_eq!(gg.kind("xy3"), "script_variables_value");
+        assert_eq!(gg.field("xy3", "TEXT"), xy_tmp);
+
+        // 2. 代价门控：x + 1（1.63 µs）重复 2 次不划算（3.39 > 3.26），重复 3 次才合并（4.02 < 4.89）。
+        let mut two_x_plus_1 = report(
+            &["ix", "s1", "s2"],
+            vec![
+                var("ix", "hat", "variables_set", x_var),
+                var("px", "ix", "variables_get", "p_in1"),
+                var("s1", "ix", "variables_set", "a"),
+                add("a1", "s1"),
+                var("x1", "a1", "variables_get", x_var),
+                num("n1", "a1", "1"),
+                var("s2", "s1", "variables_set", "b"),
+                add("a2", "s2"),
+                var("x2", "a2", "variables_get", x_var),
+                num("n2", "a2", "1"),
+            ],
+            edges(&[
+                ("ix", "px", input("value")),
+                ("s1", "a1", input("value")),
+                ("a1", "x1", input("A")),
+                ("a1", "n1", input("B")),
+                ("s2", "a2", input("value")),
+                ("a2", "x2", input("A")),
+                ("a2", "n2", input("B")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut two_x_plus_1), 0);
+
+        let mut three_x_plus_1 = report(
+            &["ix", "s1", "s2", "s3"],
+            vec![
+                var("ix", "hat", "variables_set", x_var),
+                var("px", "ix", "variables_get", "p_in1"),
+                var("s1", "ix", "variables_set", "a"),
+                add("a1", "s1"),
+                var("x1", "a1", "variables_get", x_var),
+                num("n1", "a1", "1"),
+                var("s2", "s1", "variables_set", "b"),
+                add("a2", "s2"),
+                var("x2", "a2", "variables_get", x_var),
+                num("n2", "a2", "1"),
+                var("s3", "s2", "variables_set", "c"),
+                add("a3", "s3"),
+                var("x3", "a3", "variables_get", x_var),
+                num("n3", "a3", "1"),
+            ],
+            edges(&[
+                ("ix", "px", input("value")),
+                ("s1", "a1", input("value")),
+                ("a1", "x1", input("A")),
+                ("a1", "n1", input("B")),
+                ("s2", "a2", input("value")),
+                ("a2", "x2", input("A")),
+                ("a2", "n2", input("B")),
+                ("s3", "a3", input("value")),
+                ("a3", "x3", input("A")),
+                ("a3", "n3", input("B")),
+            ]),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut three_x_plus_1), 1);
+
+        // 3. 含 random_num / timer / check_key 的表达式绝不处理。
+        for (impure_kind, impure_fields, impure_blocks, impure_edges) in [
+            (
+                "random_num",
+                json!({}),
+                vec![
+                    num("r1a", "imp1", "1"),
+                    num("r1b", "imp1", "10"),
+                    num("r2a", "imp2", "1"),
+                    num("r2b", "imp2", "10"),
+                ],
+                vec![
+                    ("imp1", "r1a", input("A")),
+                    ("imp1", "r1b", input("B")),
+                    ("imp2", "r2a", input("A")),
+                    ("imp2", "r2b", input("B")),
+                ],
+            ),
+            ("timer", json!({}), vec![], vec![]),
+            ("check_key", json!({"key": "space"}), vec![], vec![]),
+        ] {
+            let mut blocks = vec![
+                var("ix", "hat", "variables_set", x_var),
+                var("px", "ix", "variables_get", "p_in1"),
+                var("s1", "ix", "variables_set", "a"),
+                add("a1", "s1"),
+                block("imp1", "a1", impure_kind, impure_fields.clone(), true),
+                var("x1", "a1", "variables_get", x_var),
+                var("s2", "s1", "variables_set", "b"),
+                add("a2", "s2"),
+                block("imp2", "a2", impure_kind, impure_fields, true),
+                var("x2", "a2", "variables_get", x_var),
+            ];
+            blocks.extend(impure_blocks);
+            let mut el = vec![
+                ("ix", "px", input("value")),
+                ("s1", "a1", input("value")),
+                ("a1", "imp1", input("A")),
+                ("a1", "x1", input("B")),
+                ("s2", "a2", input("value")),
+                ("a2", "imp2", input("A")),
+                ("a2", "x2", input("B")),
+            ];
+            el.extend(impure_edges);
+            let mut impure_r = report(&["ix", "s1", "s2"], blocks, edges(&el));
+            assert_eq!(
+                cse::eliminate_common_subexpressions(&mut impure_r),
+                0,
+                "{impure_kind} must not be CSE'd"
+            );
+        }
+
+        // 4. 只在条件分支内出现的 list_item 不跨分支提前求值。
+        let mut branch_list_item = report(
+            &["if1", "if2"],
+            vec![
+                block("if1", "hat", "controls_if", json!({}), false),
+                var("c1", "if1", "variables_get", "cond1"),
+                var("s1", "if1", "variables_set", "a"),
+                block("it1", "s1", "list_item", json!({"item": "any"}), true),
+                list_ref("l1", "it1", "xs"),
+                num("n1", "it1", "1"),
+                block("if2", "if1", "controls_if", json!({}), false),
+                var("c2", "if2", "variables_get", "cond2"),
+                var("s2", "if2", "variables_set", "b"),
+                block("it2", "s2", "list_item", json!({"item": "any"}), true),
+                list_ref("l2", "it2", "xs"),
+                num("n2", "it2", "1"),
+            ],
+            edges(&[
+                ("if1", "c1", input("IF0")),
+                ("if1", "s1", statement("DO0")),
+                ("s1", "it1", input("value")),
+                ("it1", "l1", input("list")),
+                ("it1", "n1", input("list_index")),
+                ("if2", "c2", input("IF0")),
+                ("if2", "s2", statement("DO0")),
+                ("s2", "it2", input("value")),
+                ("it2", "l2", input("list")),
+                ("it2", "n2", input("list_index")),
+            ]),
+        );
+        assert_eq!(
+            cse::eliminate_common_subexpressions(&mut branch_list_item),
+            0
+        );
+    }
 }
 
 mod constprop {
@@ -4280,5 +4737,498 @@ mod hoist {
         assert_eq!(gn.field(&inner_do[0], "variable"), "__nekoc_ts_hoist_0");
         assert_eq!(inner_do[1], "lp");
         assert_eq!(gn.field("g1", "variable"), "__nekoc_ts_hoist_0");
+    }
+
+    #[test]
+    fn hoists_across_non_conflicting_proc_calls_and_recursive_fixed_point() {
+        // 1. 循环内调用写无关全局变量 h 和无关列表 ys 的过程，仍外提循环不变的 g 与 list_length(xs)。
+        let mut disjoint_proc = report(
+            "on_running_group_activated",
+            &["set_g", "push_xs", "lp"],
+            vec![
+                var("set_g", "hat", "variables_set", "g"),
+                num("g0", "set_g", "7"),
+                block("push_xs", "set_g", "list_append", json!({}), false),
+                list_ref("xl", "push_xs", "xs"),
+                num("xv", "push_xs", "3"),
+                block("lp", "push_xs", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                block(
+                    "inc",
+                    "lp",
+                    "change_variables",
+                    json!({"variable": "__total", "increase": "increase"}),
+                    false,
+                ),
+                block(
+                    "sum",
+                    "inc",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                var("get_g", "sum", "variables_get", "g"),
+                block("len_xs", "sum", "list_length", json!({}), true),
+                list_ref("lr", "len_xs", "xs"),
+                block(
+                    "call",
+                    "inc",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_write_other"}),
+                    false,
+                ),
+            ],
+            edges(&[
+                ("set_g", "g0", input("value")),
+                ("push_xs", "xl", input("list")),
+                ("push_xs", "xv", input("list_item_value")),
+                ("lp", "times", input("times")),
+                ("lp", "inc", statement("DO")),
+                ("inc", "sum", input("value")),
+                ("sum", "get_g", input("A")),
+                ("sum", "len_xs", input("B")),
+                ("len_xs", "lr", input("list")),
+                ("inc", "call", json!({"type": "next"})),
+            ]),
+        );
+        disjoint_proc["procedures"] = json!([{
+            "id": "p_write_other",
+            "name": "p_write_other",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_write_other"}, "is_output": false},
+                    "wh": {"id": "wh", "type": "variables_set", "parent_id": "def", "fields": {"variable": "h"}, "is_output": false},
+                    "hn": {"id": "hn", "type": "math_number", "parent_id": "wh", "fields": {"NUM": "9"}, "is_output": true},
+                    "app": {"id": "app", "type": "list_append", "parent_id": "wh", "is_output": false},
+                    "yl": {"id": "yl", "type": "pure_list_get", "parent_id": "app", "fields": {"list": "ys"}, "is_output": true, "is_shadow": true},
+                    "yv": {"id": "yv", "type": "math_number", "parent_id": "app", "fields": {"NUM": "1"}, "is_output": true},
+                },
+                "connections": {
+                    "def": {"wh": statement("STACK")},
+                    "wh": {"hn": input("value"), "app": {"type": "next"}},
+                    "app": {"yl": input("list"), "yv": input("list_item_value")},
+                }
+            }
+        }]);
+        assert_eq!(hoist::hoist_warp_reads(&mut disjoint_proc), 1);
+        let gd = Graph::lift(&disjoint_proc["workspaceData"]).unwrap();
+        let top = collect_chain(&gd, gd.next("hat"));
+        assert_eq!(top.len(), 4);
+        assert_eq!(top[0], "set_g");
+        assert_eq!(top[1], "push_xs");
+        assert_eq!(gd.kind(&top[2]), "variables_set");
+        assert_eq!(gd.field(&top[2], "variable"), "__nekoc_ts_hoist_0");
+        assert_eq!(
+            gd.kind(gd.input(&top[2], "value").unwrap()),
+            "math_arithmetic"
+        );
+        assert_eq!(top[3], "lp");
+        assert_eq!(gd.kind("sum"), "variables_get");
+        assert_eq!(gd.field("sum", "variable"), "__nekoc_ts_hoist_0");
+        assert!(gd.block("get_g").is_none() && gd.block("len_xs").is_none());
+
+        // 2. 互递归过程按不动点收敛：只写 h（不写 g），循环内可外提 g。
+        let mut recursive_ok = report(
+            "on_running_group_activated",
+            &["lp"],
+            vec![
+                block("lp", "hat", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                var("s1", "lp", "variables_set", "__total"),
+                var("get_g", "s1", "variables_get", "g"),
+                block(
+                    "call",
+                    "s1",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_rec_a"}),
+                    false,
+                ),
+            ],
+            edges(&[
+                ("lp", "times", input("times")),
+                ("lp", "s1", statement("DO")),
+                ("s1", "get_g", input("value")),
+                ("s1", "call", json!({"type": "next"})),
+            ]),
+        );
+        recursive_ok["procedures"] = json!([
+            {
+                "id": "p_rec_a",
+                "name": "p_rec_a",
+                "workspaceData": {
+                    "blocks": {
+                        "da": {"id": "da", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_rec_a"}, "is_output": false},
+                        "ca": {"id": "ca", "type": "procedures_2_callnoreturn", "parent_id": "da", "fields": {"NAME": "p_rec_b"}, "is_output": false},
+                    },
+                    "connections": {"da": {"ca": statement("STACK")}}
+                }
+            },
+            {
+                "id": "p_rec_b",
+                "name": "p_rec_b",
+                "workspaceData": {
+                    "blocks": {
+                        "db": {"id": "db", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_rec_b"}, "is_output": false},
+                        "wh": {"id": "wh", "type": "variables_set", "parent_id": "db", "fields": {"variable": "h"}, "is_output": false},
+                        "hn": {"id": "hn", "type": "math_number", "parent_id": "wh", "fields": {"NUM": "1"}, "is_output": true},
+                        "cb": {"id": "cb", "type": "procedures_2_callnoreturn", "parent_id": "wh", "fields": {"NAME": "p_rec_a"}, "is_output": false},
+                    },
+                    "connections": {
+                        "db": {"wh": statement("STACK")},
+                        "wh": {"hn": input("value"), "cb": {"type": "next"}},
+                    }
+                }
+            }
+        ]);
+        assert_eq!(hoist::hoist_warp_reads(&mut recursive_ok), 1);
+
+        // 3. 反例：过程传递写脚本变量 sx，或者执行动态列表写（参数别名写），阻止外提。
+        let mut proc_writes_script = report(
+            "on_running_group_activated",
+            &["decl", "init_sx", "lp"],
+            vec![
+                block("decl", "hat", "script_variables", json!({}), false),
+                block(
+                    "dp",
+                    "decl",
+                    "script_variables_param",
+                    json!({"TEXT": "sx"}),
+                    true,
+                ),
+                var(
+                    "init_sx",
+                    "decl",
+                    "variables_set",
+                    &storage::descriptor("sx"),
+                ),
+                num("n1", "init_sx", "3"),
+                block("lp", "init_sx", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                var("s1", "lp", "variables_set", "__total"),
+                block("add", "s1", "math_arithmetic", json!({"type": "add"}), true),
+                block(
+                    "gsx",
+                    "add",
+                    "script_variables_value",
+                    json!({"TEXT": "sx"}),
+                    true,
+                ),
+                num("n2", "add", "1"),
+                block(
+                    "call",
+                    "s1",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_write_sx"}),
+                    false,
+                ),
+            ],
+            edges(&[
+                ("decl", "dp", input("PARAMS0")),
+                ("init_sx", "n1", input("value")),
+                ("lp", "times", input("times")),
+                ("lp", "s1", statement("DO")),
+                ("s1", "add", input("value")),
+                ("add", "gsx", input("A")),
+                ("add", "n2", input("B")),
+                ("s1", "call", json!({"type": "next"})),
+            ]),
+        );
+        proc_writes_script["procedures"] = json!([{
+            "id": "p_write_sx",
+            "name": "p_write_sx",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_write_sx"}, "is_output": false},
+                    "wsx": {"id": "wsx", "type": "variables_set", "parent_id": "def", "fields": {"variable": storage::descriptor("sx")}, "is_output": false},
+                    "wn": {"id": "wn", "type": "math_number", "parent_id": "wsx", "fields": {"NUM": "9"}, "is_output": true},
+                },
+                "connections": {"def": {"wsx": statement("STACK")}, "wsx": {"wn": input("value")}}
+            }
+        }]);
+        assert_eq!(hoist::hoist_warp_reads(&mut proc_writes_script), 0);
+
+        let mut proc_dyn_list = report(
+            "on_running_group_activated",
+            &["lp"],
+            vec![
+                block("lp", "hat", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                var("s1", "lp", "variables_set", "__total"),
+                block("len", "s1", "list_length", json!({}), true),
+                list_ref("lr", "len", "xs"),
+                block(
+                    "call",
+                    "s1",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_dyn_list"}),
+                    false,
+                ),
+            ],
+            edges(&[
+                ("lp", "times", input("times")),
+                ("lp", "s1", statement("DO")),
+                ("s1", "len", input("value")),
+                ("len", "lr", input("list")),
+                ("s1", "call", json!({"type": "next"})),
+            ]),
+        );
+        proc_dyn_list["procedures"] = json!([{
+            "id": "p_dyn_list",
+            "name": "p_dyn_list",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_dyn_list"}, "is_output": false},
+                    "rep": {"id": "rep", "type": "replace_list_item", "parent_id": "def", "fields": {"item": "any"}, "is_output": false},
+                    "prm": {"id": "prm", "type": "procedures_2_parameter", "parent_id": "rep", "fields": {"param_name": "arr"}, "is_output": true},
+                    "idx": {"id": "idx", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "1"}, "is_output": true},
+                    "val": {"id": "val", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "2"}, "is_output": true},
+                },
+                "connections": {
+                    "def": {"rep": statement("STACK")},
+                    "rep": {"prm": input("list"), "idx": input("list_index"), "val": input("list_item_value")},
+                }
+            }
+        }]);
+        assert_eq!(hoist::hoist_warp_reads(&mut proc_dyn_list), 0);
+    }
+
+    #[test]
+    fn hoists_maximal_composite_pure_expressions_and_skips_branches_and_random() {
+        let x_var = "__nekoc_ts_1_x";
+        let y_var = "__nekoc_ts_1_y";
+        let i_var = "__for_local_0_i";
+
+        // 1. 循环内复合纯表达式 (x * 2 - y) + i：i 在循环内被写，最大不变纯子树是 x * 2 - y。
+        let mut comp = report(
+            "on_running_group_activated",
+            &["ix", "iy", "lp"],
+            vec![
+                var("ix", "hat", "variables_set", x_var),
+                var("px", "ix", "variables_get", "p_in1"),
+                var("iy", "ix", "variables_set", y_var),
+                var("py", "iy", "variables_get", "p_in2"),
+                block("lp", "iy", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                var("ii", "lp", "variables_set", i_var),
+                num("zero", "ii", "0"),
+                var("s1", "ii", "variables_set", "__total"),
+                block(
+                    "outer_add",
+                    "s1",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                block(
+                    "sub",
+                    "outer_add",
+                    "math_arithmetic",
+                    json!({"type": "minus"}),
+                    true,
+                ),
+                block(
+                    "mul",
+                    "sub",
+                    "math_arithmetic",
+                    json!({"type": "multiply"}),
+                    true,
+                ),
+                var("gx", "mul", "variables_get", x_var),
+                num("two", "mul", "2"),
+                var("gy", "sub", "variables_get", y_var),
+                var("gi", "outer_add", "variables_get", i_var),
+            ],
+            edges(&[
+                ("ix", "px", input("value")),
+                ("iy", "py", input("value")),
+                ("lp", "times", input("times")),
+                ("lp", "ii", statement("DO")),
+                ("ii", "zero", input("value")),
+                ("ii", "s1", json!({"type": "next"})),
+                ("s1", "outer_add", input("value")),
+                ("outer_add", "sub", input("A")),
+                ("outer_add", "gi", input("B")),
+                ("sub", "mul", input("A")),
+                ("sub", "gy", input("B")),
+                ("mul", "gx", input("A")),
+                ("mul", "two", input("B")),
+            ]),
+        );
+        comp["initialValues"] = json!({"p_in1": 3, "p_in2": 1});
+        assert_eq!(hoist::hoist_warp_reads(&mut comp), 1);
+        assert_eq!(storage::promote_temporaries(&mut comp), 4);
+        let gc = Graph::lift(&comp["workspaceData"]).unwrap();
+        let top = collect_chain(&gc, gc.next("hat"));
+        assert_eq!(top.len(), 5);
+        assert_eq!(gc.kind(&top[0]), "script_variables");
+        assert_eq!(top[1], "ix");
+        assert_eq!(top[2], "iy");
+        let hoist_set = &top[3];
+        assert_eq!(gc.kind(hoist_set), "variables_set");
+        assert_eq!(
+            gc.field(hoist_set, "variable"),
+            storage::descriptor("__nekoc_ts_hoist_0")
+        );
+        let cloned_sub = gc.input(hoist_set, "value").unwrap();
+        assert_eq!(gc.kind(cloned_sub), "math_arithmetic");
+        assert_eq!(gc.field(cloned_sub, "type"), "minus");
+        assert_eq!(top[4], "lp");
+        assert_eq!(
+            collect_chain(&gc, gc.statement("lp", "DO")),
+            vec!["ii", "s1"]
+        );
+        assert_eq!(gc.kind("sub"), "script_variables_value");
+        assert_eq!(gc.field("sub", "TEXT"), "__nekoc_ts_hoist_0");
+        assert_eq!(gc.kind("gi"), "script_variables_value");
+        assert_eq!(gc.field("gi", "TEXT"), i_var);
+
+        // 2. 必达路径上的 list_item(xs, x + 1) + 2 可外提；仅在 if 分支里的 list_item 不外提。
+        let mut branch_vs_must = report(
+            "on_running_group_activated",
+            &["ix", "lp"],
+            vec![
+                var("ix", "hat", "variables_set", x_var),
+                var("px", "ix", "variables_get", "p_in1"),
+                block("lp", "ix", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                block("if_b", "lp", "controls_if", json!({}), false),
+                var("cond", "if_b", "variables_get", "c"),
+                var("s_br", "if_b", "variables_set", "__total"),
+                block(
+                    "add_br",
+                    "s_br",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                block("it_br", "add_br", "list_item", json!({"item": "any"}), true),
+                list_ref("l_br", "it_br", "xs"),
+                block(
+                    "idx_br",
+                    "it_br",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                var("gx_br", "idx_br", "variables_get", x_var),
+                num("one_br", "idx_br", "1"),
+                num("two_br", "add_br", "2"),
+            ],
+            edges(&[
+                ("ix", "px", input("value")),
+                ("lp", "times", input("times")),
+                ("lp", "if_b", statement("DO")),
+                ("if_b", "cond", input("IF0")),
+                ("if_b", "s_br", statement("DO0")),
+                ("s_br", "add_br", input("value")),
+                ("add_br", "it_br", input("A")),
+                ("add_br", "two_br", input("B")),
+                ("it_br", "l_br", input("list")),
+                ("it_br", "idx_br", input("list_index")),
+                ("idx_br", "gx_br", input("A")),
+                ("idx_br", "one_br", input("B")),
+            ]),
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut branch_vs_must), 0);
+
+        let mut must_list_item = report(
+            "on_running_group_activated",
+            &["ix", "lp"],
+            vec![
+                var("ix", "hat", "variables_set", x_var),
+                var("px", "ix", "variables_get", "p_in1"),
+                block("lp", "ix", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                var("s1", "lp", "variables_set", "__total"),
+                block(
+                    "add1",
+                    "s1",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                block("it1", "add1", "list_item", json!({"item": "any"}), true),
+                list_ref("l1", "it1", "xs"),
+                block(
+                    "idx1",
+                    "it1",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                var("gx1", "idx1", "variables_get", x_var),
+                num("one1", "idx1", "1"),
+                num("two1", "add1", "2"),
+            ],
+            edges(&[
+                ("ix", "px", input("value")),
+                ("lp", "times", input("times")),
+                ("lp", "s1", statement("DO")),
+                ("s1", "add1", input("value")),
+                ("add1", "it1", input("A")),
+                ("add1", "two1", input("B")),
+                ("it1", "l1", input("list")),
+                ("it1", "idx1", input("list_index")),
+                ("idx1", "gx1", input("A")),
+                ("idx1", "one1", input("B")),
+            ]),
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut must_list_item), 1);
+        let gm = Graph::lift(&must_list_item["workspaceData"]).unwrap();
+        assert_eq!(gm.kind("add1"), "variables_get");
+        assert_eq!(gm.field("add1", "variable"), "__nekoc_ts_hoist_0");
+
+        // 3. 含 random_num 的表达式不外提，但同语句中纯不变子支 (x + y) 仍可独立外提。
+        let mut with_random = report(
+            "on_running_group_activated",
+            &["ix", "iy", "lp"],
+            vec![
+                var("ix", "hat", "variables_set", x_var),
+                var("px", "ix", "variables_get", "p_in1"),
+                var("iy", "ix", "variables_set", y_var),
+                var("py", "iy", "variables_get", "p_in2"),
+                block("lp", "iy", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                var("s1", "lp", "variables_set", "__total"),
+                block(
+                    "top_add",
+                    "s1",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                block("rnd", "top_add", "random_num", json!({}), true),
+                num("r_lo", "rnd", "1"),
+                num("r_hi", "rnd", "10"),
+                block(
+                    "pure_xy",
+                    "top_add",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                var("gx", "pure_xy", "variables_get", x_var),
+                var("gy", "pure_xy", "variables_get", y_var),
+            ],
+            edges(&[
+                ("ix", "px", input("value")),
+                ("iy", "py", input("value")),
+                ("lp", "times", input("times")),
+                ("lp", "s1", statement("DO")),
+                ("s1", "top_add", input("value")),
+                ("top_add", "rnd", input("A")),
+                ("top_add", "pure_xy", input("B")),
+                ("rnd", "r_lo", input("A")),
+                ("rnd", "r_hi", input("B")),
+                ("pure_xy", "gx", input("A")),
+                ("pure_xy", "gy", input("B")),
+            ]),
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut with_random), 1);
+        let gr = Graph::lift(&with_random["workspaceData"]).unwrap();
+        assert_eq!(gr.kind("rnd"), "random_num");
+        assert_eq!(gr.kind("top_add"), "math_arithmetic");
+        assert_eq!(gr.kind("pure_xy"), "variables_get");
+        assert_eq!(gr.field("pure_xy", "variable"), "__nekoc_ts_hoist_0");
     }
 }
