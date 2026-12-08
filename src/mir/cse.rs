@@ -14,9 +14,11 @@
 //! 仅在新建临时变量确认可被 [`super::storage::promote_temporaries`] 提升为脚本变量时改写
 //! （包括单脚本以及 `storage` 支持的独占非递归过程 `P(S)`）；不满足时不会创建全局临时变量。
 use super::effects::{
-    ProcAnalysis, VarRef, block_eval_cost, cse_profitable, is_list_read_kind, is_pure_expr_kind,
-    is_safe_sync_expr, is_safe_sync_stmt, is_var_or_list_read_kind, list_write_input,
-    node_expr_key, parse_var_field, static_list_name, valid_list_read_node,
+    AliasCtx, ListTarget, ListWriteEffects, ProcAnalysis, VarRef, block_eval_cost, cse_profitable,
+    is_direct_list_input, is_list_read_kind, is_pure_expr_kind, is_safe_sync_expr,
+    is_safe_sync_stmt, is_var_or_list_read_kind, list_item_const_slot, list_target_of,
+    merge_callee_list_writes, node_expr_key, parse_var_field, record_list_write_stmt,
+    valid_list_read_node,
 };
 use super::storage::{
     Body, Workspace, body_of, call_target, collect, collect_exclusive_procs, is_descriptor,
@@ -256,74 +258,26 @@ fn is_r_safe_stmt(
         .all(|head| is_r_safe_chain(graph, Some(&head), false, procs, stmt_guard))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum WrittenList {
-    None,
-    Named(String),
-    Any,
-}
-
-#[derive(Clone, Debug, Default)]
-struct WrittenLists {
-    names: HashSet<String>,
-    any: bool,
-}
-
-impl WrittenLists {
-    fn record(&mut self, written: WrittenList) {
-        match written {
-            WrittenList::None => {}
-            WrittenList::Named(name) => {
-                self.names.insert(name);
-            }
-            WrittenList::Any => {
-                self.any = true;
-            }
-        }
-    }
-
-    fn conflicts_with_static(&self, name: &str) -> bool {
-        self.any || self.names.contains(name)
-    }
-
-    fn conflicts_with_dynamic(&self) -> bool {
-        self.any || !self.names.is_empty()
-    }
-}
-
-fn written_list_of(graph: &Graph, stmt: &str) -> WrittenList {
-    let Some(input_name) = list_write_input(graph.kind(stmt)) else {
-        return WrittenList::None;
-    };
-    let Some(list_id) = graph.input(stmt, input_name) else {
-        return WrittenList::Any;
-    };
-    match static_list_name(graph, list_id) {
-        Some(name) => WrittenList::Named(name.to_owned()),
-        None => WrittenList::Any,
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 struct StmtWrites {
     vars: HashSet<VarRef>,
     unknown_script: bool,
     traverse_vars: HashSet<String>,
     any_traverse: bool,
-    lists: WrittenLists,
+    lists: ListWriteEffects,
 }
 
 fn record_proc_writes(graph: &Graph, call_id: &str, procs: &ProcAnalysis, out: &mut StmtWrites) {
     let Some(target) = call_target(graph, call_id) else {
         out.unknown_script = true;
         out.any_traverse = true;
-        out.lists.any = true;
+        out.lists.mark_dyn_all();
         return;
     };
     let Some(summary) = procs.get(target) else {
         out.unknown_script = true;
         out.any_traverse = true;
-        out.lists.any = true;
+        out.lists.mark_dyn_all();
         return;
     };
     for v in &summary.written_vars {
@@ -336,10 +290,7 @@ fn record_proc_writes(graph: &Graph, call_id: &str, procs: &ProcAnalysis, out: &
     out.traverse_vars
         .extend(summary.written_traverse_vars.iter().cloned());
     out.any_traverse |= summary.any_traverse_write;
-    out.lists
-        .names
-        .extend(summary.written_lists.iter().cloned());
-    out.lists.any |= summary.dyn_list_write;
+    merge_callee_list_writes(graph, call_id, summary, procs, &mut out.lists);
 }
 
 fn collect_writes_in_expr(graph: &Graph, root: &str, procs: &ProcAnalysis, out: &mut StmtWrites) {
@@ -395,7 +346,7 @@ fn collect_writes_in_stmt(graph: &Graph, stmt: &str, procs: &ProcAnalysis, out: 
     } else if kind == "procedures_2_callnoreturn" {
         record_proc_writes(graph, stmt, procs, out);
     }
-    out.lists.record(written_list_of(graph, stmt));
+    record_list_write_stmt(graph, stmt, &mut out.lists);
 
     for edge in graph.edges(stmt) {
         match edge.slot() {
@@ -412,13 +363,17 @@ fn collect_writes_in_stmt(graph: &Graph, stmt: &str, procs: &ProcAnalysis, out: 
 struct ExprDeps {
     vars: HashSet<VarRef>,
     traverse_vars: HashSet<String>,
-    named_lists: HashSet<String>,
-    any_dynamic_list: bool,
+    list_reads: BTreeSet<(Option<ListTarget>, Option<u64>)>,
     unsafe_dep: bool,
 }
 
 impl ExprDeps {
-    fn conflicts_with(&self, writes: &StmtWrites) -> bool {
+    fn conflicts_with(
+        &self,
+        writes: &StmtWrites,
+        alias: &AliasCtx,
+        proc_root: Option<&(usize, String)>,
+    ) -> bool {
         if self.unsafe_dep {
             return true;
         }
@@ -436,12 +391,11 @@ impl ExprDeps {
         {
             return true;
         }
-        if self.any_dynamic_list && writes.lists.conflicts_with_dynamic() {
-            return true;
-        }
-        self.named_lists
-            .iter()
-            .any(|name| writes.lists.conflicts_with_static(name))
+        self.list_reads.iter().any(|(target, slot)| {
+            writes
+                .lists
+                .conflicts_with(proc_root, target.as_ref(), *slot, alias)
+        })
     }
 }
 
@@ -476,25 +430,20 @@ fn collect_expr_deps(graph: &Graph, root: &str) -> ExprDeps {
                     deps.traverse_vars.insert(name.to_owned());
                 }
             }
-            "pure_list_get" | "list_get" => match static_list_name(graph, &id) {
-                Some(name) => {
-                    deps.named_lists.insert(name.to_owned());
+            "pure_list_get" | "list_get" => {
+                if !is_direct_list_input(graph, &id) {
+                    deps.unsafe_dep = true;
                 }
-                None => {
-                    deps.any_dynamic_list = true;
-                }
-            },
-            k if is_list_read_kind(k) => match graph
-                .input(&id, "list")
-                .and_then(|lid| static_list_name(graph, lid))
-            {
-                Some(name) => {
-                    deps.named_lists.insert(name.to_owned());
-                }
-                None => {
-                    deps.any_dynamic_list = true;
-                }
-            },
+            }
+            k if is_list_read_kind(k) => {
+                let target = graph
+                    .input(&id, "list")
+                    .and_then(|lid| list_target_of(graph, lid));
+                let read_slot = (k == "list_item")
+                    .then(|| list_item_const_slot(graph, &id))
+                    .flatten();
+                deps.list_reads.insert((target, read_slot));
+            }
             _ => {}
         }
         for edge in graph.edges(&id) {
@@ -569,6 +518,8 @@ struct CandidateGroup {
 
 struct ScanContext<'a> {
     stmt_writes: &'a StmtWrites,
+    alias: &'a AliasCtx,
+    proc_root: Option<&'a (usize, String)>,
     promotable: &'a BTreeSet<String>,
     created_temps: &'a HashSet<String>,
 }
@@ -641,7 +592,7 @@ fn collect_candidates(
         ctx.created_temps,
     ) {
         let deps = collect_expr_deps(graph, node);
-        if !deps.conflicts_with(ctx.stmt_writes) {
+        if !deps.conflicts_with(ctx.stmt_writes, ctx.alias, ctx.proc_root) {
             let entry = groups
                 .entry((ck, key.clone()))
                 .or_insert_with(|| CandidateGroup {
@@ -669,6 +620,8 @@ struct State<'a> {
     created_temps: &'a mut HashSet<String>,
     root_temps: &'a mut Vec<String>,
     promotable: &'a BTreeSet<String>,
+    alias: &'a AliasCtx,
+    proc_root: Option<(usize, String)>,
     next_id: &'a mut usize,
     cse_count: &'a mut usize,
 }
@@ -757,6 +710,8 @@ fn process_statement(graph: &mut Graph, stmt: &str, procs: &ProcAnalysis, state:
         let mut groups: HashMap<(CandidateKind, String), CandidateGroup> = HashMap::new();
         let ctx = ScanContext {
             stmt_writes: &stmt_writes,
+            alias: state.alias,
+            proc_root: state.proc_root.as_ref(),
             promotable: state.promotable,
             created_temps: state.created_temps,
         };
@@ -1171,6 +1126,8 @@ fn pick_cross_stmt_candidate(
     graph: &Graph,
     seg: &[String],
     scans: &[StmtScan],
+    alias: &AliasCtx,
+    proc_root: Option<&(usize, String)>,
 ) -> Option<CrossChoice> {
     let mut all_keys: HashSet<(CandidateKind, String)> = HashSet::new();
     for scan in scans {
@@ -1238,7 +1195,7 @@ fn pick_cross_stmt_candidate(
         };
 
         for (i, scan) in scans.iter().enumerate() {
-            if deps.conflicts_with(&scan.writes) {
+            if deps.conflicts_with(&scan.writes, alias, proc_root) {
                 flush_run(
                     &mut best,
                     &mut run_ids,
@@ -1311,7 +1268,9 @@ fn process_segment(
             })
             .collect();
 
-        let Some(chosen) = pick_cross_stmt_candidate(graph, seg, &scans) else {
+        let Some(chosen) =
+            pick_cross_stmt_candidate(graph, seg, &scans, state.alias, state.proc_root.as_ref())
+        else {
             break;
         };
         let anchor = seg[chosen.first_stmt_idx].clone();
@@ -1418,7 +1377,9 @@ pub fn eliminate_common_subexpressions(report: &mut Value) -> usize {
 
     let procs = ProcAnalysis::analyze(&workspaces);
     let promotable = promotable_variables(&initial, &workspaces);
-    let proc_to_owner = collect_exclusive_procs(&workspaces).proc_to_owner;
+    let exclusive = collect_exclusive_procs(&workspaces);
+    let alias = AliasCtx::build(&workspaces, &exclusive, &procs);
+    let proc_to_owner = exclusive.proc_to_owner;
     let mut used_names = collect_used_names(&initial, &workspaces);
     let mut created_temps = HashSet::new();
     let mut next_id = 0;
@@ -1462,6 +1423,8 @@ pub fn eliminate_common_subexpressions(report: &mut Value) -> usize {
                     created_temps: &mut created_temps,
                     root_temps: &mut root_temps,
                     promotable: &promotable,
+                    alias: &alias,
+                    proc_root: Some((ws_idx, root.clone())),
                     next_id: &mut next_id,
                     cse_count: &mut cse_count,
                 };
