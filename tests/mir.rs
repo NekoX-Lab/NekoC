@@ -1311,12 +1311,6 @@ mod constprop {
             ("LT", text("a", "cmp", "10"), text("b", "cmp", "2"), true),
             ("GT", text("a", "cmp", "10"), text("b", "cmp", "2"), false),
             (
-                "LT",
-                text("a", "cmp", "😀"),
-                text("b", "cmp", "\u{E000}"),
-                true,
-            ),
-            (
                 "EQ",
                 boolean("a", "cmp", true),
                 boolean("b", "cmp", false),
@@ -1338,6 +1332,14 @@ mod constprop {
             );
             assert_eq!(stats.constant_folded, 1);
         }
+
+        // 非 ASCII 文本的大小比较不折叠（官方 UTF-16 序与字节序可能不同）。
+        let (out, _) = mir::optimize_workspace(&cmp_case(
+            "LT",
+            text("a", "cmp", "😀"),
+            text("b", "cmp", "\u{E000}"),
+        ));
+        assert_eq!(Graph::lift(&out).unwrap().kind("cmp"), "logic_compare");
 
         // 混合类型组合与布尔大小比较不折叠。
         for (op, a, b) in [

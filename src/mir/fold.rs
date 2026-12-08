@@ -62,11 +62,16 @@ fn compare(op: &str, a: f64, b: f64) -> Option<bool> {
 }
 
 fn compare_text(op: &str, a: &str, b: &str) -> Option<bool> {
-    // 与 engine.rs 的 Text/Text 比较一致：按字节序，不把数字字符串转成数字。
+    // 不把数字字符串转成数字。官方运行时按 UTF-16 码元排序，engine.rs 按字节排序，
+    // 两者只在 ASCII 范围内必然一致，所以大小比较只折叠纯 ASCII 文本。
     let ord = || a.cmp(b);
+    match op {
+        "EQ" => return Some(a == b),
+        "NEQ" => return Some(a != b),
+        _ if !(a.is_ascii() && b.is_ascii()) => return None,
+        _ => {}
+    }
     Some(match op {
-        "EQ" => a == b,
-        "NEQ" => a != b,
         "LT" => ord().is_lt(),
         "LTE" => ord().is_le(),
         "GT" => ord().is_gt(),
