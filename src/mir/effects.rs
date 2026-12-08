@@ -571,53 +571,51 @@ impl ListSlotWrites {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ListWriteEffects {
     pub(super) by_target: BTreeMap<ListTarget, ListSlotWrites>,
-    pub(super) dyn_const_slots: BTreeSet<u64>,
     pub(super) dyn_write_all: bool,
 }
 
 impl ListWriteEffects {
     fn record_target_slot(&mut self, target: Option<ListTarget>, const_slot: Option<u64>) -> bool {
-        match (target, const_slot) {
-            (Some(t), Some(slot)) => self
-                .by_target
-                .entry(t)
-                .or_default()
-                .const_slots
-                .insert(slot),
-            (Some(t), None) => {
-                let entry = self.by_target.entry(t).or_default();
-                let changed = !entry.write_all;
-                entry.write_all = true;
-                changed
-            }
-            (None, Some(slot)) => self.dyn_const_slots.insert(slot),
-            (None, None) => {
-                let changed = !self.dyn_write_all;
-                self.dyn_write_all = true;
-                changed
-            }
+        match target {
+            Some(t @ (ListTarget::Static(_) | ListTarget::Param(_))) => match const_slot {
+                Some(slot) => self
+                    .by_target
+                    .entry(t)
+                    .or_default()
+                    .const_slots
+                    .insert(slot),
+                None => {
+                    let entry = self.by_target.entry(t).or_default();
+                    let changed = !entry.write_all;
+                    entry.write_all = true;
+                    changed
+                }
+            },
+            // 目标无法静态解析为具体静态列表或过程参数（例如 variables_get / 动态表达式 / 缺失输入）时，
+            // 视为可能写所有列表的所有槽位。
+            Some(ListTarget::Var(_)) | None => self.mark_dyn_all(),
         }
     }
 
     fn merge_target_writes(&mut self, target: Option<ListTarget>, writes: &ListSlotWrites) -> bool {
         match target {
-            Some(t) => self.by_target.entry(t).or_default().merge_from(writes),
-            None => {
-                let mut changed = false;
-                if writes.write_all && !self.dyn_write_all {
-                    self.dyn_write_all = true;
-                    changed = true;
+            Some(t @ (ListTarget::Static(_) | ListTarget::Param(_))) => {
+                self.by_target.entry(t).or_default().merge_from(writes)
+            }
+            Some(ListTarget::Var(_)) | None => {
+                if writes.write_all || !writes.const_slots.is_empty() {
+                    self.mark_dyn_all()
+                } else {
+                    false
                 }
-                for &s in &writes.const_slots {
-                    changed |= self.dyn_const_slots.insert(s);
-                }
-                changed
             }
         }
     }
 
-    pub(super) fn mark_dyn_all(&mut self) {
+    pub(super) fn mark_dyn_all(&mut self) -> bool {
+        let changed = !self.dyn_write_all;
         self.dyn_write_all = true;
+        changed
     }
 
     pub(super) fn conflicts_with(
@@ -627,19 +625,19 @@ impl ListWriteEffects {
         read_slot: Option<u64>,
         alias: &AliasCtx,
     ) -> bool {
-        if alias.may_alias_dyn(proc_root, read_target) {
-            if self.dyn_write_all {
-                return true;
-            }
-            let dyn_hit = match read_slot {
-                Some(k) => self.dyn_const_slots.contains(&k),
-                None => !self.dyn_const_slots.is_empty(),
-            };
-            if dyn_hit {
-                return true;
-            }
+        if self.dyn_write_all {
+            return true;
         }
         self.by_target.iter().any(|(write_target, slot_writes)| {
+            if !slot_writes.write_all && slot_writes.const_slots.is_empty() {
+                return false;
+            }
+            if let ListTarget::Param(pkey) = write_target
+                && !alias.is_fresh_param(proc_root, pkey)
+            {
+                // 过程参数若不能证明为不别名的新建 temporary_list，则视为可能写所有列表的所有槽位。
+                return true;
+            }
             alias.may_alias(proc_root, read_target, write_target)
                 && slot_writes.conflicts_with_slot(read_slot)
         })
@@ -680,10 +678,8 @@ pub(super) fn merge_callee_list_writes(
     out: &mut ListWriteEffects,
 ) {
     if summary.list_writes.dyn_write_all {
-        out.dyn_write_all = true;
+        out.mark_dyn_all();
     }
-    out.dyn_const_slots
-        .extend(summary.list_writes.dyn_const_slots.iter().copied());
     for (target, slot_writes) in &summary.list_writes.by_target {
         match target {
             ListTarget::Param(param_key) => {
@@ -691,19 +687,21 @@ pub(super) fn merge_callee_list_writes(
                     .strip_prefix("id:")
                     .and_then(|pid| graph.input(call_id, pid));
                 match arg_node {
-                    Some(arg_id) => {
-                        if let Some(caller_target) = list_target_of(graph, arg_id) {
+                    Some(arg_id) => match list_target_of(graph, arg_id) {
+                        Some(caller_target @ (ListTarget::Static(_) | ListTarget::Param(_))) => {
                             out.merge_target_writes(Some(caller_target), slot_writes);
-                        } else if is_fresh_temp_list_expr(graph, arg_id, procs)
-                            && !summary.escaped_params.contains(param_key)
+                        }
+                        _ if is_fresh_temp_list_expr(graph, arg_id, procs)
+                            && !summary.escaped_params.contains(param_key) =>
                         {
                             // 新建且未逃逸的临时列表实参只在该次调用内局部存在。
-                        } else {
-                            out.merge_target_writes(None, slot_writes);
                         }
-                    }
+                        _ => {
+                            out.mark_dyn_all();
+                        }
+                    },
                     None => {
-                        out.merge_target_writes(None, slot_writes);
+                        out.mark_dyn_all();
                     }
                 }
             }
@@ -715,7 +713,6 @@ pub(super) fn merge_callee_list_writes(
 }
 
 pub(super) struct AliasCtx {
-    pub(super) escaped_static_lists: HashSet<String>,
     pub(super) fresh_params_by_root: HashMap<(usize, String), HashSet<String>>,
 }
 
@@ -725,31 +722,18 @@ impl AliasCtx {
         exclusive: &super::storage::ExclusiveProcMap,
         procs: &ProcAnalysis,
     ) -> Self {
-        let mut escaped_static_lists = HashSet::new();
         let mut calls_by_target: HashMap<String, Vec<(usize, String)>> = HashMap::new();
 
         for (ws_idx, ws) in workspaces.iter().enumerate() {
             let graph = &ws.graph;
-            let mut reachable = HashSet::new();
+            let mut visited = HashSet::new();
             for root in graph.roots() {
-                let mut stack = vec![(root, false)];
-                while let Some((id, in_tell)) = stack.pop() {
-                    if !reachable.insert((id.clone(), in_tell)) || graph.block(&id).is_none() {
+                let mut stack = vec![root];
+                while let Some(id) = stack.pop() {
+                    if !visited.insert(id.clone()) || graph.block(&id).is_none() {
                         continue;
                     }
                     let kind = graph.kind(&id);
-                    if let Some(name) = graph
-                        .block(&id)
-                        .and_then(|b| b.get("fields"))
-                        .and_then(|f| f.get("list"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        && (in_tell
-                            || !matches!(kind, "pure_list_get" | "list_get")
-                            || !is_direct_list_input(graph, &id))
-                    {
-                        escaped_static_lists.insert(name.to_owned());
-                    }
                     if matches!(
                         kind,
                         "procedures_2_callreturn" | "procedures_2_callnoreturn"
@@ -761,26 +745,8 @@ impl AliasCtx {
                             .push((ws_idx, id.clone()));
                     }
                     for edge in graph.edges(&id) {
-                        let next_tell = in_tell
-                            || (matches!(kind, "tell" | "sync_tell")
-                                && matches!(edge.slot(), Slot::Statement(_)));
-                        stack.push((edge.child.clone(), next_tell));
+                        stack.push(edge.child.clone());
                     }
-                }
-            }
-            let reachable_ids: HashSet<String> = reachable.into_iter().map(|(id, _)| id).collect();
-            for id in graph.ids() {
-                if reachable_ids.contains(&id) {
-                    continue;
-                }
-                if let Some(name) = graph
-                    .block(&id)
-                    .and_then(|b| b.get("fields"))
-                    .and_then(|f| f.get("list"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    escaped_static_lists.insert(name.to_owned());
                 }
             }
         }
@@ -823,7 +789,6 @@ impl AliasCtx {
         }
 
         Self {
-            escaped_static_lists,
             fresh_params_by_root,
         }
     }
@@ -836,14 +801,6 @@ impl AliasCtx {
         proc_root
             .and_then(|r| self.fresh_params_by_root.get(r))
             .is_some_and(|set| set.contains(param_key))
-    }
-
-    fn is_unique(&self, proc_root: Option<&(usize, String)>, target: &ListTarget) -> bool {
-        match target {
-            ListTarget::Static(name) => !self.escaped_static_lists.contains(name),
-            ListTarget::Param(key) => self.is_fresh_param(proc_root, key),
-            ListTarget::Var(_) => false,
-        }
     }
 
     fn may_alias(
@@ -861,24 +818,17 @@ impl AliasCtx {
         ) {
             return false;
         }
-        if self.is_unique(proc_root, write_target) {
+        if let ListTarget::Param(key) = write_target
+            && self.is_fresh_param(proc_root, key)
+        {
             return false;
         }
-        if read_target.is_some_and(|rt| self.is_unique(proc_root, rt)) {
+        if let Some(ListTarget::Param(key)) = read_target
+            && self.is_fresh_param(proc_root, key)
+        {
             return false;
         }
         true
-    }
-
-    fn may_alias_dyn(
-        &self,
-        proc_root: Option<&(usize, String)>,
-        read_target: Option<&ListTarget>,
-    ) -> bool {
-        match read_target {
-            Some(t) => !self.is_unique(proc_root, t),
-            None => true,
-        }
     }
 }
 
@@ -987,12 +937,8 @@ impl ProcSummary {
         summaries: &HashMap<String, ProcSummary>,
     ) -> bool {
         let mut changed = self.union_scalar_and_flags_from(callee);
-        if callee.list_writes.dyn_write_all && !self.list_writes.dyn_write_all {
-            self.list_writes.dyn_write_all = true;
-            changed = true;
-        }
-        for &s in &callee.list_writes.dyn_const_slots {
-            changed |= self.list_writes.dyn_const_slots.insert(s);
+        if callee.list_writes.dyn_write_all {
+            changed |= self.list_writes.mark_dyn_all();
         }
         for (target, slot_writes) in &callee.list_writes.by_target {
             match target {
@@ -1001,7 +947,9 @@ impl ProcSummary {
                         .strip_prefix("id:")
                         .and_then(|pid| site.args.get(pid));
                     match arg {
-                        Some(CallArgKind::Target(caller_target)) => {
+                        Some(CallArgKind::Target(
+                            caller_target @ (ListTarget::Static(_) | ListTarget::Param(_)),
+                        )) => {
                             changed |= self
                                 .list_writes
                                 .merge_target_writes(Some(caller_target.clone()), slot_writes);
@@ -1014,7 +962,7 @@ impl ProcSummary {
                                     !s.unsafe_effect && s.returns_fresh_temp_list
                                 }) => {}
                         _ => {
-                            changed |= self.list_writes.merge_target_writes(None, slot_writes);
+                            changed |= self.list_writes.mark_dyn_all();
                         }
                     }
                 }
@@ -1350,7 +1298,18 @@ fn record_proc_call_site(graph: &Graph, call_id: &str, target: &str, out: &mut R
 }
 
 fn check_proc_param_use(graph: &Graph, expr_id: &str, out: &mut RawProcInfo) {
-    if graph.kind(expr_id) != "procedures_2_parameter" {
+    let kind = graph.kind(expr_id);
+    if !matches!(
+        kind,
+        "procedures_2_parameter" | "procedures_2_stable_parameter"
+    ) {
+        return;
+    }
+    if kind == "procedures_2_stable_parameter"
+        && graph
+            .incoming(expr_id)
+            .is_some_and(|(parent, _)| graph.kind(&parent).starts_with("procedures_2_def"))
+    {
         return;
     }
     let Some(ListTarget::Param(pkey)) = resolve_proc_list_target(graph, expr_id, out) else {

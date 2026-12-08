@@ -2487,6 +2487,255 @@ mod cse {
         }]);
         assert_eq!(cse::eliminate_common_subexpressions(&mut frame_cse), 1);
     }
+
+    #[test]
+    fn skips_unresolved_and_dynamic_list_writes_in_cse() {
+        let make_cross = |mid_write: Vec<(String, Value)>, mid_edges: Vec<(&str, &str, Value)>| {
+            let mut blocks = vec![
+                var("s1", "hat", "variables_set", "a"),
+                block("it1", "s1", "list_item", json!({"item": "any"}), true),
+                list_ref("l1", "it1", "xs"),
+                num("i1", "it1", "1"),
+                var("s2", "mid", "variables_set", "b"),
+                block("it2", "s2", "list_item", json!({"item": "any"}), true),
+                list_ref("l2", "it2", "xs"),
+                num("i2", "it2", "1"),
+            ];
+            let mut all_edges = vec![
+                ("s1", "it1", input("value")),
+                ("it1", "l1", input("list")),
+                ("it1", "i1", input("list_index")),
+                ("s2", "it2", input("value")),
+                ("it2", "l2", input("list")),
+                ("it2", "i2", input("list_index")),
+            ];
+            blocks.extend(mid_write);
+            for (p, c, e) in mid_edges {
+                all_edges.push((p, c, e));
+            }
+            report(&["s1", "mid", "s2"], blocks, edges(&all_edges))
+        };
+
+        // 1. 动态目标（variables_get）写其他槽位或 append，作废全部列表读，不允许合并 xs[1]。
+        let mut dyn_replace_other_slot = make_cross(
+            vec![
+                block(
+                    "mid",
+                    "s1",
+                    "replace_list_item",
+                    json!({"item": "any"}),
+                    false,
+                ),
+                var("ml", "mid", "variables_get", "__dyn"),
+                num("mi", "mid", "2"),
+                num("mv", "mid", "99"),
+            ],
+            vec![
+                ("mid", "ml", input("list")),
+                ("mid", "mi", input("list_index")),
+                ("mid", "mv", input("list_item_value")),
+            ],
+        );
+        assert_eq!(
+            cse::eliminate_common_subexpressions(&mut dyn_replace_other_slot),
+            0
+        );
+
+        let mut dyn_append = make_cross(
+            vec![
+                block("mid", "s1", "list_append", json!({}), false),
+                var("ml", "mid", "variables_get", "__dyn"),
+                num("mv", "mid", "99"),
+            ],
+            vec![
+                ("mid", "ml", input("list")),
+                ("mid", "mv", input("list_item_value")),
+            ],
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut dyn_append), 0);
+
+        // 2. 动态表达式目标（list_item(ys, 1)）写槽位 2，作废全部列表读，不允许合并 xs[1]。
+        let mut expr_target_write = make_cross(
+            vec![
+                block(
+                    "mid",
+                    "s1",
+                    "replace_list_item",
+                    json!({"item": "any"}),
+                    false,
+                ),
+                block("ml", "mid", "list_item", json!({"item": "any"}), true),
+                list_ref("mll", "ml", "ys"),
+                num("mli", "ml", "1"),
+                num("mi", "mid", "2"),
+                num("mv", "mid", "99"),
+            ],
+            vec![
+                ("mid", "ml", input("list")),
+                ("ml", "mll", input("list")),
+                ("ml", "mli", input("list_index")),
+                ("mid", "mi", input("list_index")),
+                ("mid", "mv", input("list_item_value")),
+            ],
+        );
+        assert_eq!(
+            cse::eliminate_common_subexpressions(&mut expr_target_write),
+            0
+        );
+
+        // 3. 过程对参数做 replace_list_item(..., 2, 99)，调用点缺实参或传动态表达式时作废全部列表读。
+        let mut proc_missing_arg = make_cross(
+            vec![block(
+                "mid",
+                "s1",
+                "procedures_2_callnoreturn",
+                json!({"NAME": "p_param_rep"}),
+                false,
+            )],
+            vec![],
+        );
+        proc_missing_arg["procedures"] = json!([{
+            "id": "p_param_rep",
+            "name": "p_param_rep",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_param_rep"}, "is_output": false},
+                    "p_arr": {"id": "p_arr", "type": "procedures_2_stable_parameter", "parent_id": "def", "fields": {"param_name": "arr"}, "is_output": true},
+                    "rep": {"id": "rep", "type": "replace_list_item", "parent_id": "def", "fields": {"item": "any"}, "is_output": false},
+                    "prm": {"id": "prm", "type": "procedures_2_parameter", "parent_id": "rep", "fields": {"param_name": "arr"}, "mutation": "<mutation id=\"p_arr\"></mutation>", "is_output": true},
+                    "idx": {"id": "idx", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "2"}, "is_output": true},
+                    "val": {"id": "val", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "99"}, "is_output": true}
+                },
+                "connections": {
+                    "def": {"p_arr": input("PARAMS1"), "rep": statement("STACK")},
+                    "rep": {"prm": input("list"), "idx": input("list_index"), "val": input("list_item_value")}
+                }
+            }
+        }]);
+        assert_eq!(
+            cse::eliminate_common_subexpressions(&mut proc_missing_arg),
+            0
+        );
+
+        let mut proc_dyn_arg = make_cross(
+            vec![
+                block(
+                    "mid",
+                    "s1",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_param_rep"}),
+                    false,
+                ),
+                var("arg", "mid", "variables_get", "__dyn"),
+            ],
+            vec![("mid", "arg", input("p_arr"))],
+        );
+        proc_dyn_arg["procedures"] = proc_missing_arg["procedures"].clone();
+        assert_eq!(cse::eliminate_common_subexpressions(&mut proc_dyn_arg), 0);
+
+        // 4. 过程内写非新建 temporary_list 的过程参数 arr[2]，过程体内 xs[1] 也不得跨越合并。
+        let mut inside_non_fresh_proc = report(
+            &["call"],
+            vec![
+                block(
+                    "call",
+                    "hat",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_non_fresh"}),
+                    false,
+                ),
+                list_ref("arg", "call", "xs"),
+            ],
+            edges(&[("call", "arg", input("p_arr"))]),
+        );
+        inside_non_fresh_proc["procedures"] = json!([{
+            "id": "p_non_fresh",
+            "name": "p_non_fresh",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_non_fresh"}, "is_output": false},
+                    "p_arr": {"id": "p_arr", "type": "procedures_2_stable_parameter", "parent_id": "def", "fields": {"param_name": "arr"}, "is_output": true},
+                    "s1": {"id": "s1", "type": "variables_set", "parent_id": "def", "fields": {"variable": "a"}, "is_output": false},
+                    "it1": {"id": "it1", "type": "list_item", "parent_id": "s1", "fields": {"item": "any"}, "is_output": true},
+                    "l1": {"id": "l1", "type": "pure_list_get", "parent_id": "it1", "fields": {"list": "xs"}, "is_output": true, "is_shadow": true},
+                    "i1": {"id": "i1", "type": "math_number", "parent_id": "it1", "fields": {"NUM": "1"}, "is_output": true},
+                    "rep": {"id": "rep", "type": "replace_list_item", "parent_id": "s1", "fields": {"item": "any"}, "is_output": false},
+                    "prm": {"id": "prm", "type": "procedures_2_parameter", "parent_id": "rep", "fields": {"param_name": "arr"}, "mutation": "<mutation id=\"p_arr\"></mutation>", "is_output": true},
+                    "i2": {"id": "i2", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "2"}, "is_output": true},
+                    "v2": {"id": "v2", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "9"}, "is_output": true},
+                    "s2": {"id": "s2", "type": "variables_set", "parent_id": "rep", "fields": {"variable": "b"}, "is_output": false},
+                    "it2": {"id": "it2", "type": "list_item", "parent_id": "s2", "fields": {"item": "any"}, "is_output": true},
+                    "l2": {"id": "l2", "type": "pure_list_get", "parent_id": "it2", "fields": {"list": "xs"}, "is_output": true, "is_shadow": true},
+                    "i3": {"id": "i3", "type": "math_number", "parent_id": "it2", "fields": {"NUM": "1"}, "is_output": true}
+                },
+                "connections": {
+                    "def": {"p_arr": input("PARAMS1"), "s1": statement("STACK")},
+                    "s1": {"it1": input("value"), "rep": {"type": "next"}},
+                    "it1": {"l1": input("list"), "i1": input("list_index")},
+                    "rep": {"prm": input("list"), "i2": input("list_index"), "v2": input("list_item_value"), "s2": {"type": "next"}},
+                    "s2": {"it2": input("value")},
+                    "it2": {"l2": input("list"), "i3": input("list_index")}
+                }
+            }
+        }]);
+        assert_eq!(
+            cse::eliminate_common_subexpressions(&mut inside_non_fresh_proc),
+            0
+        );
+
+        // 5. 动态目标读 list_item(script_variables_value(dyn_list), 1) 不允许跨越静态列表 ys 的 list_append 合并。
+        let mut dyn_read_static_append = report(
+            &["decl", "s1", "mid", "s2"],
+            vec![
+                block("decl", "hat", "script_variables", json!({}), false),
+                block(
+                    "dp",
+                    "decl",
+                    "script_variables_param",
+                    json!({"TEXT": "dyn_list"}),
+                    true,
+                ),
+                var("s1", "decl", "variables_set", "a"),
+                block("it1", "s1", "list_item", json!({"item": "any"}), true),
+                block(
+                    "l1",
+                    "it1",
+                    "script_variables_value",
+                    json!({"TEXT": "dyn_list"}),
+                    true,
+                ),
+                num("i1", "it1", "1"),
+                block("mid", "s1", "list_append", json!({}), false),
+                list_ref("ml", "mid", "ys"),
+                num("mv", "mid", "99"),
+                var("s2", "mid", "variables_set", "b"),
+                block("it2", "s2", "list_item", json!({"item": "any"}), true),
+                block(
+                    "l2",
+                    "it2",
+                    "script_variables_value",
+                    json!({"TEXT": "dyn_list"}),
+                    true,
+                ),
+                num("i2", "it2", "1"),
+            ],
+            edges(&[
+                ("decl", "dp", input("PARAMS0")),
+                ("s1", "it1", input("value")),
+                ("it1", "l1", input("list")),
+                ("it1", "i1", input("list_index")),
+                ("mid", "ml", input("list")),
+                ("mid", "mv", input("list_item_value")),
+                ("s2", "it2", input("value")),
+                ("it2", "l2", input("list")),
+                ("it2", "i2", input("list_index")),
+            ]),
+        );
+        assert_eq!(
+            cse::eliminate_common_subexpressions(&mut dyn_read_static_append),
+            0
+        );
+    }
 }
 
 mod constprop {
