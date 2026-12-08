@@ -585,15 +585,14 @@ fn analyze_expr_info(
         "procedures_2_parameter" | "procedures_2_stable_parameter" => {
             is_cheap_leaf = true;
         }
-        k if is_list_read_kind(k) => {
-            if !valid_list_read_node(graph, node)
+        k if is_list_read_kind(k)
+            && (!valid_list_read_node(graph, node)
                 || graph
                     .input(node, "list")
                     .and_then(|lid| static_list_name(graph, lid))
-                    .is_none()
-            {
-                is_pure_inv = false;
-            }
+                    .is_none()) =>
+        {
+            is_pure_inv = false;
         }
         _ => {}
     }
