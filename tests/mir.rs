@@ -2263,6 +2263,230 @@ mod cse {
         );
         assert_eq!(cse::eliminate_common_subexpressions(&mut single_read), 0);
     }
+
+    #[test]
+    fn slot_sensitive_list_cse() {
+        let list_read = |id: &str, parent: &str, list_name: &str, idx: Value| {
+            let l_id = format!("{id}_l");
+            let i_id = format!("{id}_i");
+            (
+                vec![
+                    block(id, parent, "list_item", json!({"item": "any"}), true),
+                    list_ref(&l_id, id, list_name),
+                    (
+                        i_id.clone(),
+                        json!({"id": i_id, "type": "math_number", "parent_id": id, "fields": {"NUM": idx}, "is_output": true}),
+                    ),
+                ],
+                vec![
+                    (id.to_owned(), l_id, input("list")),
+                    (id.to_owned(), i_id, input("list_index")),
+                ],
+            )
+        };
+        let make_cross = |mid_write: Vec<(String, Value)>,
+                          mid_edges: Vec<(&str, &str, Value)>,
+                          idx1: Value,
+                          idx2: Value| {
+            let (mut b1, e1) = list_read("it1", "s1", "xs", idx1);
+            let (mut b2, e2) = list_read("it2", "s2", "xs", idx2);
+            let mut blocks = vec![
+                var("s1", "hat", "variables_set", "a"),
+                var("s2", "mid", "variables_set", "b"),
+            ];
+            blocks.append(&mut b1);
+            blocks.append(&mut b2);
+            blocks.extend(mid_write);
+            let mut all_edges = vec![("s1", "it1", input("value")), ("s2", "it2", input("value"))];
+            for (p, c, e) in mid_edges {
+                all_edges.push((p, c, e));
+            }
+            let mut map = edges(&all_edges);
+            for (p, c, e) in e1.into_iter().chain(e2.into_iter()) {
+                map.entry(p).or_insert_with(|| json!({}))[c] = e;
+            }
+            report(&["s1", "mid", "s2"], blocks, map)
+        };
+
+        // 1. 写别的常量槽位（replace_list_item(xs, 2, 99)）时，同槽位 "1" 与 1.0 规范化合并。
+        let mut diff_slot = make_cross(
+            vec![
+                block(
+                    "mid",
+                    "s1",
+                    "replace_list_item",
+                    json!({"item": "any"}),
+                    false,
+                ),
+                list_ref("ml", "mid", "xs"),
+                num("mi", "mid", "2"),
+                num("mv", "mid", "99"),
+            ],
+            vec![
+                ("mid", "ml", input("list")),
+                ("mid", "mi", input("list_index")),
+                ("mid", "mv", input("list_item_value")),
+            ],
+            json!("1"),
+            json!(1.0),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut diff_slot), 1);
+
+        // 2. 写同一常量槽位（"1" vs 1.0）时不允许合并。
+        let mut same_slot = make_cross(
+            vec![
+                block(
+                    "mid",
+                    "s1",
+                    "replace_list_item",
+                    json!({"item": "any"}),
+                    false,
+                ),
+                list_ref("ml", "mid", "xs"),
+                (
+                    "mi".into(),
+                    json!({"id": "mi", "type": "math_number", "parent_id": "mid", "fields": {"NUM": 1.0}, "is_output": true}),
+                ),
+                num("mv", "mid", "99"),
+            ],
+            vec![
+                ("mid", "ml", input("list")),
+                ("mid", "mi", input("list_index")),
+                ("mid", "mv", input("list_item_value")),
+            ],
+            json!("1"),
+            json!("1"),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut same_slot), 0);
+
+        // 3. 动态下标写与 append 不允许合并。
+        let mut dyn_write = make_cross(
+            vec![
+                block(
+                    "mid",
+                    "s1",
+                    "replace_list_item",
+                    json!({"item": "any"}),
+                    false,
+                ),
+                list_ref("ml", "mid", "xs"),
+                var("mi", "mid", "variables_get", "idx"),
+                num("mv", "mid", "99"),
+            ],
+            vec![
+                ("mid", "ml", input("list")),
+                ("mid", "mi", input("list_index")),
+                ("mid", "mv", input("list_item_value")),
+            ],
+            json!(1),
+            json!(1),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut dyn_write), 0);
+
+        let mut append_write = make_cross(
+            vec![
+                block("mid", "s1", "list_append", json!({}), false),
+                list_ref("ml", "mid", "xs"),
+                num("mv", "mid", "99"),
+            ],
+            vec![
+                ("mid", "ml", input("list")),
+                ("mid", "mv", input("list_item_value")),
+            ],
+            json!(1),
+            json!(1),
+        );
+        assert_eq!(cse::eliminate_common_subexpressions(&mut append_write), 0);
+
+        // 4. 调用写同槽位的过程不允许合并；调用只写别的常量槽位的过程允许合并。
+        let mut proc_same_slot = make_cross(
+            vec![block(
+                "mid",
+                "s1",
+                "procedures_2_callnoreturn",
+                json!({"NAME": "p_rep"}),
+                false,
+            )],
+            vec![],
+            json!(1),
+            json!(1),
+        );
+        proc_same_slot["procedures"] = json!([{
+            "id": "p_rep",
+            "name": "p_rep",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_rep"}, "is_output": false},
+                    "rep": {"id": "rep", "type": "replace_list_item", "parent_id": "def", "fields": {"item": "any"}, "is_output": false},
+                    "rl": {"id": "rl", "type": "pure_list_get", "parent_id": "rep", "fields": {"list": "xs"}, "is_output": true, "is_shadow": true},
+                    "ri": {"id": "ri", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "1"}, "is_output": true},
+                    "rv": {"id": "rv", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "7"}, "is_output": true}
+                },
+                "connections": {
+                    "def": {"rep": statement("STACK")},
+                    "rep": {"rl": input("list"), "ri": input("list_index"), "rv": input("list_item_value")}
+                }
+            }
+        }]);
+        assert_eq!(cse::eliminate_common_subexpressions(&mut proc_same_slot), 0);
+
+        proc_same_slot["procedures"][0]["workspaceData"]["blocks"]["ri"]["fields"]["NUM"] =
+            json!("2");
+        assert_eq!(cse::eliminate_common_subexpressions(&mut proc_same_slot), 1);
+
+        // 5. 独占过程 P(S) 内的 __nekocFrame：写槽位 2 时允许合并槽位 1 的重复读。
+        let mut frame_cse = report(
+            &["call"],
+            vec![
+                block(
+                    "call",
+                    "hat",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_frame"}),
+                    false,
+                ),
+                block("tl", "call", "temporary_list", json!({}), true),
+                num("t0", "tl", "0"),
+                num("t1", "tl", "0"),
+            ],
+            edges(&[
+                ("call", "tl", input("p_f")),
+                ("tl", "t0", input("ITEM0")),
+                ("tl", "t1", input("ITEM1")),
+            ]),
+        );
+        frame_cse["procedures"] = json!([{
+            "id": "p_frame",
+            "name": "p_frame",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_frame"}, "is_output": false},
+                    "p_f": {"id": "p_f", "type": "procedures_2_stable_parameter", "parent_id": "def", "fields": {"param_name": "__nekocFrame"}, "is_output": true},
+                    "s1": {"id": "s1", "type": "variables_set", "parent_id": "def", "fields": {"variable": "a"}, "is_output": false},
+                    "it1": {"id": "it1", "type": "list_item", "parent_id": "s1", "fields": {"item": "any"}, "is_output": true},
+                    "f1": {"id": "f1", "type": "procedures_2_parameter", "parent_id": "it1", "fields": {"param_name": "__nekocFrame"}, "mutation": "<mutation id=\"p_f\"></mutation>", "is_output": true},
+                    "i1": {"id": "i1", "type": "math_number", "parent_id": "it1", "fields": {"NUM": "1"}, "is_output": true},
+                    "rep": {"id": "rep", "type": "replace_list_item", "parent_id": "s1", "fields": {"item": "any"}, "is_output": false},
+                    "f2": {"id": "f2", "type": "procedures_2_parameter", "parent_id": "rep", "fields": {"param_name": "__nekocFrame"}, "mutation": "<mutation id=\"p_f\"></mutation>", "is_output": true},
+                    "i2": {"id": "i2", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "2"}, "is_output": true},
+                    "v2": {"id": "v2", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "9"}, "is_output": true},
+                    "s2": {"id": "s2", "type": "variables_set", "parent_id": "rep", "fields": {"variable": "b"}, "is_output": false},
+                    "it2": {"id": "it2", "type": "list_item", "parent_id": "s2", "fields": {"item": "any"}, "is_output": true},
+                    "f3": {"id": "f3", "type": "procedures_2_parameter", "parent_id": "it2", "fields": {"param_name": "__nekocFrame"}, "mutation": "<mutation id=\"p_f\"></mutation>", "is_output": true},
+                    "i3": {"id": "i3", "type": "math_number", "parent_id": "it2", "fields": {"NUM": "1"}, "is_output": true}
+                },
+                "connections": {
+                    "def": {"p_f": input("PARAMS1"), "s1": statement("STACK")},
+                    "s1": {"it1": input("value"), "rep": {"type": "next"}},
+                    "it1": {"f1": input("list"), "i1": input("list_index")},
+                    "rep": {"f2": input("list"), "i2": input("list_index"), "v2": input("list_item_value"), "s2": {"type": "next"}},
+                    "s2": {"it2": input("value")},
+                    "it2": {"f3": input("list"), "i3": input("list_index")}
+                }
+            }
+        }]);
+        assert_eq!(cse::eliminate_common_subexpressions(&mut frame_cse), 1);
+    }
 }
 
 mod constprop {
@@ -5884,5 +6108,216 @@ mod hoist {
             }
         }]);
         assert_eq!(hoist::hoist_warp_reads(&mut sink_proc_write), 0);
+    }
+
+    #[test]
+    fn slot_sensitive_list_hoist() {
+        let make_loop = |read_idx: Value,
+                         write_blocks: Vec<(String, Value)>,
+                         write_edges: Vec<(&str, &str, Value)>| {
+            let mut blocks = vec![
+                block("lp", "hat", "repeat_n_times", json!({}), false),
+                num("times", "lp", "5"),
+                var("s1", "lp", "variables_set", "__total"),
+                block("it", "s1", "list_item", json!({"item": "any"}), true),
+                list_ref("rl", "it", "xs"),
+                (
+                    "ri".into(),
+                    json!({"id": "ri", "type": "math_number", "parent_id": "it", "fields": {"NUM": read_idx}, "is_output": true}),
+                ),
+            ];
+            blocks.extend(write_blocks);
+            let mut all_edges = vec![
+                ("lp", "times", input("times")),
+                ("lp", "s1", statement("DO")),
+                ("s1", "it", input("value")),
+                ("it", "rl", input("list")),
+                ("it", "ri", input("list_index")),
+                ("s1", "wr", json!({"type": "next"})),
+            ];
+            all_edges.extend(write_edges);
+            report(
+                "on_running_group_activated",
+                &["lp"],
+                blocks,
+                edges(&all_edges),
+            )
+        };
+
+        // 1. 循环内写别的常量槽位（slot 2），读取 slot "1" 允许外提。
+        let mut diff_slot = make_loop(
+            json!("1"),
+            vec![
+                block(
+                    "wr",
+                    "s1",
+                    "replace_list_item",
+                    json!({"item": "any"}),
+                    false,
+                ),
+                list_ref("wl", "wr", "xs"),
+                num("wi", "wr", "2"),
+                num("wv", "wr", "9"),
+            ],
+            vec![
+                ("wr", "wl", input("list")),
+                ("wr", "wi", input("list_index")),
+                ("wr", "wv", input("list_item_value")),
+            ],
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut diff_slot), 1);
+
+        // 2. 循环内写同一常量槽位（"1" vs 1.0）、动态下标写、append 不允许外提。
+        let mut same_slot = make_loop(
+            json!("1"),
+            vec![
+                block(
+                    "wr",
+                    "s1",
+                    "replace_list_item",
+                    json!({"item": "any"}),
+                    false,
+                ),
+                list_ref("wl", "wr", "xs"),
+                (
+                    "wi".into(),
+                    json!({"id": "wi", "type": "math_number", "parent_id": "wr", "fields": {"NUM": 1.0}, "is_output": true}),
+                ),
+                num("wv", "wr", "9"),
+            ],
+            vec![
+                ("wr", "wl", input("list")),
+                ("wr", "wi", input("list_index")),
+                ("wr", "wv", input("list_item_value")),
+            ],
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut same_slot), 0);
+
+        let mut dyn_write = make_loop(
+            json!(1),
+            vec![
+                block(
+                    "wr",
+                    "s1",
+                    "replace_list_item",
+                    json!({"item": "any"}),
+                    false,
+                ),
+                list_ref("wl", "wr", "xs"),
+                block(
+                    "wi",
+                    "wr",
+                    "script_variables_value",
+                    json!({"TEXT": "idx"}),
+                    true,
+                ),
+                num("wv", "wr", "9"),
+            ],
+            vec![
+                ("wr", "wl", input("list")),
+                ("wr", "wi", input("list_index")),
+                ("wr", "wv", input("list_item_value")),
+            ],
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut dyn_write), 0);
+
+        let mut append_write = make_loop(
+            json!(1),
+            vec![
+                block("wr", "s1", "list_append", json!({}), false),
+                list_ref("wl", "wr", "xs"),
+                num("wv", "wr", "9"),
+            ],
+            vec![
+                ("wr", "wl", input("list")),
+                ("wr", "wv", input("list_item_value")),
+            ],
+        );
+        assert_eq!(hoist::hoist_warp_reads(&mut append_write), 0);
+
+        // 3. 循环内调用写 xs[1] 的过程不允许外提；调用仅写 xs[2] 的独占过程允许外提。
+        let mut proc_same = make_loop(
+            json!(1),
+            vec![block(
+                "wr",
+                "s1",
+                "procedures_2_callnoreturn",
+                json!({"NAME": "p_rep"}),
+                false,
+            )],
+            vec![],
+        );
+        proc_same["procedures"] = json!([{
+            "id": "p_rep",
+            "name": "p_rep",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_rep"}, "is_output": false},
+                    "rep": {"id": "rep", "type": "replace_list_item", "parent_id": "def", "fields": {"item": "any"}, "is_output": false},
+                    "rl": {"id": "rl", "type": "pure_list_get", "parent_id": "rep", "fields": {"list": "xs"}, "is_output": true, "is_shadow": true},
+                    "ri": {"id": "ri", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "1"}, "is_output": true},
+                    "rv": {"id": "rv", "type": "math_number", "parent_id": "rep", "fields": {"NUM": "7"}, "is_output": true}
+                },
+                "connections": {
+                    "def": {"rep": statement("STACK")},
+                    "rep": {"rl": input("list"), "ri": input("list_index"), "rv": input("list_item_value")}
+                }
+            }
+        }]);
+        assert_eq!(hoist::hoist_warp_reads(&mut proc_same), 0);
+
+        proc_same["procedures"][0]["workspaceData"]["blocks"]["ri"]["fields"]["NUM"] = json!("2");
+        assert_eq!(hoist::hoist_warp_reads(&mut proc_same), 1);
+
+        // 4. 独占过程 P(S) 内的 __nekocFrame：写槽位 2 时允许外提槽位 1 的常量读。
+        let mut frame_hoist = report(
+            "on_running_group_activated",
+            &["call"],
+            vec![
+                block(
+                    "call",
+                    "hat",
+                    "procedures_2_callnoreturn",
+                    json!({"NAME": "p_frame"}),
+                    false,
+                ),
+                block("tl", "call", "temporary_list", json!({}), true),
+                num("t0", "tl", "0"),
+                num("t1", "tl", "0"),
+            ],
+            edges(&[
+                ("call", "tl", input("p_f")),
+                ("tl", "t0", input("ITEM0")),
+                ("tl", "t1", input("ITEM1")),
+            ]),
+        );
+        frame_hoist["procedures"] = json!([{
+            "id": "p_frame",
+            "name": "p_frame",
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "fields": {"NAME": "p_frame"}, "is_output": false},
+                    "p_f": {"id": "p_f", "type": "procedures_2_stable_parameter", "parent_id": "def", "fields": {"param_name": "__nekocFrame"}, "is_output": true},
+                    "lp": {"id": "lp", "type": "repeat_n_times", "parent_id": "def", "is_output": false},
+                    "times": {"id": "times", "type": "math_number", "parent_id": "lp", "fields": {"NUM": "5"}, "is_output": true},
+                    "s1": {"id": "s1", "type": "variables_set", "parent_id": "lp", "fields": {"variable": "__total"}, "is_output": false},
+                    "it": {"id": "it", "type": "list_item", "parent_id": "s1", "fields": {"item": "any"}, "is_output": true},
+                    "f1": {"id": "f1", "type": "procedures_2_parameter", "parent_id": "it", "fields": {"param_name": "__nekocFrame"}, "mutation": "<mutation id=\"p_f\"></mutation>", "is_output": true},
+                    "i1": {"id": "i1", "type": "math_number", "parent_id": "it", "fields": {"NUM": "1"}, "is_output": true},
+                    "wr": {"id": "wr", "type": "replace_list_item", "parent_id": "s1", "fields": {"item": "any"}, "is_output": false},
+                    "f2": {"id": "f2", "type": "procedures_2_parameter", "parent_id": "wr", "fields": {"param_name": "__nekocFrame"}, "mutation": "<mutation id=\"p_f\"></mutation>", "is_output": true},
+                    "i2": {"id": "i2", "type": "math_number", "parent_id": "wr", "fields": {"NUM": "2"}, "is_output": true},
+                    "v2": {"id": "v2", "type": "math_number", "parent_id": "wr", "fields": {"NUM": "9"}, "is_output": true}
+                },
+                "connections": {
+                    "def": {"p_f": input("PARAMS1"), "lp": statement("STACK")},
+                    "lp": {"times": input("times"), "s1": statement("DO")},
+                    "s1": {"it": input("value"), "wr": {"type": "next"}},
+                    "it": {"f1": input("list"), "i1": input("list_index")},
+                    "wr": {"f2": input("list"), "i2": input("list_index"), "v2": input("list_item_value")}
+                }
+            }
+        }]);
+        assert_eq!(hoist::hoist_warp_reads(&mut frame_hoist), 1);
     }
 }

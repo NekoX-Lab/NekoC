@@ -10,6 +10,7 @@
 use super::sink::is_loop;
 use super::storage::{Workspace, call_target, is_descriptor};
 use super::{Graph, Slot};
+use crate::runtime::helpers::attr_value;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -315,6 +316,84 @@ pub(super) fn list_write_input(kind: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) fn is_direct_list_input(graph: &Graph, id: &str) -> bool {
+    let Some((parent, edge_idx)) = graph.incoming(id) else {
+        return false;
+    };
+    let Some(edge) = graph.edges(&parent).get(edge_idx) else {
+        return false;
+    };
+    let pkind = graph.kind(&parent);
+    match edge.slot() {
+        Slot::Input(ref slot) if slot == "list" => matches!(
+            pkind,
+            "list_length"
+                | "list_item"
+                | "list_index_of"
+                | "list_is_exist"
+                | "list_append"
+                | "list_insert_value"
+                | "replace_list_item"
+                | "delete_list_item"
+                | "list_copy"
+        ),
+        Slot::Input(ref slot) if slot == "target_list" => pkind == "list_copy",
+        _ => false,
+    }
+}
+
+/// 按官方 Kitten N 语义规范化列表常量下标：
+/// 仅在确定官方与本地 `list_item` / `replace_list_item` 一致视作同一正整数 1-based 槽位时返回 `Some(slot)`；
+/// `0`、负数、小数、非有限数、`"last"`/`"first"` 及非常量表达式均保守返回 `None`。
+pub(super) fn normalized_const_list_slot(graph: &Graph, index_node: &str) -> Option<u64> {
+    const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0;
+    const MAX_SAFE_INT_U64: u64 = 9_007_199_254_740_991;
+    if !graph.edges(index_node).is_empty() {
+        return None;
+    }
+    match graph.kind(index_node) {
+        "math_number" => {
+            let value = graph.block(index_node)?.get("fields")?.get("NUM")?;
+            let n = value
+                .as_f64()
+                .or_else(|| value.as_str()?.trim().parse::<f64>().ok())?;
+            (n.is_finite() && n >= 1.0 && n.fract() == 0.0 && n <= MAX_SAFE_INT_F64)
+                .then_some(n as u64)
+        }
+        "text" => {
+            let raw = graph
+                .block(index_node)?
+                .get("fields")?
+                .get("TEXT")?
+                .as_str()?;
+            let s = raw.trim();
+            let int_part = match s.split_once('.') {
+                Some((i, f)) => {
+                    if f.is_empty() || !f.bytes().all(|b| b == b'0') {
+                        return None;
+                    }
+                    i
+                }
+                None => s,
+            };
+            if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n: u64 = int_part.parse().ok()?;
+            (1..=MAX_SAFE_INT_U64).contains(&n).then_some(n)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn list_item_const_slot(graph: &Graph, node: &str) -> Option<u64> {
+    if !matches!(graph.field(node, "item"), "any" | "") {
+        return None;
+    }
+    let idx_id = graph.input(node, "list_index")?;
+    normalized_const_list_slot(graph, idx_id)
+}
+
 pub(super) const SCRIPT_VAR_WRITE_COST: f64 = 0.5;
 pub(super) const SCRIPT_VAR_READ_COST: f64 = 0.63;
 
@@ -368,10 +447,17 @@ pub(super) fn canonical_json(value: &Value) -> Value {
 pub(super) fn node_expr_key(graph: &Graph, node: &str, child_keys: &[(String, String)]) -> String {
     let kind = graph.kind(node);
     let block = graph.block(node);
-    let fields = block
-        .and_then(|b| b.get("fields"))
-        .map(canonical_json)
-        .unwrap_or(Value::Null);
+    let const_slot = (kind == "list_item")
+        .then(|| list_item_const_slot(graph, node))
+        .flatten();
+    let fields = if const_slot.is_some() {
+        json!({"item": "any"})
+    } else {
+        block
+            .and_then(|b| b.get("fields"))
+            .map(canonical_json)
+            .unwrap_or(Value::Null)
+    };
     let mutation = block
         .and_then(|b| b.get("mutation"))
         .cloned()
@@ -384,17 +470,416 @@ pub(super) fn node_expr_key(graph: &Graph, node: &str, child_keys: &[(String, St
         key.push('[');
         key.push_str(&json!(input_name).to_string());
         key.push(',');
-        key.push_str(child_key);
+        if let Some(slot) = const_slot
+            && input_name == "list_index"
+        {
+            key.push_str(&format!("[\"__list_slot\",{slot}]"));
+        } else {
+            key.push_str(child_key);
+        }
         key.push(']');
     }
     key.push_str("]]");
     key
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum VarRef {
     Global(String),
     Script(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum ListTarget {
+    /// 命名全局列表（`pure_list_get` / `list_get`）
+    Static(String),
+    /// 标量变量持有的列表引用（`variables_get` / `script_variables_value`）
+    Var(VarRef),
+    /// 过程参数持有的列表引用（`procedures_2_parameter` / `procedures_2_stable_parameter`）
+    Param(String),
+}
+
+pub(super) fn list_param_key(graph: &Graph, id: &str) -> Option<String> {
+    let mut id_attr = graph
+        .block(id)
+        .and_then(|b| b.get("mutation"))
+        .and_then(Value::as_str)
+        .and_then(|m| attr_value(m, "id"))
+        .map(str::to_owned)
+        .filter(|s| !s.is_empty());
+    if id_attr.is_none() && graph.kind(id) == "procedures_2_stable_parameter" {
+        id_attr = Some(id.to_owned());
+    }
+    if let Some(pid) = id_attr {
+        return Some(format!("id:{pid}"));
+    }
+    let name = graph.field(id, "param_name");
+    (!name.is_empty()).then(|| format!("name:{name}"))
+}
+
+pub(super) fn list_target_of(graph: &Graph, id: &str) -> Option<ListTarget> {
+    match graph.kind(id) {
+        "pure_list_get" | "list_get" => {
+            let name = graph.field(id, "list");
+            (!name.is_empty()).then(|| ListTarget::Static(name.to_owned()))
+        }
+        "variables_get" => match parse_var_field(graph.field(id, "variable")) {
+            Ok(Some(v)) => Some(ListTarget::Var(v)),
+            _ => None,
+        },
+        "script_variables_value" => {
+            let name = graph.field(id, "TEXT");
+            (!name.is_empty()).then(|| ListTarget::Var(VarRef::Script(name.to_owned())))
+        }
+        "procedures_2_parameter" | "procedures_2_stable_parameter" => {
+            list_param_key(graph, id).map(ListTarget::Param)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ListSlotWrites {
+    pub(super) const_slots: BTreeSet<u64>,
+    pub(super) write_all: bool,
+}
+
+impl ListSlotWrites {
+    fn merge_from(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        if other.write_all && !self.write_all {
+            self.write_all = true;
+            changed = true;
+        }
+        for &s in &other.const_slots {
+            changed |= self.const_slots.insert(s);
+        }
+        changed
+    }
+
+    fn conflicts_with_slot(&self, read_slot: Option<u64>) -> bool {
+        if self.write_all {
+            return true;
+        }
+        match read_slot {
+            Some(k) => self.const_slots.contains(&k),
+            None => !self.const_slots.is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ListWriteEffects {
+    pub(super) by_target: BTreeMap<ListTarget, ListSlotWrites>,
+    pub(super) dyn_const_slots: BTreeSet<u64>,
+    pub(super) dyn_write_all: bool,
+}
+
+impl ListWriteEffects {
+    fn record_target_slot(&mut self, target: Option<ListTarget>, const_slot: Option<u64>) -> bool {
+        match (target, const_slot) {
+            (Some(t), Some(slot)) => self
+                .by_target
+                .entry(t)
+                .or_default()
+                .const_slots
+                .insert(slot),
+            (Some(t), None) => {
+                let entry = self.by_target.entry(t).or_default();
+                let changed = !entry.write_all;
+                entry.write_all = true;
+                changed
+            }
+            (None, Some(slot)) => self.dyn_const_slots.insert(slot),
+            (None, None) => {
+                let changed = !self.dyn_write_all;
+                self.dyn_write_all = true;
+                changed
+            }
+        }
+    }
+
+    fn merge_target_writes(&mut self, target: Option<ListTarget>, writes: &ListSlotWrites) -> bool {
+        match target {
+            Some(t) => self.by_target.entry(t).or_default().merge_from(writes),
+            None => {
+                let mut changed = false;
+                if writes.write_all && !self.dyn_write_all {
+                    self.dyn_write_all = true;
+                    changed = true;
+                }
+                for &s in &writes.const_slots {
+                    changed |= self.dyn_const_slots.insert(s);
+                }
+                changed
+            }
+        }
+    }
+
+    pub(super) fn mark_dyn_all(&mut self) {
+        self.dyn_write_all = true;
+    }
+
+    pub(super) fn conflicts_with(
+        &self,
+        proc_root: Option<&(usize, String)>,
+        read_target: Option<&ListTarget>,
+        read_slot: Option<u64>,
+        alias: &AliasCtx,
+    ) -> bool {
+        if alias.may_alias_dyn(proc_root, read_target) {
+            if self.dyn_write_all {
+                return true;
+            }
+            let dyn_hit = match read_slot {
+                Some(k) => self.dyn_const_slots.contains(&k),
+                None => !self.dyn_const_slots.is_empty(),
+            };
+            if dyn_hit {
+                return true;
+            }
+        }
+        self.by_target.iter().any(|(write_target, slot_writes)| {
+            alias.may_alias(proc_root, read_target, write_target)
+                && slot_writes.conflicts_with_slot(read_slot)
+        })
+    }
+}
+
+pub(super) fn record_list_write_stmt(graph: &Graph, stmt: &str, out: &mut ListWriteEffects) {
+    let kind = graph.kind(stmt);
+    let Some(input_name) = list_write_input(kind) else {
+        return;
+    };
+    let target = graph
+        .input(stmt, input_name)
+        .and_then(|id| list_target_of(graph, id));
+    let const_slot = (kind == "replace_list_item")
+        .then(|| list_item_const_slot(graph, stmt))
+        .flatten();
+    out.record_target_slot(target, const_slot);
+}
+
+pub(super) fn is_fresh_temp_list_expr(graph: &Graph, id: &str, procs: &ProcAnalysis) -> bool {
+    if graph.kind(id) == "temporary_list" {
+        return true;
+    }
+    matches!(
+        graph.kind(id),
+        "procedures_2_callreturn" | "procedures_2_callnoreturn"
+    ) && call_target(graph, id)
+        .and_then(|t| procs.get(t))
+        .is_some_and(|s| s.returns_fresh_temp_list)
+}
+
+pub(super) fn merge_callee_list_writes(
+    graph: &Graph,
+    call_id: &str,
+    summary: &ProcSummary,
+    procs: &ProcAnalysis,
+    out: &mut ListWriteEffects,
+) {
+    if summary.list_writes.dyn_write_all {
+        out.dyn_write_all = true;
+    }
+    out.dyn_const_slots
+        .extend(summary.list_writes.dyn_const_slots.iter().copied());
+    for (target, slot_writes) in &summary.list_writes.by_target {
+        match target {
+            ListTarget::Param(param_key) => {
+                let arg_node = param_key
+                    .strip_prefix("id:")
+                    .and_then(|pid| graph.input(call_id, pid));
+                match arg_node {
+                    Some(arg_id) => {
+                        if let Some(caller_target) = list_target_of(graph, arg_id) {
+                            out.merge_target_writes(Some(caller_target), slot_writes);
+                        } else if is_fresh_temp_list_expr(graph, arg_id, procs)
+                            && !summary.escaped_params.contains(param_key)
+                        {
+                            // 新建且未逃逸的临时列表实参只在该次调用内局部存在。
+                        } else {
+                            out.merge_target_writes(None, slot_writes);
+                        }
+                    }
+                    None => {
+                        out.merge_target_writes(None, slot_writes);
+                    }
+                }
+            }
+            other => {
+                out.merge_target_writes(Some(other.clone()), slot_writes);
+            }
+        }
+    }
+}
+
+pub(super) struct AliasCtx {
+    pub(super) escaped_static_lists: HashSet<String>,
+    pub(super) fresh_params_by_root: HashMap<(usize, String), HashSet<String>>,
+}
+
+impl AliasCtx {
+    pub(super) fn build(
+        workspaces: &[Workspace],
+        exclusive: &super::storage::ExclusiveProcMap,
+        procs: &ProcAnalysis,
+    ) -> Self {
+        let mut escaped_static_lists = HashSet::new();
+        let mut calls_by_target: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+
+        for (ws_idx, ws) in workspaces.iter().enumerate() {
+            let graph = &ws.graph;
+            let mut reachable = HashSet::new();
+            for root in graph.roots() {
+                let mut stack = vec![(root, false)];
+                while let Some((id, in_tell)) = stack.pop() {
+                    if !reachable.insert((id.clone(), in_tell)) || graph.block(&id).is_none() {
+                        continue;
+                    }
+                    let kind = graph.kind(&id);
+                    if let Some(name) = graph
+                        .block(&id)
+                        .and_then(|b| b.get("fields"))
+                        .and_then(|f| f.get("list"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        && (in_tell
+                            || !matches!(kind, "pure_list_get" | "list_get")
+                            || !is_direct_list_input(graph, &id))
+                    {
+                        escaped_static_lists.insert(name.to_owned());
+                    }
+                    if matches!(
+                        kind,
+                        "procedures_2_callreturn" | "procedures_2_callnoreturn"
+                    ) && let Some(target) = call_target(graph, &id)
+                    {
+                        calls_by_target
+                            .entry(target.to_owned())
+                            .or_default()
+                            .push((ws_idx, id.clone()));
+                    }
+                    for edge in graph.edges(&id) {
+                        let next_tell = in_tell
+                            || (matches!(kind, "tell" | "sync_tell")
+                                && matches!(edge.slot(), Slot::Statement(_)));
+                        stack.push((edge.child.clone(), next_tell));
+                    }
+                }
+            }
+            let reachable_ids: HashSet<String> = reachable.into_iter().map(|(id, _)| id).collect();
+            for id in graph.ids() {
+                if reachable_ids.contains(&id) {
+                    continue;
+                }
+                if let Some(name) = graph
+                    .block(&id)
+                    .and_then(|b| b.get("fields"))
+                    .and_then(|f| f.get("list"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    escaped_static_lists.insert(name.to_owned());
+                }
+            }
+        }
+
+        let mut fresh_params_by_root: HashMap<(usize, String), HashSet<String>> = HashMap::new();
+        for proc_root in exclusive.proc_to_owner.keys() {
+            let Some(proc_id) = workspaces[proc_root.0].proc_id.as_ref() else {
+                continue;
+            };
+            let Some(summary) = procs.get(proc_id) else {
+                continue;
+            };
+            if summary.unsafe_effect || summary.declared_param_ids.is_empty() {
+                continue;
+            }
+            let Some(call_sites) = calls_by_target.get(proc_id) else {
+                continue;
+            };
+            if call_sites.is_empty() {
+                continue;
+            }
+            let mut fresh_set = HashSet::new();
+            for param_id in &summary.declared_param_ids {
+                let param_key = format!("id:{param_id}");
+                if summary.escaped_params.contains(&param_key) {
+                    continue;
+                }
+                let all_fresh = call_sites.iter().all(|(cws, call_id)| {
+                    let cg = &workspaces[*cws].graph;
+                    cg.input(call_id, param_id)
+                        .is_some_and(|arg_id| is_fresh_temp_list_expr(cg, arg_id, procs))
+                });
+                if all_fresh {
+                    fresh_set.insert(param_key);
+                }
+            }
+            if !fresh_set.is_empty() {
+                fresh_params_by_root.insert(proc_root.clone(), fresh_set);
+            }
+        }
+
+        Self {
+            escaped_static_lists,
+            fresh_params_by_root,
+        }
+    }
+
+    pub(super) fn is_fresh_param(
+        &self,
+        proc_root: Option<&(usize, String)>,
+        param_key: &str,
+    ) -> bool {
+        proc_root
+            .and_then(|r| self.fresh_params_by_root.get(r))
+            .is_some_and(|set| set.contains(param_key))
+    }
+
+    fn is_unique(&self, proc_root: Option<&(usize, String)>, target: &ListTarget) -> bool {
+        match target {
+            ListTarget::Static(name) => !self.escaped_static_lists.contains(name),
+            ListTarget::Param(key) => self.is_fresh_param(proc_root, key),
+            ListTarget::Var(_) => false,
+        }
+    }
+
+    fn may_alias(
+        &self,
+        proc_root: Option<&(usize, String)>,
+        read_target: Option<&ListTarget>,
+        write_target: &ListTarget,
+    ) -> bool {
+        if read_target == Some(write_target) {
+            return true;
+        }
+        if matches!(
+            (read_target, write_target),
+            (Some(ListTarget::Static(a)), ListTarget::Static(b)) if a != b
+        ) {
+            return false;
+        }
+        if self.is_unique(proc_root, write_target) {
+            return false;
+        }
+        if read_target.is_some_and(|rt| self.is_unique(proc_root, rt)) {
+            return false;
+        }
+        true
+    }
+
+    fn may_alias_dyn(
+        &self,
+        proc_root: Option<&(usize, String)>,
+        read_target: Option<&ListTarget>,
+    ) -> bool {
+        match read_target {
+            Some(t) => !self.is_unique(proc_root, t),
+            None => true,
+        }
+    }
 }
 
 pub(super) fn parse_var_field(raw: &str) -> Result<Option<VarRef>, ()> {
@@ -424,22 +909,28 @@ pub(super) struct ProcSummary {
     pub(super) unknown_script_write: bool,
     pub(super) written_traverse_vars: BTreeSet<String>,
     pub(super) any_traverse_write: bool,
-    pub(super) written_lists: BTreeSet<String>,
-    pub(super) dyn_list_write: bool,
+    pub(super) list_writes: ListWriteEffects,
+    pub(super) declared_param_ids: BTreeSet<String>,
+    pub(super) escaped_params: BTreeSet<String>,
+    pub(super) returns_fresh_temp_list: bool,
     pub(super) may_yield: bool,
     pub(super) unsafe_effect: bool,
 }
 
 impl ProcSummary {
     fn full_effect() -> Self {
+        let mut list_writes = ListWriteEffects::default();
+        list_writes.mark_dyn_all();
         Self {
             written_vars: BTreeSet::new(),
             written_script_vars: BTreeSet::new(),
             unknown_script_write: true,
             written_traverse_vars: BTreeSet::new(),
             any_traverse_write: true,
-            written_lists: BTreeSet::new(),
-            dyn_list_write: true,
+            list_writes,
+            declared_param_ids: BTreeSet::new(),
+            escaped_params: BTreeSet::new(),
+            returns_fresh_temp_list: false,
             may_yield: true,
             unsafe_effect: true,
         }
@@ -449,12 +940,16 @@ impl ProcSummary {
         if self.unsafe_effect {
             self.unknown_script_write = true;
             self.any_traverse_write = true;
-            self.dyn_list_write = true;
+            self.list_writes.mark_dyn_all();
+            self.returns_fresh_temp_list = false;
             self.may_yield = true;
+            for pid in &self.declared_param_ids {
+                self.escaped_params.insert(format!("id:{pid}"));
+            }
         }
     }
 
-    fn union_from(&mut self, other: &Self) -> bool {
+    fn union_scalar_and_flags_from(&mut self, other: &Self) -> bool {
         let mut changed = false;
         for v in &other.written_vars {
             changed |= self.written_vars.insert(v.clone());
@@ -465,19 +960,12 @@ impl ProcSummary {
         for v in &other.written_traverse_vars {
             changed |= self.written_traverse_vars.insert(v.clone());
         }
-        for l in &other.written_lists {
-            changed |= self.written_lists.insert(l.clone());
-        }
         if other.unknown_script_write && !self.unknown_script_write {
             self.unknown_script_write = true;
             changed = true;
         }
         if other.any_traverse_write && !self.any_traverse_write {
             self.any_traverse_write = true;
-            changed = true;
-        }
-        if other.dyn_list_write && !self.dyn_list_write {
-            self.dyn_list_write = true;
             changed = true;
         }
         if other.may_yield && !self.may_yield {
@@ -491,6 +979,76 @@ impl ProcSummary {
         }
         changed
     }
+
+    fn union_call_site(
+        &mut self,
+        site: &ProcCallSite,
+        callee: &Self,
+        summaries: &HashMap<String, ProcSummary>,
+    ) -> bool {
+        let mut changed = self.union_scalar_and_flags_from(callee);
+        if callee.list_writes.dyn_write_all && !self.list_writes.dyn_write_all {
+            self.list_writes.dyn_write_all = true;
+            changed = true;
+        }
+        for &s in &callee.list_writes.dyn_const_slots {
+            changed |= self.list_writes.dyn_const_slots.insert(s);
+        }
+        for (target, slot_writes) in &callee.list_writes.by_target {
+            match target {
+                ListTarget::Param(param_key) => {
+                    let arg = param_key
+                        .strip_prefix("id:")
+                        .and_then(|pid| site.args.get(pid));
+                    match arg {
+                        Some(CallArgKind::Target(caller_target)) => {
+                            changed |= self
+                                .list_writes
+                                .merge_target_writes(Some(caller_target.clone()), slot_writes);
+                        }
+                        Some(CallArgKind::FreshTempList)
+                            if !callee.escaped_params.contains(param_key) => {}
+                        Some(CallArgKind::CallReturnsFreshTemp(inner))
+                            if !callee.escaped_params.contains(param_key)
+                                && summaries.get(inner).is_some_and(|s| {
+                                    !s.unsafe_effect && s.returns_fresh_temp_list
+                                }) => {}
+                        _ => {
+                            changed |= self.list_writes.merge_target_writes(None, slot_writes);
+                        }
+                    }
+                }
+                other => {
+                    changed |= self
+                        .list_writes
+                        .merge_target_writes(Some(other.clone()), slot_writes);
+                }
+            }
+        }
+        for (arg_slot, arg_kind) in &site.args {
+            if let CallArgKind::Target(ListTarget::Param(caller_param_key)) = arg_kind {
+                let callee_param_key = format!("id:{arg_slot}");
+                if callee.unsafe_effect || callee.escaped_params.contains(&callee_param_key) {
+                    changed |= self.escaped_params.insert(caller_param_key.clone());
+                }
+            }
+        }
+        changed
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CallArgKind {
+    Target(ListTarget),
+    FreshTempList,
+    CallReturnsFreshTemp(String),
+    Dynamic,
+}
+
+#[derive(Clone, Debug)]
+struct ProcCallSite {
+    callee: String,
+    args: BTreeMap<String, CallArgKind>,
 }
 
 pub(super) struct ProcAnalysis {
@@ -523,12 +1081,29 @@ impl ProcAnalysis {
             let mut info = RawProcInfo::default();
             if roots.len() != 1 || !graph.kind(&roots[0]).starts_with("procedures_2_def") {
                 info.summary.unsafe_effect = true;
+            } else {
+                let mut by_name: HashMap<String, Option<String>> = HashMap::new();
+                for edge in graph.edges(&roots[0]) {
+                    if matches!(edge.slot(), Slot::Input(_))
+                        && graph.kind(&edge.child) == "procedures_2_stable_parameter"
+                    {
+                        info.summary.declared_param_ids.insert(edge.child.clone());
+                        let name = graph.field(&edge.child, "param_name");
+                        if !name.is_empty() {
+                            by_name
+                                .entry(name.to_owned())
+                                .and_modify(|slot| *slot = None)
+                                .or_insert_with(|| Some(edge.child.clone()));
+                        }
+                    }
+                }
+                info.unique_param_id_by_name = by_name;
             }
             let mut stmt_guard = HashSet::new();
             let mut expr_guard = HashSet::new();
-            for root in roots {
-                if graph.kind(&root).starts_with("procedures_2_def") {
-                    for edge in graph.edges(&root) {
+            for root in &roots {
+                if graph.kind(root).starts_with("procedures_2_def") {
+                    for edge in graph.edges(root) {
                         match edge.slot() {
                             Slot::Statement(_) => scan_proc_chain(
                                 graph,
@@ -544,7 +1119,7 @@ impl ProcAnalysis {
                             Slot::Unknown => info.summary.unsafe_effect = true,
                         }
                     }
-                    if let Some(next) = graph.next(&root) {
+                    if let Some(next) = graph.next(root) {
                         scan_proc_chain(
                             graph,
                             Some(next),
@@ -556,12 +1131,26 @@ impl ProcAnalysis {
                 } else {
                     scan_proc_chain(
                         graph,
-                        Some(&root),
+                        Some(root),
                         &mut stmt_guard,
                         &mut expr_guard,
                         &mut info,
                     );
                 }
+            }
+            for id in graph.ids() {
+                if !stmt_guard.contains(&id)
+                    && !expr_guard.contains(&id)
+                    && graph.kind(&id) == "procedures_2_parameter"
+                    && let Some(ListTarget::Param(pkey)) =
+                        resolve_proc_list_target(graph, &id, &info)
+                {
+                    info.summary.escaped_params.insert(pkey);
+                }
+            }
+            if !info.summary.unsafe_effect && roots.len() == 1 {
+                info.summary.returns_fresh_temp_list =
+                    proc_only_returns_fresh_temp_list(graph, &roots[0]);
             }
             info.summary.normalize();
             raw.insert(proc_id.clone(), info);
@@ -580,17 +1169,21 @@ impl ProcAnalysis {
             for id in &scc {
                 let info = &raw[id];
                 let mut sum = info.summary.clone();
-                for callee in &info.calls {
-                    if scc_set.contains(callee.as_str()) {
-                        continue;
-                    }
-                    match summaries.get(callee) {
-                        Some(cs) => {
-                            sum.union_from(cs);
+                if info.calls.iter().any(|c| !raw.contains_key(c)) {
+                    sum = ProcSummary::full_effect();
+                } else {
+                    for site in &info.call_sites {
+                        if scc_set.contains(site.callee.as_str()) {
+                            continue;
                         }
-                        None => {
-                            sum = ProcSummary::full_effect();
-                            break;
+                        match summaries.get(&site.callee) {
+                            Some(cs) => {
+                                sum.union_call_site(site, cs, &summaries);
+                            }
+                            None => {
+                                sum = ProcSummary::full_effect();
+                                break;
+                            }
                         }
                     }
                 }
@@ -605,16 +1198,18 @@ impl ProcAnalysis {
                     let mut changed = false;
                     for id in &scc {
                         let mut updated = summaries[id].clone();
-                        for callee in &raw[id].calls {
-                            if scc_set.contains(callee.as_str())
-                                && let Some(cs) = summaries.get(callee)
+                        let mut local_changed = false;
+                        for site in &raw[id].call_sites {
+                            if scc_set.contains(site.callee.as_str())
+                                && let Some(cs) = summaries.get(&site.callee)
                             {
-                                changed |= updated.union_from(cs);
+                                local_changed |= updated.union_call_site(site, cs, &summaries);
                             }
                         }
-                        if changed {
+                        if local_changed {
                             updated.normalize();
                             summaries.insert(id.clone(), updated);
+                            changed = true;
                         }
                     }
                     if !changed {
@@ -638,6 +1233,142 @@ impl ProcAnalysis {
 struct RawProcInfo {
     summary: ProcSummary,
     calls: BTreeSet<String>,
+    call_sites: Vec<ProcCallSite>,
+    unique_param_id_by_name: HashMap<String, Option<String>>,
+}
+
+fn proc_only_returns_fresh_temp_list(graph: &Graph, root: &str) -> bool {
+    let mut stack_head = None;
+    for edge in graph.edges(root) {
+        if matches!(edge.slot(), Slot::Statement(_)) {
+            if stack_head.is_some() {
+                return false;
+            }
+            stack_head = Some(edge.child.clone());
+        }
+    }
+    let Some(first) = stack_head else {
+        return false;
+    };
+    let mut cur = Some(first);
+    let mut guard = HashSet::new();
+    let mut saw_ret = false;
+    while let Some(stmt) = cur {
+        if !guard.insert(stmt.clone()) || graph.block(&stmt).is_none() {
+            return false;
+        }
+        let kind = graph.kind(&stmt);
+        if kind == "procedures_2_return_value" {
+            let Some(val) = graph.input(&stmt, "VALUE") else {
+                return false;
+            };
+            if graph.kind(val) != "temporary_list" {
+                return false;
+            }
+            saw_ret = true;
+            cur = graph.next(&stmt).map(str::to_owned);
+            continue;
+        }
+        // 只在无分支早退且仅返回 temporary_list 时认定。
+        if graph
+            .edges(&stmt)
+            .iter()
+            .any(|e| matches!(e.slot(), Slot::Statement(_)))
+            || kind == "_return_statement"
+        {
+            return false;
+        }
+        cur = graph.next(&stmt).map(str::to_owned);
+    }
+    saw_ret
+}
+
+fn resolve_proc_list_target(graph: &Graph, id: &str, info: &RawProcInfo) -> Option<ListTarget> {
+    match graph.kind(id) {
+        "procedures_2_parameter" | "procedures_2_stable_parameter" => {
+            let mut pid = graph
+                .block(id)
+                .and_then(|b| b.get("mutation"))
+                .and_then(Value::as_str)
+                .and_then(|m| attr_value(m, "id"))
+                .map(str::to_owned)
+                .filter(|s| !s.is_empty());
+            if pid.is_none() && graph.kind(id) == "procedures_2_stable_parameter" {
+                pid = Some(id.to_owned());
+            }
+            if let Some(pid) = pid {
+                return info
+                    .summary
+                    .declared_param_ids
+                    .contains(&pid)
+                    .then(|| ListTarget::Param(format!("id:{pid}")));
+            }
+            let name = graph.field(id, "param_name");
+            info.unique_param_id_by_name
+                .get(name)
+                .and_then(|opt| opt.as_ref())
+                .map(|pid| ListTarget::Param(format!("id:{pid}")))
+        }
+        _ => list_target_of(graph, id),
+    }
+}
+
+fn record_proc_call_site(graph: &Graph, call_id: &str, target: &str, out: &mut RawProcInfo) {
+    out.calls.insert(target.to_owned());
+    let mut args = BTreeMap::new();
+    let mut seen_params: HashSet<String> = HashSet::new();
+    for edge in graph.edges(call_id) {
+        let Slot::Input(arg_slot) = edge.slot() else {
+            continue;
+        };
+        let arg_kind = if let Some(t) = resolve_proc_list_target(graph, &edge.child, out) {
+            if let ListTarget::Param(ref pkey) = t
+                && !seen_params.insert(pkey.clone())
+            {
+                out.summary.escaped_params.insert(pkey.clone());
+            }
+            CallArgKind::Target(t)
+        } else if graph.kind(&edge.child) == "temporary_list" {
+            CallArgKind::FreshTempList
+        } else if matches!(
+            graph.kind(&edge.child),
+            "procedures_2_callreturn" | "procedures_2_callnoreturn"
+        ) {
+            match call_target(graph, &edge.child) {
+                Some(inner) => CallArgKind::CallReturnsFreshTemp(inner.to_owned()),
+                None => CallArgKind::Dynamic,
+            }
+        } else {
+            CallArgKind::Dynamic
+        };
+        args.insert(arg_slot, arg_kind);
+    }
+    out.call_sites.push(ProcCallSite {
+        callee: target.to_owned(),
+        args,
+    });
+}
+
+fn check_proc_param_use(graph: &Graph, expr_id: &str, out: &mut RawProcInfo) {
+    if graph.kind(expr_id) != "procedures_2_parameter" {
+        return;
+    }
+    let Some(ListTarget::Param(pkey)) = resolve_proc_list_target(graph, expr_id, out) else {
+        return;
+    };
+    if is_direct_list_input(graph, expr_id) {
+        return;
+    }
+    if let Some((parent, _)) = graph.incoming(expr_id)
+        && matches!(
+            graph.kind(&parent),
+            "procedures_2_callreturn" | "procedures_2_callnoreturn"
+        )
+        && call_target(graph, &parent).is_some()
+    {
+        return;
+    }
+    out.summary.escaped_params.insert(pkey);
 }
 
 fn scan_proc_expr(
@@ -650,14 +1381,13 @@ fn scan_proc_expr(
         return;
     }
     let kind = graph.kind(expr_id);
+    check_proc_param_use(graph, expr_id, out);
     if matches!(
         kind,
         "procedures_2_callreturn" | "procedures_2_callnoreturn"
     ) {
         match call_target(graph, expr_id) {
-            Some(target) => {
-                out.calls.insert(target.to_owned());
-            }
+            Some(target) => record_proc_call_site(graph, expr_id, target, out),
             None => out.summary.unsafe_effect = true,
         }
     } else if !is_safe_sync_expr(kind) {
@@ -691,9 +1421,7 @@ fn scan_proc_chain(
             .any(|e| matches!(e.slot(), Slot::Statement(_)));
         if kind == "procedures_2_callnoreturn" {
             match call_target(graph, &stmt) {
-                Some(target) => {
-                    out.calls.insert(target.to_owned());
-                }
+                Some(target) => record_proc_call_site(graph, &stmt, target, out),
                 None => out.summary.unsafe_effect = true,
             }
             if has_stmt_slot {
@@ -755,15 +1483,15 @@ fn scan_proc_chain(
         }
 
         if let Some(input_name) = list_write_input(kind) {
-            match graph
+            let target = graph
                 .input(&stmt, input_name)
-                .and_then(|id| static_list_name(graph, id))
-            {
-                Some(name) => {
-                    out.summary.written_lists.insert(name.to_owned());
-                }
-                None => out.summary.dyn_list_write = true,
-            }
+                .and_then(|id| resolve_proc_list_target(graph, id, out));
+            let const_slot = (kind == "replace_list_item")
+                .then(|| list_item_const_slot(graph, &stmt))
+                .flatten();
+            out.summary
+                .list_writes
+                .record_target_slot(target, const_slot);
         }
 
         for edge in graph.edges(&stmt) {

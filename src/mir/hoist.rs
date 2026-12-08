@@ -19,55 +19,31 @@
 //! 提升为脚本变量；无法提升或遇到不确定积木时保守跳过。
 use super::cse::collect_used_names;
 use super::effects::{
-    ProcAnalysis, SCRIPT_VAR_READ_COST, VarRef, block_eval_cost, cse_profitable, is_control_stmt,
-    is_list_read_kind, is_pure_expr_kind, is_safe_sync_expr, is_safe_sync_stmt,
-    is_var_or_list_read_kind, is_yield_or_flow_stmt, list_write_input, node_expr_key,
-    parse_var_field, static_list_name, valid_list_read_node,
+    AliasCtx, ListTarget, ListWriteEffects, ProcAnalysis, SCRIPT_VAR_READ_COST, VarRef,
+    block_eval_cost, cse_profitable, is_control_stmt, is_direct_list_input, is_list_read_kind,
+    is_pure_expr_kind, is_safe_sync_expr, is_safe_sync_stmt, is_var_or_list_read_kind,
+    is_yield_or_flow_stmt, list_item_const_slot, list_target_of, list_write_input,
+    merge_callee_list_writes, node_expr_key, parse_var_field, record_list_write_stmt,
+    static_list_name, valid_list_read_node,
 };
 use super::sink::{
     body_head, collect_tell_body_field, has_mirror_block, is_loop, is_non_concurrent_hat,
     is_sinkable_var_name, is_user_variable,
 };
 use super::storage::{
-    Workspace, body_of, call_target, collect, collect_exclusive_procs, promotable_variables,
-    subtree, write_back,
+    ExclusiveProcMap, Workspace, body_of, call_target, collect, collect_exclusive_procs,
+    promotable_variables, subtree, write_back,
 };
 use super::{Graph, Slot};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
-fn is_direct_list_input(graph: &Graph, id: &str) -> bool {
-    let Some((parent, edge_idx)) = graph.incoming(id) else {
-        return false;
-    };
-    let Some(edge) = graph.edges(&parent).get(edge_idx) else {
-        return false;
-    };
-    let pkind = graph.kind(&parent);
-    match edge.slot() {
-        Slot::Input(ref slot) if slot == "list" => matches!(
-            pkind,
-            "list_length"
-                | "list_item"
-                | "list_index_of"
-                | "list_is_exist"
-                | "list_append"
-                | "list_insert_value"
-                | "replace_list_item"
-                | "delete_list_item"
-                | "list_copy"
-        ),
-        Slot::Input(ref slot) if slot == "target_list" => pkind == "list_copy",
-        _ => false,
-    }
-}
 
 struct CandidatesByRoot {
     vars_by_root: BTreeMap<(usize, String), Vec<String>>,
     lists_by_root: BTreeMap<(usize, String), Vec<String>>,
 }
 
-fn analyze_candidates(workspaces: &[Workspace]) -> CandidatesByRoot {
+fn analyze_candidates(workspaces: &[Workspace], exclusive: &ExclusiveProcMap) -> CandidatesByRoot {
     let has_mirror = has_mirror_block(workspaces);
 
     let mut valid_roots: BTreeSet<(usize, String)> = BTreeSet::new();
@@ -144,7 +120,14 @@ fn analyze_candidates(workspaces: &[Workspace]) -> CandidatesByRoot {
                 {
                     all_lists.insert(name.to_owned());
                     if is_proc {
-                        pinned_lists.insert(name.to_owned());
+                        if let Some(owner) = exclusive.proc_to_owner.get(&(index, root.clone())) {
+                            list_writers
+                                .entry(name.to_owned())
+                                .or_default()
+                                .insert(owner.clone());
+                        } else {
+                            pinned_lists.insert(name.to_owned());
+                        }
                     } else {
                         list_writers
                             .entry(name.to_owned())
@@ -252,8 +235,7 @@ struct RegionScan {
     unknown_script_written: bool,
     written_traverse_vars: BTreeSet<String>,
     any_traverse_written: bool,
-    written_lists: BTreeSet<String>,
-    any_dyn_list_written: bool,
+    list_writes: ListWriteEffects,
 }
 
 struct RegionScanner<'a> {
@@ -292,10 +274,13 @@ impl RegionScanner<'_> {
             .written_traverse_vars
             .extend(summary.written_traverse_vars.iter().cloned());
         self.scan.any_traverse_written |= summary.any_traverse_write;
-        self.scan
-            .written_lists
-            .extend(summary.written_lists.iter().cloned());
-        self.scan.any_dyn_list_written |= summary.dyn_list_write;
+        merge_callee_list_writes(
+            self.graph,
+            id,
+            summary,
+            self.procs,
+            &mut self.scan.list_writes,
+        );
         true
     }
 
@@ -403,18 +388,7 @@ impl RegionScanner<'_> {
             }
         }
 
-        if let Some(input_name) = list_write_input(kind) {
-            match self
-                .graph
-                .input(stmt, input_name)
-                .and_then(|id| static_list_name(self.graph, id))
-            {
-                Some(name) => {
-                    self.scan.written_lists.insert(name.to_owned());
-                }
-                None => self.scan.any_dyn_list_written = true,
-            }
-        }
+        record_list_write_stmt(self.graph, stmt, &mut self.scan.list_writes);
 
         for edge in self.graph.edges(stmt) {
             match edge.slot() {
@@ -472,6 +446,8 @@ struct InvariantCtx<'a> {
     cand_vars: &'a HashSet<&'a str>,
     cand_lists: &'a HashSet<&'a str>,
     promotable: &'a BTreeSet<String>,
+    alias: &'a AliasCtx,
+    proc_root: Option<&'a (usize, String)>,
 }
 
 fn analyze_expr_info(
@@ -529,16 +505,7 @@ fn analyze_expr_info(
         }
         "pure_list_get" | "list_get" => {
             is_cheap_leaf = true;
-            if !is_list_slot {
-                is_pure_inv = false;
-            } else if let Some(list_name) = static_list_name(graph, node) {
-                if !ctx.cand_lists.contains(list_name)
-                    || ctx.scan.any_dyn_list_written
-                    || ctx.scan.written_lists.contains(list_name)
-                {
-                    is_pure_inv = false;
-                }
-            } else {
+            if !is_list_slot || static_list_name(graph, node).is_none() {
                 is_pure_inv = false;
             }
         }
@@ -585,14 +552,31 @@ fn analyze_expr_info(
         "procedures_2_parameter" | "procedures_2_stable_parameter" => {
             is_cheap_leaf = true;
         }
-        k if is_list_read_kind(k)
-            && (!valid_list_read_node(graph, node)
-                || graph
-                    .input(node, "list")
-                    .and_then(|lid| static_list_name(graph, lid))
-                    .is_none()) =>
-        {
-            is_pure_inv = false;
+        k if is_list_read_kind(k) => {
+            let target = graph
+                .input(node, "list")
+                .and_then(|lid| list_target_of(graph, lid));
+            let eligible_target = match &target {
+                Some(ListTarget::Static(name)) => ctx.cand_lists.contains(name.as_str()),
+                Some(ListTarget::Param(param_key)) => {
+                    ctx.alias.is_fresh_param(ctx.proc_root, param_key)
+                }
+                _ => false,
+            };
+            let read_slot = (k == "list_item")
+                .then(|| list_item_const_slot(graph, node))
+                .flatten();
+            if !valid_list_read_node(graph, node)
+                || !eligible_target
+                || ctx.scan.list_writes.conflicts_with(
+                    ctx.proc_root,
+                    target.as_ref(),
+                    read_slot,
+                    ctx.alias,
+                )
+            {
+                is_pure_inv = false;
+            }
         }
         _ => {}
     }
@@ -967,8 +951,10 @@ fn apply_region_hoist(
 fn hoist_in_chain(
     workspaces: &mut [Workspace],
     index: usize,
+    root_key: &(usize, String),
     first: Option<&str>,
     procs: &ProcAnalysis,
+    alias: &AliasCtx,
     cand_vars: &[String],
     cand_lists: &[String],
     promotable: &mut BTreeSet<String>,
@@ -1003,6 +989,8 @@ fn hoist_in_chain(
                         cand_vars: &var_set,
                         cand_lists: &list_set,
                         promotable,
+                        alias,
+                        proc_root: Some(root_key),
                     };
                     let mut memo = HashMap::new();
                     let mut groups = HashMap::new();
@@ -1060,6 +1048,8 @@ fn hoist_in_chain(
                         cand_vars: &var_set,
                         cand_lists: &list_set,
                         promotable,
+                        alias,
+                        proc_root: Some(root_key),
                     };
                     let mut memo = HashMap::new();
                     let mut groups = HashMap::new();
@@ -1114,8 +1104,10 @@ fn hoist_in_chain(
                 hoist_in_chain(
                     workspaces,
                     index,
+                    root_key,
                     Some(&head),
                     procs,
+                    alias,
                     cand_vars,
                     cand_lists,
                     promotable,
@@ -1151,10 +1143,11 @@ pub fn hoist_warp_reads(report: &mut Value) -> usize {
 
     for _ in 0..MAX_HOIST_ROUNDS {
         let procs = ProcAnalysis::analyze(&workspaces);
-        let candidates = analyze_candidates(&workspaces);
+        let exclusive = collect_exclusive_procs(&workspaces);
+        let candidates = analyze_candidates(&workspaces, &exclusive);
+        let alias = AliasCtx::build(&workspaces, &exclusive, &procs);
         let mut promotable = promotable_variables(&initial, &workspaces);
         let has_mirror = has_mirror_block(&workspaces);
-        let exclusive = collect_exclusive_procs(&workspaces);
 
         let mut roots: BTreeMap<(usize, String), (usize, String)> = BTreeMap::new();
         for (index, workspace) in workspaces.iter().enumerate() {
@@ -1191,11 +1184,14 @@ pub fn hoist_warp_reads(report: &mut Value) -> usize {
                 .unwrap_or_default();
             let first = body_head(&workspaces[index].graph, &root);
             let mut guard = HashSet::new();
+            let root_key = (index, root);
             hoist_in_chain(
                 &mut workspaces,
                 index,
+                &root_key,
                 first.as_deref(),
                 &procs,
+                &alias,
                 &cand_vars,
                 &cand_lists,
                 &mut promotable,
