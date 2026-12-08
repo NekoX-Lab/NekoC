@@ -45,7 +45,7 @@ fn is_control_stmt(kind: &str) -> bool {
     )
 }
 
-fn is_safe_sync_stmt(kind: &str) -> bool {
+pub(super) fn is_safe_sync_stmt(kind: &str) -> bool {
     matches!(
         kind,
         "variables_set"
@@ -159,7 +159,7 @@ fn is_yield_or_flow_stmt(kind: &str) -> bool {
     )
 }
 
-fn is_safe_sync_expr(kind: &str) -> bool {
+pub(super) fn is_safe_sync_expr(kind: &str) -> bool {
     matches!(
         kind,
         "math_number"
