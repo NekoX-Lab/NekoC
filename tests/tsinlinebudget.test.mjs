@@ -11,7 +11,7 @@ const blocks = report => [report.workspaceData, ...report.procedures.map(p => p.
 
 test("tsinlinebudget preserves the measured baseline inputs and bounds 2–12 layers", () => {
   for (const before of baseline) assert.equal(Buffer.byteLength(chainSource(before.depth)), before.bytes);
-  const expected = [[2, 38, 1], [4, 178, 3], [6, 200, 4], [8, 292, 4], [10, 458, 7], [12, 498, 7]];
+  const expected = [[2, 33, 0], [4, 178, 3], [6, 195, 3], [8, 287, 3], [10, 453, 6], [12, 493, 6]];
   for (const [depth, count, procedures] of expected) {
     const source = chainSource(depth);
     const report = compile(source);

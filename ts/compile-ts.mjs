@@ -6022,7 +6022,8 @@ class WorkspaceCompiler {
           finally { bound.delete(localName); }
         }
         const localReads = analysis ? (analysis.readCounts.get(localName) ?? 0) : 2;
-        if (!bodyHasEval && (localReads <= 1 || !this.expressionIsExpensiveRead(declaration.initializer))) {
+        if ((!bodyHasEval || this.isImmutableInlineExpression(declaration.initializer))
+          && (localReads <= 1 || !this.expressionIsExpensiveRead(declaration.initializer))) {
           bound.set(localName, declaration.initializer);
           try { return local(index + 1, p); }
           finally { bound.delete(localName); }
@@ -6049,7 +6050,8 @@ class WorkspaceCompiler {
         bound.set(fn.params[index], expression);
         return argument(index + 1, parent);
       }
-      const noLaterEval = !bodyHasEval && argHasEval.slice(index + 1).every(v => !v);
+      const noLaterEval = (!bodyHasEval && argHasEval.slice(index + 1).every(v => !v))
+        || this.isImmutableInlineExpression(args[index]);
       const reads = analysis ? (analysis.readCounts.get(fn.params[index]) ?? 0) : analyzeParamReads(fn.body, fn.params[index]).reads;
       const canSkipFreeze = !argHasEval[index] && noLaterEval
         && !this.inlineArgumentCaptures(args[index], capturedNames)
@@ -6187,6 +6189,61 @@ class WorkspaceCompiler {
       this.expressionBindings.pop();
       this.inlineCallStack.pop();
     }
+  }
+
+  // 表达式仅依赖字面量、Math/枚举常量及不可变过程/范围参数时，后续参数求值或函数体副作用无法改变其值。
+  isImmutableInlineExpression(rawNode, depth = this.expressionBindings.length, inspecting = new Set(), seen = new Set()) {
+    if (!rawNode) return false;
+    const { node, depth: nextDepth } = this.resolveBindingWithDepth(rawNode, depth, new Set(seen));
+    const recur = (child, d = nextDepth) => this.isImmutableInlineExpression(child, d, inspecting, seen);
+    if (ts.isAsExpression(node) || ts.isNonNullExpression(node)
+      || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
+      return recur(node.expression);
+    }
+    if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
+      || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword,
+        ts.SyntaxKind.UndefinedKeyword].includes(node.kind)) {
+      return true;
+    }
+    if (ts.isIdentifier(node)) {
+      return Boolean(this.functionParams?.has(node.text) || this.lookupRangeBinding(node.text));
+    }
+    if (ts.isPropertyAccessExpression(node)) {
+      return ts.isIdentifier(node.expression)
+        && (node.expression.text === "Math" || this.enumValues.has(node.expression.text));
+    }
+    if (ts.isPrefixUnaryExpression(node)) {
+      if (this.isUpdateExpression(node)) return false;
+      if (node.operator === ts.SyntaxKind.PlusToken) {
+        const numeric = constantNumber(node.operand) !== null || this.expressionType?.(node.operand) === "number";
+        return numeric && recur(node.operand);
+      }
+      return [ts.SyntaxKind.MinusToken, ts.SyntaxKind.ExclamationToken, ts.SyntaxKind.TildeToken, ts.SyntaxKind.TypeOfKeyword]
+        .includes(node.operator) && recur(node.operand);
+    }
+    if (ts.isBinaryExpression(node)) {
+      const kind = node.operatorToken.kind;
+      if (assignmentOperatorSpec(kind) || kind === ts.SyntaxKind.CommaToken
+        || kind === ts.SyntaxKind.QuestionQuestionEqualsToken || bitwiseAssignments.has(kind)
+        || kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken
+        || kind === ts.SyntaxKind.QuestionQuestionToken) return false;
+      if (this.target.name === "kitten-n" && [ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken,
+        ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(kind)) {
+        return false;
+      }
+      return recur(node.left) && recur(node.right);
+    }
+    if (ts.isCallExpression(node)) {
+      if (this.helperCalls.get(node)) return false;
+      const called = calleeName(node.expression);
+      if (this.globalHelpers?.has(called) || this.functionProcedures.has(called) || nilIntrinsic(called)) return false;
+      if (isValueMethodCall(node) || this.inlineFunctions.has(called)) return false;
+      const pureOp = PURE_NATIVE_CALLS.has(called)
+        || (called === "Number" && node.arguments.length === 1 && (constantNumber(node.arguments[0]) !== null || this.expressionType?.(node.arguments[0]) === "number"))
+        || (called.startsWith("Math.") && PURE_MATH_METHODS.has(called.slice(5)));
+      return pureOp && node.arguments.every(arg => recur(arg));
+    }
+    return false;
   }
 
   lookupExpressionBinding(name) {
@@ -7726,6 +7783,18 @@ class WorkspaceCompiler {
     return false;
   }
 
+  hasInlineDefaultMatching(target, call, predicate) {
+    for (let i = 0; i < target.params.length; i++) {
+      const arg = call.arguments[i];
+      const stripped = arg && stripParens(arg);
+      const isUndef = !arg || (ts.isIdentifier(stripped) && stripped.text === "undefined"
+        && !this.globalVariables.has("undefined") && !this.lookupExpressionBinding("undefined")
+        && !this.functionParams?.has("undefined"));
+      if (isUndef && target.defaults?.[i] && predicate(target.defaults[i])) return true;
+    }
+    return false;
+  }
+
   expressionHasEvaluation(rawNode, { depth = this.expressionBindings.length, inspecting = new Set(), seen = new Set() } = {}) {
     if (!rawNode) return true;
     const { node, depth: nextDepth } = this.resolveBindingWithDepth(rawNode, depth, new Set(seen));
@@ -7803,7 +7872,7 @@ class WorkspaceCompiler {
     if (ts.isCallExpression(node)) {
       if (this.helperCalls.get(node)) return true;
       const called = calleeName(node.expression);
-      if (this.globalHelpers?.has(called) || this.functionProcedures.has(called) || nilIntrinsic(called)) return true;
+      if (this.globalHelpers?.has(called) || nilIntrinsic(called)) return true;
       if (isMemberCallName(called, "getVar")) return node.arguments.some(arg => recur(arg));
       const varHandle = selfVariableHandleCall(node);
       if (varHandle?.methodName === "get") return node.arguments.some(arg => recur(arg));
@@ -7814,21 +7883,17 @@ class WorkspaceCompiler {
       if (isValueMethodCall(node)) return true;
       const target = this.inlineFunctions.get(called);
       if (target) {
+        if (target.recursive || target.event || target.capturedEvents?.size || target.classGenerated) return true;
         if (inspecting.has(called)) return true;
         if (node.arguments.some(arg => recur(arg))) return true;
+        if (this.hasInlineDefaultMatching(target, node, d =>
+          this.expressionHasEvaluation(d, { depth: 0, inspecting, seen: new Set() }))) return true;
         inspecting.add(called);
         const bodyEval = this.expressionHasEvaluation(target.body, { depth: 0, inspecting, seen: new Set() });
         inspecting.delete(called);
-        if (bodyEval) return true;
-        const analysis = this.analyzeInlineExpressionBody(target);
-        if (analysis?.locals.some(l => (analysis.readCounts.get(l.name) ?? 0) > 1
-          && this.expressionIsExpensiveRead(l.initializer, { depth: 0 }))) return true;
-        if (node.arguments.some((arg, i) => this.expressionIsExpensiveRead(arg, { depth: nextDepth })
-          && (analysis ? (analysis.readCounts.get(target.params[i]) ?? 0) : analyzeParamReads(target.body, target.params[i]).reads) > 1)) {
-          return true;
-        }
-        return false;
+        return bodyEval;
       }
+      if (this.functionProcedures.has(called)) return true;
       const api = selfApiName(called);
       const isPureBuiltin = PURE_NATIVE_CALLS.has(called)
         || (called === "Number" && node.arguments.length === 1 && (constantNumber(node.arguments[0]) !== null || this.expressionType?.(node.arguments[0]) === "number"))
@@ -7882,12 +7947,15 @@ class WorkspaceCompiler {
       const called = calleeName(node.expression);
       const api = selfApiName(called);
       const listHandle = selfListHandleCall(node);
+      if (this.functionProcedures.has(called)) return true;
       if (EXPENSIVE_PURE_CALLS.has(called) || EXPENSIVE_PURE_CALLS.has(api)) return true;
       if (listHandle && ["item", "length", "indexOf", "contains"].includes(listHandle.methodName)) return true;
       const target = this.inlineFunctions.get(called);
       if (target) {
         if (inspecting.has(called)) return true;
         if (node.arguments.some(arg => recur(arg))) return true;
+        if (this.hasInlineDefaultMatching(target, node, d =>
+          this.expressionIsExpensiveRead(d, { depth: 0, inspecting, seen: new Set() }))) return true;
         inspecting.add(called);
         const bodyExpensive = this.expressionIsExpensiveRead(target.body, { depth: 0, inspecting, seen: new Set() });
         inspecting.delete(called);

@@ -1758,3 +1758,388 @@ mod constprop {
         assert_eq!(constprop::eliminate_dead_stores(&mut init_r), 0);
     }
 }
+
+mod sink {
+    use super::{block, input, num, statement};
+    use nekoc::mir::{Graph, sink, storage};
+    use nekoc::optimizer::optimize_report_for_kn;
+    use serde_json::{Value, json};
+
+    fn var(id: &str, parent: &str, kind: &str, name: &str) -> (String, Value) {
+        block(
+            id,
+            parent,
+            kind,
+            json!({"variable": name}),
+            kind == "variables_get",
+        )
+    }
+
+    fn add(id: &str, parent: &str) -> (String, Value) {
+        block(id, parent, "math_arithmetic", json!({"type": "add"}), true)
+    }
+
+    fn edges(pairs: &[(&str, &str, Value)]) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        for (parent, child, edge) in pairs {
+            map.entry(parent.to_string()).or_insert_with(|| json!({}))[*child] = edge.clone();
+        }
+        map
+    }
+
+    fn report(
+        hat_kind: &str,
+        chain: &[&str],
+        blocks: Vec<(String, Value)>,
+        mut edges: serde_json::Map<String, Value>,
+    ) -> Value {
+        let mut all: serde_json::Map<String, Value> =
+            [block("hat", "", hat_kind, json!({}), false)]
+                .into_iter()
+                .collect();
+        all.extend(blocks);
+        let mut previous = "hat".to_owned();
+        for id in chain {
+            edges.entry(previous.clone()).or_insert_with(|| json!({}))[*id] =
+                json!({"type": "next"});
+            previous = (*id).to_owned();
+        }
+        json!({
+            "workspaceData": {"blocks": all, "connections": edges},
+            "initialValues": {"g": 0},
+            "procedures": [],
+        })
+    }
+
+    fn collect_chain(graph: &Graph, first: Option<&str>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = first.map(str::to_owned);
+        while let Some(id) = cur {
+            out.push(id.clone());
+            cur = graph.next(&id).map(str::to_owned);
+        }
+        out
+    }
+
+    #[test]
+    fn sinks_multi_write_and_flushes_at_yield_call_and_end() {
+        // g = 1; wait(1); g = g + 2; callProc(); g = 3;
+        let r = report(
+            "on_running_group_activated",
+            &["s1", "w", "s2", "call", "s3"],
+            vec![
+                var("s1", "hat", "variables_set", "g"),
+                num("n1", "s1", "1"),
+                block("w", "s1", "wait", json!({}), false),
+                num("wt", "w", "1"),
+                var("s2", "w", "variables_set", "g"),
+                add("a", "s2"),
+                var("gg", "a", "variables_get", "g"),
+                num("n2", "a", "2"),
+                block("call", "s2", "procedures_2_callnoreturn", json!({}), false),
+                var("s3", "call", "variables_set", "g"),
+                num("n3", "s3", "3"),
+            ],
+            edges(&[
+                ("s1", "n1", input("value")),
+                ("w", "wt", input("time")),
+                ("s2", "a", input("value")),
+                ("a", "gg", input("A")),
+                ("a", "n2", input("B")),
+                ("s3", "n3", input("value")),
+            ]),
+        );
+
+        let optimized = optimize_report_for_kn(&r);
+        assert_eq!(optimized["optimization"]["sunk"], 1);
+        assert_eq!(optimized["optimization"]["scriptVariables"], 1);
+
+        let graph = Graph::lift(&optimized["workspaceData"]).unwrap();
+        let chain = collect_chain(&graph, graph.next("hat"));
+        // 声明 -> 初值加载(shadow=g) -> s1 -> flush -> w -> s2 -> flush -> call -> s3 -> flush
+        assert_eq!(graph.kind(&chain[0]), "script_variables");
+        assert_eq!(graph.kind(&chain[1]), "variables_set");
+        assert!(storage::is_descriptor(graph.field(&chain[1], "variable")));
+        assert_eq!(
+            graph.kind(graph.input(&chain[1], "value").unwrap()),
+            "variables_get"
+        );
+        assert_eq!(
+            graph.field(graph.input(&chain[1], "value").unwrap(), "variable"),
+            "g"
+        );
+
+        assert_eq!(chain[2], "s1");
+        assert!(storage::is_descriptor(graph.field("s1", "variable")));
+        // s1 之后、wait 之前插回 g = shadow
+        assert_eq!(graph.kind(&chain[3]), "variables_set");
+        assert_eq!(graph.field(&chain[3], "variable"), "g");
+        assert_eq!(
+            graph.kind(graph.input(&chain[3], "value").unwrap()),
+            "script_variables_value"
+        );
+        assert_eq!(chain[4], "w");
+
+        assert_eq!(chain[5], "s2");
+        assert_eq!(graph.kind("gg"), "script_variables_value");
+        // s2 之后、call 之前插回 g = shadow
+        assert_eq!(graph.kind(&chain[6]), "variables_set");
+        assert_eq!(graph.field(&chain[6], "variable"), "g");
+        assert_eq!(chain[7], "call");
+
+        assert_eq!(chain[8], "s3");
+        // 脚本末尾插回 g = shadow
+        assert_eq!(graph.kind(&chain[9]), "variables_set");
+        assert_eq!(graph.field(&chain[9], "variable"), "g");
+        assert_eq!(chain.len(), 10);
+    }
+
+    #[test]
+    fn flushes_non_warp_loop_end_and_skips_inside_warp_loop() {
+        // 非 warp 循环：循环体末尾插回，含 break/continue 时在跳转前也插回。
+        let mut non_warp = report(
+            "on_running_group_activated",
+            &["loop"],
+            vec![
+                block("loop", "hat", "repeat_n_times", json!({}), false),
+                num("times", "loop", "5"),
+                var("inc", "loop", "change_variables", "g"),
+                num("one", "inc", "1"),
+                block("ifb", "inc", "controls_if", json!({}), false),
+                block("c1", "ifb", "logic_boolean", json!({"BOOL": "true"}), true),
+                block("brk", "ifb", "break", json!({}), false),
+                block("cont", "ifb", "_continue_statement", json!({}), false),
+            ],
+            edges(&[
+                ("loop", "times", input("times")),
+                ("loop", "inc", statement("DO")),
+                ("inc", "one", input("value")),
+                ("inc", "ifb", json!({"type": "next"})),
+                ("ifb", "c1", input("IF0")),
+                ("ifb", "brk", statement("DO0")),
+                ("ifb", "cont", json!({"type": "next"})),
+            ]),
+        );
+        assert_eq!(sink::sink_globals(&mut non_warp), 1);
+        let g = Graph::lift(&non_warp["workspaceData"]).unwrap();
+        let top = collect_chain(&g, g.next("hat"));
+        // 非 warp 循环体内已插回，循环后不再重复插回。
+        assert_eq!(top.last().map(String::as_str), Some("loop"));
+        let do_chain = collect_chain(&g, g.statement("loop", "DO"));
+        assert_eq!(do_chain[0], "inc");
+        assert_eq!(do_chain[1], "ifb");
+        // continue 前插回
+        assert_eq!(g.kind(&do_chain[2]), "variables_set");
+        assert_eq!(g.field(&do_chain[2], "variable"), "g");
+        assert_eq!(do_chain[3], "cont");
+        // continue 之后执行不到，不再重复插回循环体末尾的写回。
+        assert_eq!(do_chain.len(), 4);
+        // break 前插回
+        let if_do = collect_chain(&g, g.statement("ifb", "DO0"));
+        assert_eq!(g.kind(&if_do[0]), "variables_set");
+        assert_eq!(g.field(&if_do[0], "variable"), "g");
+        assert_eq!(if_do[1], "brk");
+
+        // warp 嵌套循环：内部循环体与内层循环后均不插回，仅在外层 warp 循环结束后插回一次。
+        let mut warped = report(
+            "on_running_group_activated",
+            &["w"],
+            vec![
+                block("w", "hat", "warp", json!({}), false),
+                block("outer", "w", "repeat_n_times", json!({}), false),
+                num("t1", "outer", "4"),
+                block("inner", "outer", "repeat_n_times", json!({}), false),
+                num("t2", "inner", "3"),
+                var("inc", "inner", "change_variables", "g"),
+                num("one", "inc", "1"),
+            ],
+            edges(&[
+                ("w", "outer", statement("DO")),
+                ("outer", "t1", input("times")),
+                ("outer", "inner", statement("DO")),
+                ("inner", "t2", input("times")),
+                ("inner", "inc", statement("DO")),
+                ("inc", "one", input("value")),
+            ]),
+        );
+        assert_eq!(sink::sink_globals(&mut warped), 1);
+        let gw = Graph::lift(&warped["workspaceData"]).unwrap();
+        let inner_do = collect_chain(&gw, gw.statement("inner", "DO"));
+        assert_eq!(inner_do, vec!["inc"]);
+        let outer_do = collect_chain(&gw, gw.statement("outer", "DO"));
+        assert_eq!(outer_do, vec!["inner"]);
+        let w_do = collect_chain(&gw, gw.statement("w", "DO"));
+        assert_eq!(w_do[0], "outer");
+        assert_eq!(gw.kind(&w_do[1]), "variables_set");
+        assert_eq!(gw.field(&w_do[1], "variable"), "g");
+        assert_eq!(w_do.len(), 2);
+    }
+
+    #[test]
+    fn skips_all_safety_and_profitability_counterexamples() {
+        let two_writes_for = |hat_kind: &str, name: &str| {
+            report(
+                hat_kind,
+                &["s1", "s2"],
+                vec![
+                    var("s1", "hat", "variables_set", name),
+                    num("n1", "s1", "1"),
+                    var("s2", "s1", "variables_set", name),
+                    num("n2", "s2", "2"),
+                ],
+                edges(&[("s1", "n1", input("value")), ("s2", "n2", input("value"))]),
+            )
+        };
+
+        // 1. 编译器临时变量与 __ 库变量不处理。
+        assert_eq!(
+            sink::sink_globals(&mut two_writes_for(
+                "on_running_group_activated",
+                "__nekoc_ts_1_x"
+            )),
+            0
+        );
+        assert_eq!(
+            sink::sink_globals(&mut two_writes_for(
+                "on_running_group_activated",
+                "__lib_state"
+            )),
+            0
+        );
+
+        // 2. 过程定义引用不处理。
+        let mut with_proc = two_writes_for("on_running_group_activated", "g");
+        with_proc["procedures"] = json!([{
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "is_output": false},
+                    "ps": {"id": "ps", "type": "variables_set", "parent_id": "def", "fields": {"variable": "g"}, "is_output": false},
+                    "pn": {"id": "pn", "type": "math_number", "parent_id": "ps", "fields": {"NUM": "9"}, "is_output": true}
+                },
+                "connections": {"def": {"ps": statement("STACK")}, "ps": {"pn": input("value")}}
+            }
+        }]);
+        assert_eq!(sink::sink_globals(&mut with_proc), 0);
+
+        // 3. 其他事件脚本 / 角色引用不处理。
+        let mut with_sprite = two_writes_for("on_running_group_activated", "g");
+        with_sprite["resources"] = json!({
+            "sprites": [{
+                "workspaceData": {
+                    "blocks": {
+                        "h2": {"id": "h2", "type": "on_running_group_activated", "parent_id": "", "is_output": false},
+                        "rg": {"id": "rg", "type": "variables_get", "parent_id": "h2", "fields": {"variable": "g"}, "is_output": true},
+                        "log": {"id": "log", "type": "console_log", "parent_id": "h2", "is_output": false}
+                    },
+                    "connections": {"h2": {"log": {"type": "next"}}, "log": {"rg": input("console_log")}}
+                }
+            }]
+        });
+        assert_eq!(sink::sink_globals(&mut with_sprite), 0);
+
+        // 4. show_hide_variables 显示积木与 when 监视帽子不处理。
+        let mut with_show = report(
+            "on_running_group_activated",
+            &["s1", "s2", "show"],
+            vec![
+                var("s1", "hat", "variables_set", "g"),
+                num("n1", "s1", "1"),
+                var("s2", "s1", "variables_set", "g"),
+                num("n2", "s2", "2"),
+                block(
+                    "show",
+                    "s2",
+                    "show_hide_variables",
+                    json!({"variable": "g", "show_hide": "show"}),
+                    false,
+                ),
+            ],
+            edges(&[("s1", "n1", input("value")), ("s2", "n2", input("value"))]),
+        );
+        assert_eq!(sink::sink_globals(&mut with_show), 0);
+
+        // 5. 可能并发的帽子（on_keydown / self_listen / when / sprite_on_tap / on_bump_actor / start_as_clone）不处理。
+        for hat in [
+            "on_keydown",
+            "self_listen",
+            "when",
+            "sprite_on_tap",
+            "on_bump_actor",
+            "start_as_clone",
+        ] {
+            assert_eq!(
+                sink::sink_globals(&mut two_writes_for(hat, "g")),
+                0,
+                "concurrent hat {hat} must be skipped"
+            );
+        }
+
+        // 6. 含克隆（mirror）的工程里，角色自己的开始帽子不处理。
+        let mut cloned_sprite = json!({
+            "workspaceData": {
+                "blocks": {
+                    "h0": {"id": "h0", "type": "on_running_group_activated", "parent_id": "", "is_output": false},
+                    "m": {"id": "m", "type": "mirror", "parent_id": "h0", "fields": {"sprite": "s"}, "is_output": false}
+                },
+                "connections": {"h0": {"m": {"type": "next"}}}
+            },
+            "resources": {
+                "sprites": [{
+                    "workspaceData": two_writes_for("on_running_group_activated", "g")["workspaceData"].clone()
+                }]
+            },
+            "initialValues": {"g": 0},
+            "procedures": []
+        });
+        assert_eq!(sink::sink_globals(&mut cloned_sprite), 0);
+
+        // 7. tell / sync_tell 语句槽内访问的变量不处理。
+        let mut with_tell = report(
+            "on_running_group_activated",
+            &["s1", "t"],
+            vec![
+                var("s1", "hat", "variables_set", "g"),
+                num("n1", "s1", "1"),
+                block("t", "s1", "tell", json!({"sprite": "other"}), false),
+                var("s2", "t", "variables_set", "g"),
+                num("n2", "s2", "2"),
+            ],
+            edges(&[
+                ("s1", "n1", input("value")),
+                ("t", "s2", statement("DO")),
+                ("s2", "n2", input("value")),
+            ]),
+        );
+        assert_eq!(sink::sink_globals(&mut with_tell), 0);
+
+        // 8. 未知语句槽或循环条件含过程调用的控制流不处理。
+        let mut call_in_while = report(
+            "on_running_group_activated",
+            &["s1", "wh"],
+            vec![
+                var("s1", "hat", "variables_set", "g"),
+                num("n1", "s1", "1"),
+                block("wh", "s1", "controls_while", json!({}), false),
+                block("cr", "wh", "procedures_2_callreturn", json!({}), true),
+                var("s2", "wh", "variables_set", "g"),
+                num("n2", "s2", "2"),
+            ],
+            edges(&[
+                ("s1", "n1", input("value")),
+                ("wh", "cr", input("BOOL")),
+                ("wh", "s2", statement("DO")),
+                ("s2", "n2", input("value")),
+            ]),
+        );
+        assert_eq!(sink::sink_globals(&mut call_in_while), 0);
+
+        // 9. 只读（writes=0）或单次循环外写入且读<=1 不下沉。
+        let mut single_write = report(
+            "on_running_group_activated",
+            &["s1"],
+            vec![var("s1", "hat", "variables_set", "g"), num("n1", "s1", "1")],
+            edges(&[("s1", "n1", input("value"))]),
+        );
+        assert_eq!(sink::sink_globals(&mut single_write), 0);
+    }
+}
