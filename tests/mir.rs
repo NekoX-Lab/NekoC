@@ -2302,7 +2302,7 @@ mod cse {
                 all_edges.push((p, c, e));
             }
             let mut map = edges(&all_edges);
-            for (p, c, e) in e1.into_iter().chain(e2.into_iter()) {
+            for (p, c, e) in e1.into_iter().chain(e2) {
                 map.entry(p).or_insert_with(|| json!({}))[c] = e;
             }
             report(&["s1", "mid", "s2"], blocks, map)
