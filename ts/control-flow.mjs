@@ -235,7 +235,7 @@ export function forStatement(c, statement, parent) {
   if (spec) {
     const { hasConcurrentScripts } = analyzeProgramConcurrency(c);
     const useTraverse = !c.inSprite && !c.currentFunction?.event
-      && (!c.currentFunction || (Boolean(c.currentFunction.scriptLocals) && !hasConcurrentScripts));
+      && (!c.currentFunction || (Boolean(c.currentFunction.scriptLocals) && !c.currentFunction.recursive && !hasConcurrentScripts));
     // Preserve zero-iteration behavior without relying on traverse direction (also guards NaN).
     const check = c.addBlock({ type: "controls_if", parent_id: parent });
     const condition = c.addBlock({ type: "logic_compare", parent_id: check,
@@ -1125,7 +1125,7 @@ export function forOf(c, statement, parent, listName, source) {
   // - 可能并发或递归执行时改用 repeat_n_times（官方 runtime_data.arbitrary_data 按积木 id 全局共享，
   //   而 repeat_n_times 的次数与脚本变量/调用帧按执行实例隔离）。
   const useTraverse = !c.inSprite && !c.currentFunction?.event
-    && (!c.currentFunction || (Boolean(c.currentFunction.scriptLocals) && !hasConcurrentScripts));
+    && (!c.currentFunction || (Boolean(c.currentFunction.scriptLocals) && !c.currentFunction.recursive && !hasConcurrentScripts));
   // 只有局部数组（会被提升为脚本变量）或过程参数才直接读源标识符；
   // 全局数组仍复制到 __for_of_N_source，让中端把迭代源提升成脚本变量（读比全局便宜约 4 倍）。
   const directSource = listName === null && sourceIdent !== null

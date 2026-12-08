@@ -42,11 +42,18 @@ onStart(() => { r = outer(7); });`);
   for (const name of a) assert.ok(!b.has(name), name);
 });
 
-test("递归函数仍然用列表帧", () => {
-  const report = compile(`let r = 0;
+test("递归函数在无跨调用存活局部时不再用列表帧；触发保守回退时仍然用列表帧", () => {
+  const noFrame = compile(`let r = 0;
 function fib(n: number): number { const m = n - 1; if (n < 2) { return n; } return fib(m) + fib(n - 2); }
 onStart(() => { r = fib(10); });`);
-  assert.ok(report.procedures.some(p => p.name.startsWith("fib") && p.params.some(q => q.name === "__nekocFrame")));
+  assert.ok(!noFrame.procedures.some(p => p.name.startsWith("fib") && p.params.some(q => q.name === "__nekocFrame")));
+
+  const vars = Array.from({ length: 12 }, (_, i) => `const v${i} = n + ${i};`).join(" ");
+  const sum = Array.from({ length: 12 }, (_, i) => `v${i}`).join(" + ");
+  const fallback = compile(`let r = 0;
+function heavy(n: number): number { ${vars} if (n <= 0) { return 0; } const c = heavy(n - 1); return c + ${sum}; }
+onStart(() => { r = heavy(3); });`);
+  assert.ok(fallback.procedures.some(p => p.name.startsWith("heavy") && p.params.some(q => q.name === "__nekocFrame")));
 });
 
 test("经回调递归的函数也算递归，仍然用列表帧", () => {
