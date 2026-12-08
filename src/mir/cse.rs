@@ -144,9 +144,22 @@ fn pure_expression_inner(
     true
 }
 
-fn pure_expression(graph: &Graph, root: &str) -> bool {
+fn stmt_input_is_list_slot(stmt_kind: &str, input_name: &str) -> bool {
+    (input_name == "list"
+        && matches!(
+            stmt_kind,
+            "list_append"
+                | "list_insert_value"
+                | "replace_list_item"
+                | "delete_list_item"
+                | "list_copy"
+        ))
+        || (input_name == "target_list" && stmt_kind == "list_copy")
+}
+
+fn pure_expression_in_slot(graph: &Graph, root: &str, is_list_slot: bool) -> bool {
     let mut visited = HashSet::new();
-    pure_expression_inner(graph, root, false, &mut visited)
+    pure_expression_inner(graph, root, is_list_slot, &mut visited)
 }
 
 fn proc_allows_cse_crossing(graph: &Graph, call_id: &str, procs: &ProcAnalysis) -> bool {
@@ -719,15 +732,20 @@ fn process_statement(graph: &mut Graph, stmt: &str, procs: &ProcAnalysis, state:
     if !single_evaluation_statement(graph, stmt) || graph.incoming(stmt).is_none() {
         return;
     }
-    let inputs: Vec<String> = graph
+    let stmt_kind = graph.kind(stmt).to_owned();
+    let inputs: Vec<(String, String)> = graph
         .edges(stmt)
         .iter()
         .filter_map(|e| match e.slot() {
-            Slot::Input(_) => Some(e.child.clone()),
+            Slot::Input(name) => Some((name, e.child.clone())),
             _ => None,
         })
         .collect();
-    if inputs.is_empty() || !inputs.iter().all(|id| pure_expression(graph, id)) {
+    if inputs.is_empty()
+        || !inputs.iter().all(|(name, id)| {
+            pure_expression_in_slot(graph, id, stmt_input_is_list_slot(&stmt_kind, name))
+        })
+    {
         return;
     }
 
@@ -742,18 +760,25 @@ fn process_statement(graph: &mut Graph, stmt: &str, procs: &ProcAnalysis, state:
             promotable: state.promotable,
             created_temps: state.created_temps,
         };
-        let mut current_inputs: Vec<String> = graph
+        let mut current_inputs: Vec<(String, String)> = graph
             .edges(stmt)
             .iter()
             .filter_map(|e| match e.slot() {
-                Slot::Input(_) => Some(e.child.clone()),
+                Slot::Input(name) => Some((name, e.child.clone())),
                 _ => None,
             })
             .collect();
         // 固定按输入名顺序遍历，保证选出的首节点和计数顺序稳定。
-        current_inputs.sort();
-        for input_id in current_inputs {
-            collect_candidates(graph, &input_id, false, &ctx, &mut order, &mut groups);
+        current_inputs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (input_name, input_id) in current_inputs {
+            collect_candidates(
+                graph,
+                &input_id,
+                stmt_input_is_list_slot(&stmt_kind, &input_name),
+                &ctx,
+                &mut order,
+                &mut groups,
+            );
         }
 
         let Some(chosen) = groups
@@ -1092,11 +1117,11 @@ fn scan_r_stmt(
             .collect();
         input_edges.sort_by(|a, b| a.0.cmp(&b.0));
         let part = outer_part.cloned().unwrap_or(PartTag::TopLevel);
-        for (_, input_id) in input_edges {
+        for (input_name, input_id) in input_edges {
             scan_expr_hits(
                 graph,
                 &input_id,
-                false,
+                stmt_input_is_list_slot(kind, &input_name),
                 promotable,
                 created_temps,
                 guaranteed,

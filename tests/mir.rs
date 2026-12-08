@@ -4338,20 +4338,17 @@ mod hoist {
 
         let optimized = optimize_report_for_kn(&r);
         assert_eq!(optimized["optimization"]["sunk"], 0);
-        assert_eq!(optimized["optimization"]["hoisted"], 2);
-        assert_eq!(optimized["optimization"]["scriptVariables"], 2);
+        // 复合纯表达式 g + list_length(xs) 整棵外提到循环前，只产生 1 个脚本变量。
+        assert_eq!(optimized["optimization"]["hoisted"], 1);
+        assert_eq!(optimized["optimization"]["scriptVariables"], 1);
 
         let g = Graph::lift(&optimized["workspaceData"]).unwrap();
         let top = collect_chain(&g, g.next("hat"));
-        assert_eq!(top.len(), 7);
+        assert_eq!(top.len(), 6);
         assert_eq!(g.kind(&top[0]), "script_variables");
         assert_eq!(
             g.field(g.input(&top[0], "PARAMS0").unwrap(), "TEXT"),
             "__nekoc_ts_hoist_0"
-        );
-        assert_eq!(
-            g.field(g.input(&top[0], "PARAMS1").unwrap(), "TEXT"),
-            "__nekoc_ts_hoist_1"
         );
         assert_eq!(top[1], "set_g");
         assert_eq!(top[2], "init_push");
@@ -4360,27 +4357,27 @@ mod hoist {
             g.field(&top[3], "variable"),
             storage::descriptor("__nekoc_ts_hoist_0")
         );
-        assert_eq!(g.field(g.input(&top[3], "value").unwrap(), "variable"), "g");
-        assert_eq!(g.kind(&top[4]), "variables_set");
-        assert_eq!(
-            g.field(&top[4], "variable"),
-            storage::descriptor("__nekoc_ts_hoist_1")
-        );
-        let len_rhs = g.input(&top[4], "value").unwrap();
-        assert_eq!(g.kind(len_rhs), "list_length");
-        assert_eq!(g.field(g.input(len_rhs, "list").unwrap(), "list"), "xs");
-        assert_eq!(top[5], "outer");
-        assert_eq!(top[6], "set_g_after");
+        let hoist_rhs = g.input(&top[3], "value").unwrap();
+        assert_eq!(g.kind(hoist_rhs), "math_arithmetic");
+        assert_eq!(g.field(hoist_rhs, "type"), "add");
+        let hoist_a = g.input(hoist_rhs, "A").unwrap();
+        assert_eq!(g.kind(hoist_a), "variables_get");
+        assert_eq!(g.field(hoist_a, "variable"), "g");
+        let hoist_b = g.input(hoist_rhs, "B").unwrap();
+        assert_eq!(g.kind(hoist_b), "list_length");
+        assert_eq!(g.field(g.input(hoist_b, "list").unwrap(), "list"), "xs");
+        assert_eq!(top[4], "outer");
+        assert_eq!(top[5], "set_g_after");
 
         assert_eq!(collect_chain(&g, g.statement("outer", "DO")), vec!["inner"]);
         assert_eq!(
             collect_chain(&g, g.statement("inner", "DO")),
             vec!["inc", "call_ro"]
         );
-        assert_eq!(g.kind("get_g"), "script_variables_value");
-        assert_eq!(g.field("get_g", "TEXT"), "__nekoc_ts_hoist_0");
-        assert_eq!(g.kind("len_xs"), "script_variables_value");
-        assert_eq!(g.field("len_xs", "TEXT"), "__nekoc_ts_hoist_1");
+        assert_eq!(g.kind("sum"), "script_variables_value");
+        assert_eq!(g.field("sum", "TEXT"), "__nekoc_ts_hoist_0");
+        assert!(g.block("get_g").is_none());
+        assert!(g.block("len_xs").is_none());
         assert!(g.block("lr").is_none());
 
         // 2. 外层循环写 g 而内层循环不写时，外提到内层循环之前（外层循环体内）。
@@ -5247,6 +5244,30 @@ mod hoist {
                 ("idx_br", "one_br", input("B")),
             ]),
         );
+        // 必达路径上的 IF0 条件 c 可外提（1 处），但 DO0 分支里的 list_item(xs, x + 1) + 2 不外提；
+        // 当 c 在其他脚本有写而不可外提时，整体外提 0 处。
+        let mut branch_must_cond = branch_vs_must.clone();
+        assert_eq!(hoist::hoist_warp_reads(&mut branch_must_cond), 1);
+        let gmc = Graph::lift(&branch_must_cond["workspaceData"]).unwrap();
+        assert_eq!(gmc.field("cond", "variable"), "__nekoc_ts_hoist_0");
+        assert_eq!(gmc.kind("add_br"), "math_arithmetic");
+        assert_eq!(gmc.kind("it_br"), "list_item");
+
+        branch_vs_must["resources"] = json!({
+            "sprites": [{
+                "workspaceData": {
+                    "blocks": {
+                        "h2": {"id": "h2", "type": "on_keydown", "parent_id": "", "is_output": false},
+                        "sc": {"id": "sc", "type": "variables_set", "parent_id": "h2", "fields": {"variable": "c"}, "is_output": false},
+                        "cn": {"id": "cn", "type": "math_number", "parent_id": "sc", "fields": {"NUM": "1"}, "is_output": true}
+                    },
+                    "connections": {
+                        "h2": {"sc": {"type": "next"}},
+                        "sc": {"cn": input("value")}
+                    }
+                }
+            }]
+        });
         assert_eq!(hoist::hoist_warp_reads(&mut branch_vs_must), 0);
 
         let mut must_list_item = report(
