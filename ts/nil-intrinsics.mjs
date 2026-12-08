@@ -52,7 +52,7 @@ export function compileNilIntrinsic(c, { op, domain }, call, parentId) {
     case "Null": case "Undef":
       return sentinel(c, domain, op, parentId);
     case "Is":
-      if (simple(a)) return isNil(c, domain, a, parentId);
+      if (c.isCheapPureExpression ? c.isCheapPureExpression(a) : simple(a)) return isNil(c, domain, a, parentId);
       return evaluatedValue(c, a, parentId, (value, ret) => isNil(c, domain, value, ret));
     case "Truthy": {
       if (domain === "R") {
@@ -83,20 +83,23 @@ export function compileNilIntrinsic(c, { op, domain }, call, parentId) {
         ret => c.compileExpression(value, ret)));
     case "If":
       return lazyChoice(c, a, b, d, parentId);
-    case "LooseEq":
+    case "LooseEq": {
+      const build = (left, right, p) => logic(c, "or",
+        id => logic(c, "and", x => isNil(c, domain, left, x), x => isNil(c, domain, right, x), id),
+        id => {
+          if (domain === "N" && c.target.name === "kitten-n") return equalityValue(c, left, right, id);
+          const eq = c.addBlock({ type: "logic_compare", parent_id: id, fields: { OP: "EQ" }, is_output: true });
+          c.connectInput(eq, c.compileExpression(left, eq), "A", "value");
+          c.connectInput(eq, c.compileExpression(right, eq), "B", "value");
+          return eq;
+        }, p);
+      if (c.isCheapPureExpression?.(a) && c.isCheapPureExpression?.(b)) return build(a, b, parentId);
       return evaluatedChoice(c, [a, b], parentId, ([left, right], definition) => {
         const ret = c.addReturnValueBlock(definition);
-        c.connectInput(ret, logic(c, "or",
-          id => logic(c, "and", x => isNil(c, domain, left, x), x => isNil(c, domain, right, x), id),
-          id => {
-            if (domain === "N" && c.target.name === "kitten-n") return equalityValue(c, left, right, id);
-            const eq = c.addBlock({ type: "logic_compare", parent_id: id, fields: { OP: "EQ" }, is_output: true });
-            c.connectInput(eq, c.compileExpression(left, eq), "A", "value");
-            c.connectInput(eq, c.compileExpression(right, eq), "B", "value");
-            return eq;
-          }, ret), "VALUE", "value");
+        c.connectInput(ret, build(left, right, ret), "VALUE", "value");
         return ret;
       });
+    }
     default:
       return c.unsupported(call, "Unknown null/undefined helper");
   }

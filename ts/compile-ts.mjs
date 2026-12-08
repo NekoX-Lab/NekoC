@@ -310,6 +310,25 @@ const BOOLEAN_OUTPUT_TYPES = new Set(`
   microbit_logo_is_pressed microbit_is_gesture microbit_led_is_plot wand_button_is_pressed
 `.trim().split(/\s+/));
 
+const PURE_NATIVE_CALLS = new Set([
+  "add", "sub", "mul", "div", "mod", "pow",
+  "floor", "ceil", "round", "abs", "sqrt", "mathFunc", "trig", "numberProperty",
+  "eq", "neq", "gt", "gte", "lt", "lte", "and", "or", "not", "bool",
+  "join", "toString", "toNumber", "toBoolean", "length", "selectText", "splitText", "contains",
+  "divisibleBy", "String",
+]);
+const PURE_MATH_METHODS = new Set([
+  "floor", "ceil", "round", "abs", "sqrt", "exp", "log", "log10",
+  "sin", "cos", "tan", "asin", "acos", "atan", "pow",
+]);
+const PURE_READ_ONLY_APIS = new Set([
+  "getVar", "scriptVar", "param", "rangeValue", "getList",
+  "listItem", "listLength", "listIndexOf", "listContains",
+]);
+const EXPENSIVE_PURE_CALLS = new Set([
+  "listItem", "listLength", "listIndexOf", "listContains",
+]);
+
 class WorkspaceCompiler {
   constructor(source, sourceFile, host, target) {
     this.target = target;
@@ -2400,6 +2419,11 @@ class WorkspaceCompiler {
       return compile(args, parent);
     };
     if (!inputs.length) return finish([], parentId);
+    const runtimeDefaults = args.filter((arg, i) => arg !== call.arguments[i] && !isConstantDefault(arg));
+    if (inputs.every(arg => !this.expressionHasEvaluation(arg))
+      && runtimeDefaults.every(arg => !this.expressionHasEvaluation(arg))) {
+      return finish(inputs, parentId);
+    }
     if (!asExpression) return evaluatedStatement(this, inputs, parentId, finish);
     return evaluatedChoice(this, inputs, parentId, (values, definition) => {
       const ret = this.addReturnValueBlock(definition);
@@ -5927,37 +5951,24 @@ class WorkspaceCompiler {
 
   compileInlineExpressionArguments(call, parentId, name, args) {
     const fn = this.inlineFunctions.get(name);
-    const inspecting = new Set();
-    const hasEvaluation = node => {
-      if (ts.isCallExpression(node)) {
-        const called = calleeName(node.expression);
-        const target = this.inlineFunctions.get(called);
-        if (target) {
-          if (inspecting.has(called)) return true;
-          inspecting.add(called);
-          const effect = hasEvaluation(target.body);
-          inspecting.delete(called);
-          if (effect) return true;
-        } else if (called === "Math.random" || (!called.startsWith("Math.") && !["add", "sub", "mul", "div", "mod", "floor", "ceil", "round", "abs", "sqrt", "mathFunc", "Number", "String", "Boolean"].includes(called))) return true;
-      }
-      if (this.isUpdateExpression(node)
-        || (ts.isBinaryExpression(node) && assignmentOperatorSpec(node.operatorToken.kind))) return true;
-      let found = false;
-      ts.forEachChild(node, child => { found ||= hasEvaluation(child); });
-      return found;
-    };
-    // 实参含列表读取（list_item 约 4.1 µs / list_length 约 2.5 µs）且形参在函数体里被读多次时，
-    // 直接 AST 代入会把列表读取复制多次；先用 evaluatedValue 冻结一次实参更省时间。
-    const hasBodyLocals = ts.isBlock(fn.body)
-      && Array.from(fn.body.statements).some(s => ts.isVariableStatement(s));
+    const analysis = this.analyzeInlineExpressionBody(fn);
+    const bodyHasEval = this.expressionHasEvaluation(fn.body, { depth: 0 });
+    const capturedNames = new Set(fn.params.slice(call.arguments.length));
+    for (const local of analysis?.locals ?? []) capturedNames.add(local.name);
+    const hasCapture = args.some(arg =>
+      !ts.isArrowFunction(stripParens(arg)) && !ts.isFunctionExpression(stripParens(arg))
+      && this.inlineArgumentCaptures(arg, capturedNames));
+    const expensiveLocalMultiUse = Boolean(analysis?.locals.some(local =>
+      (analysis.readCounts.get(local.name) ?? 0) > 1
+      && this.expressionIsExpensiveRead(local.initializer, { depth: 0 })));
     const expensiveMultiUse = args.some((arg, i) => {
-      if (!hasExpensiveListRead(arg)) return false;
-      const stats = analyzeParamReads(fn.body, fn.params[i]);
-      return stats.reads > 1 || (hasBodyLocals && stats.reads >= 1);
+      if (!this.expressionIsExpensiveRead(arg)) return false;
+      const reads = analysis ? (analysis.readCounts.get(fn.params[i]) ?? 0) : analyzeParamReads(fn.body, fn.params[i]).reads;
+      return reads > 1;
     });
-    if (args.some((arg, i) => hasEvaluation(arg) || arg !== call.arguments[i] && !isConstantDefault(arg))
-      || hasEvaluation(fn.body) || expensiveMultiUse) {
-      return this.compileEvaluatedInlineExpression(call, parentId, name, args);
+    if (args.some((arg, i) => this.expressionHasEvaluation(arg) || (arg !== call.arguments[i] && !isConstantDefault(arg)))
+      || bodyHasEval || hasCapture || expensiveMultiUse || expensiveLocalMultiUse) {
+      return this.compileEvaluatedInlineExpression(call, parentId, name, args, analysis);
     }
     return this.withInlineFunctionCall(call, name, () => {
       const fn = this.inlineFunctions.get(name);
@@ -5969,18 +5980,32 @@ class WorkspaceCompiler {
     }, args);
   }
 
-  compileEvaluatedInlineExpression(call, parentId, name, args) {
+  compileEvaluatedInlineExpression(call, parentId, name, args, analysis = this.analyzeInlineExpressionBody(this.inlineFunctions.get(name))) {
     const fn = this.inlineFunctions.get(name);
     const bound = new Map();
-    const statements = ts.isBlock(fn.body) ? Array.from(fn.body.statements) : [];
+    bound.callerScope = new Set();
+    const statements = ts.isBlock(fn.body) ? Array.from(fn.body.statements).filter(s => !this.isTypeOnlyStatement(s)) : [];
     const locals = statements.slice(0, -1).flatMap(statement => {
       if (!ts.isVariableStatement(statement)) this.unsupported(statement, `Expression function ${name} supports only local declarations before return`);
       return Array.from(statement.declarationList.declarations);
     });
     const result = ts.isBlock(fn.body) ? statements.at(-1)?.expression : fn.body;
     if (!result) this.unsupported(call, `Expression function ${name} must end with a return expression`);
+    const bodyHasEval = this.expressionHasEvaluation(fn.body, { depth: 0 });
+    const capturedNames = new Set(fn.params.slice(call.arguments.length));
+    for (const decl of locals) {
+      if (ts.isIdentifier(decl.name)) capturedNames.add(decl.name.text);
+    }
+    const argHasEval = args.map((arg, i) =>
+      this.expressionHasEvaluation(arg) || (arg !== call.arguments[i] && !isConstantDefault(arg)));
     const body = parent => {
       if (this.inlineCallStack.includes(name)) this.unsupported(call, `Recursive inline function calls are not supported: ${name}`);
+      const savedStrings = new Set(this.stringVariables);
+      bound.callerStrings = savedStrings;
+      for (const param of fn.params) this.stringVariables.delete(param);
+      for (const decl of locals) {
+        if (ts.isIdentifier(decl.name)) this.stringVariables.delete(decl.name.text);
+      }
       this.inlineCallStack.push(name);
       this.expressionBindings.push(bound);
       const local = (index, p) => {
@@ -5996,6 +6021,12 @@ class WorkspaceCompiler {
           try { return local(index + 1, p); }
           finally { bound.delete(localName); }
         }
+        const localReads = analysis ? (analysis.readCounts.get(localName) ?? 0) : 2;
+        if (!bodyHasEval && (localReads <= 1 || !this.expressionIsExpensiveRead(declaration.initializer))) {
+          bound.set(localName, declaration.initializer);
+          try { return local(index + 1, p); }
+          finally { bound.delete(localName); }
+        }
         return evaluatedValue(this, declaration.initializer, p, (value, ret) => {
           bound.set(localName, value);
           try { return local(index + 1, ret); }
@@ -6003,7 +6034,12 @@ class WorkspaceCompiler {
         });
       };
       try { return local(0, parent); }
-      finally { this.expressionBindings.pop(); this.inlineCallStack.pop(); }
+      finally {
+        this.stringVariables.clear();
+        for (const variable of savedStrings) this.stringVariables.add(variable);
+        this.expressionBindings.pop();
+        this.inlineCallStack.pop();
+      }
     };
     const argument = (index, parent) => {
       if (index === args.length) return body(parent);
@@ -6011,6 +6047,16 @@ class WorkspaceCompiler {
       // Preserve compile-time resource/name literals for DSL expression wrappers.
       if (expression) {
         bound.set(fn.params[index], expression);
+        return argument(index + 1, parent);
+      }
+      const noLaterEval = !bodyHasEval && argHasEval.slice(index + 1).every(v => !v);
+      const reads = analysis ? (analysis.readCounts.get(fn.params[index]) ?? 0) : analyzeParamReads(fn.body, fn.params[index]).reads;
+      const canSkipFreeze = !argHasEval[index] && noLaterEval
+        && !this.inlineArgumentCaptures(args[index], capturedNames)
+        && (reads <= 1 || !this.expressionIsExpensiveRead(args[index]));
+      if (canSkipFreeze) {
+        bound.set(fn.params[index], args[index]);
+        bound.callerScope.add(fn.params[index]);
         return argument(index + 1, parent);
       }
       return evaluatedValue(this, args[index], parent, (value, ret) => {
@@ -7268,28 +7314,26 @@ class WorkspaceCompiler {
       ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(operator);
     // Only NaN/NaN differs from KN EQ. A known non-NaN operand makes the
     // native comparison sufficient and avoids growing ordinary loop guards.
-    const knownOrdered = node => {
-      const value = constantNumber(node);
-      return value !== null && !Number.isNaN(value);
-    };
+    const knownOrdered = node => this.isKnownNonNaNNumber(node);
     const strict = operator === ts.SyntaxKind.EqualsEqualsEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+    const leftType = this.expressionType?.(expression.left);
+    const rightType = this.expressionType?.(expression.right);
     if (this.target.name === "kitten-n" && strict
-        && [expression.left, expression.right].some(node => this.expressionType?.(node) === "unknown")
+        && [leftType, rightType].some(kind => kind === "unknown")
         && !knownOrdered(expression.left) && !knownOrdered(expression.right)) {
       return jsEquality(this, expression.left, expression.right, parentId, operator === ts.SyntaxKind.ExclamationEqualsEqualsToken);
     }
-    if (this.target.name === "kitten-n" && equality && this.expressionType?.(expression.left) === "number"
-        && this.expressionType?.(expression.right) === "number"
+    if (this.target.name === "kitten-n" && equality && leftType === "number"
+        && rightType === "number"
         && !knownOrdered(expression.left) && !knownOrdered(expression.right)) {
       // Official KN EQ considers NaN equal to NaN. JS numeric equality does
       // not: ordered comparisons reject NaN while preserving infinities/zeros.
       // Invocation-local parameters keep both original operands single-evaluated
-      // left to right, even across recursive calls or mutations of a binding.
-      return evaluatedChoice(this, [expression.left, expression.right], parentId, ([a, b], definition) => {
-        const ret = this.addReturnValueBlock(definition);
+      // left to right when either side has side effects or expensive reads.
+      const buildOrdered = (a, b, parent) => {
         const unequal = operator === ts.SyntaxKind.ExclamationEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsEqualsToken;
-        const result = unequal ? this.addBlock({ type: "logic_negate", parent_id: ret, is_output: true }) : null;
-        const ordered = this.addBlock({ type: "logic_operation", parent_id: result ?? ret, fields: { type: "and" }, is_output: true });
+        const result = unequal ? this.addBlock({ type: "logic_negate", parent_id: parent, is_output: true }) : null;
+        const ordered = this.addBlock({ type: "logic_operation", parent_id: result ?? parent, fields: { type: "and" }, is_output: true });
         for (const [input, OP] of [["A", "LTE"], ["B", "GTE"]]) {
           const cmp = this.addBlock({ type: "logic_compare", parent_id: ordered, fields: { OP }, is_output: true });
           this.connectInput(cmp, this.compileExpression(a, cmp), "A", "value");
@@ -7297,7 +7341,14 @@ class WorkspaceCompiler {
           this.connectInput(ordered, cmp, input, "value");
         }
         if (result) this.connectInput(result, ordered, "logic", "value");
-        this.connectInput(ret, result ?? ordered, "VALUE", "value");
+        return result ?? ordered;
+      };
+      if (this.isCheapPureExpression(expression.left) && this.isCheapPureExpression(expression.right)) {
+        return buildOrdered(expression.left, expression.right, parentId);
+      }
+      return evaluatedChoice(this, [expression.left, expression.right], parentId, ([a, b], definition) => {
+        const ret = this.addReturnValueBlock(definition);
+        this.connectInput(ret, buildOrdered(a, b, ret), "VALUE", "value");
         return ret;
       });
     }
@@ -7570,6 +7621,286 @@ class WorkspaceCompiler {
 
   unsupported(node, message) {
     fail(unsupportedMessage(node, message), nodeLocation(node) ?? nodeLocation(this.currentStatementNode) ?? nodeLocation(this.sourceFile));
+  }
+
+  resolveBindingWithDepth(rawNode, depth = this.expressionBindings.length, seen = new Set()) {
+    let node = stripParens(rawNode);
+    while (node && ts.isIdentifier(node)) {
+      let index = -1;
+      for (let i = Math.min(depth, this.expressionBindings.length) - 1; i >= 0; i--) {
+        if (this.expressionBindings[i].has(node.text)) {
+          index = i;
+          break;
+        }
+      }
+      if (index < 0 || seen.has(node)) break;
+      seen.add(node);
+      const scope = this.expressionBindings[index];
+      const bound = stripParens(scope.get(node.text));
+      if (!bound) break;
+      if (scope.callerScope?.has(node.text)) depth = index;
+      node = bound;
+    }
+    return { node, depth };
+  }
+
+  withBindingDepth(depth, fn) {
+    if (depth >= this.expressionBindings.length) return fn();
+    const saved = this.expressionBindings;
+    this.expressionBindings = saved.slice(0, depth);
+    try { return fn(); }
+    finally { this.expressionBindings = saved; }
+  }
+
+  analyzeInlineExpressionBody(fn) {
+    if (!fn) return null;
+    const collectReads = (root, multiplier, counts, inLoopOrCallback, nestedBase = false) => {
+      const walk = (node, parent, nested) => {
+        if (!node) return;
+        const nextNested = nested
+          || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node)
+          || ts.isWhileStatement(node) || ts.isDoStatement(node)
+          || ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node);
+        if (ts.isIdentifier(node) && isRuntimeReference(node, parent)) {
+          counts.set(node.text, (counts.get(node.text) ?? 0) + multiplier);
+          if (nextNested) inLoopOrCallback.set(node.text, true);
+        }
+        ts.forEachChild(node, child => walk(child, node, nextNested));
+      };
+      walk(root, undefined, nestedBase);
+    };
+    const counts = new Map();
+    const inLoopOrCallback = new Map();
+    if (!ts.isBlock(fn.body)) {
+      collectReads(fn.body, 1, counts, inLoopOrCallback);
+      return { locals: [], result: fn.body, readCounts: counts, inLoopOrCallback, hasBodyLocals: false };
+    }
+    const statements = Array.from(fn.body.statements).filter(s => !this.isTypeOnlyStatement(s));
+    const returnStmt = statements.at(-1);
+    const result = returnStmt && ts.isReturnStatement(returnStmt) ? returnStmt.expression : null;
+    const locals = [];
+    for (const stmt of statements.slice(0, -1)) {
+      if (!ts.isVariableStatement(stmt)) return null;
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) return null;
+        locals.push({ name: decl.name.text, initializer: decl.initializer });
+      }
+    }
+    if (!result) return null;
+    collectReads(result, 1, counts, inLoopOrCallback);
+    for (let i = locals.length - 1; i >= 0; i--) {
+      const { name, initializer } = locals[i];
+      const mult = counts.get(name) ?? 0;
+      if (mult > 0) collectReads(initializer, mult, counts, inLoopOrCallback, Boolean(inLoopOrCallback.get(name)));
+    }
+    return { locals, result, readCounts: counts, inLoopOrCallback, hasBodyLocals: locals.length > 0 };
+  }
+
+  isKnownNonNaNNumber(rawNode, depth = this.expressionBindings.length, seen = new Set()) {
+    if (!rawNode) return false;
+    const { node, depth: nextDepth } = this.resolveBindingWithDepth(rawNode, depth, seen);
+    if (ts.isAsExpression(node) || ts.isNonNullExpression(node)
+      || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
+      return this.isKnownNonNaNNumber(node.expression, nextDepth, seen);
+    }
+    const value = constantNumber(node);
+    if (value !== null && !Number.isNaN(value)) return true;
+    if (ts.isIdentifier(node) && this.lookupRangeBinding(node.text)) return true;
+    if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.TildeToken) return true;
+    if (ts.isBinaryExpression(node) && BITWISE_OPERATORS.has(node.operatorToken.kind)) return true;
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "length") {
+      return this.withBindingDepth(nextDepth, () =>
+        this.isArrayExpression(node.expression) || this.isStringExpression(node.expression));
+    }
+    if (ts.isCallExpression(node)) {
+      const called = calleeName(node.expression);
+      const api = selfApiName(called);
+      if (["listLength", "listIndexOf", "length", "rangeValue"].includes(api)) return true;
+      if (["length", "indexOf"].includes(selfListHandleCall(node)?.methodName)) return true;
+      if (ts.isPropertyAccessExpression(node.expression)
+        && ["indexOf", "lastIndexOf"].includes(node.expression.name.text)) {
+        return this.withBindingDepth(nextDepth, () =>
+          this.isArrayExpression(node.expression.expression) || this.isStringExpression(node.expression.expression));
+      }
+    }
+    return false;
+  }
+
+  expressionHasEvaluation(rawNode, { depth = this.expressionBindings.length, inspecting = new Set(), seen = new Set() } = {}) {
+    if (!rawNode) return true;
+    const { node, depth: nextDepth } = this.resolveBindingWithDepth(rawNode, depth, new Set(seen));
+    const recur = (child, d = nextDepth) => this.expressionHasEvaluation(child, { depth: d, inspecting, seen });
+    if (ts.isAsExpression(node) || ts.isNonNullExpression(node)
+      || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
+      return recur(node.expression);
+    }
+    if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
+      || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword,
+        ts.SyntaxKind.UndefinedKeyword, ts.SyntaxKind.ThisKeyword].includes(node.kind)) {
+      return false;
+    }
+    if (ts.isIdentifier(node)) return false;
+    if (ts.isBlock(node)) {
+      const statements = Array.from(node.statements).filter(s => !this.isTypeOnlyStatement(s));
+      if (!statements.length) return true;
+      for (const stmt of statements.slice(0, -1)) {
+        if (!ts.isVariableStatement(stmt)) return true;
+        for (const decl of stmt.declarationList.declarations) {
+          if (!decl.initializer || recur(decl.initializer)) return true;
+        }
+      }
+      const last = statements.at(-1);
+      return !(ts.isReturnStatement(last) && last.expression && !recur(last.expression));
+    }
+    if (ts.isPropertyAccessExpression(node)) {
+      if (ts.isIdentifier(node.expression) && (node.expression.text === "Math" || this.enumValues.has(node.expression.text))) {
+        return false;
+      }
+      return recur(node.expression);
+    }
+    if (ts.isElementAccessExpression(node)) {
+      return recur(node.expression) || recur(node.argumentExpression);
+    }
+    if (ts.isPrefixUnaryExpression(node)) {
+      if (this.isUpdateExpression(node)) return true;
+      if (node.operator === ts.SyntaxKind.PlusToken) {
+        const numeric = constantNumber(node.operand) !== null || this.expressionType?.(node.operand) === "number";
+        return !numeric || recur(node.operand);
+      }
+      return ![ts.SyntaxKind.MinusToken, ts.SyntaxKind.ExclamationToken, ts.SyntaxKind.TildeToken, ts.SyntaxKind.TypeOfKeyword]
+        .includes(node.operator) || recur(node.operand);
+    }
+    if (ts.isPostfixUnaryExpression(node)) return true;
+    if (ts.isBinaryExpression(node)) {
+      const kind = node.operatorToken.kind;
+      if (assignmentOperatorSpec(kind) || kind === ts.SyntaxKind.CommaToken
+        || kind === ts.SyntaxKind.QuestionQuestionEqualsToken || bitwiseAssignments.has(kind)) return true;
+      if (kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken) return true;
+      if (kind === ts.SyntaxKind.QuestionQuestionToken) return recur(node.left);
+      if (recur(node.left) || recur(node.right)) return true;
+      if (this.target.name === "kitten-n" && [ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken,
+        ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(kind)) {
+        const strict = kind === ts.SyntaxKind.EqualsEqualsEqualsToken || kind === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+        const leftType = this.expressionType?.(node.left);
+        const rightType = this.expressionType?.(node.right);
+        const needsOrdered = !this.isKnownNonNaNNumber(node.left, nextDepth) && !this.isKnownNonNaNNumber(node.right, nextDepth);
+        if (strict && [leftType, rightType].some(t => t === "unknown") && needsOrdered) {
+          return !(this.isCheapPureExpression(node.left, nextDepth) && this.isCheapPureExpression(node.right, nextDepth));
+        }
+        if (leftType === "number" && rightType === "number" && needsOrdered) {
+          return !(this.isCheapPureExpression(node.left, nextDepth) && this.isCheapPureExpression(node.right, nextDepth));
+        }
+      }
+      return false;
+    }
+    if (ts.isTemplateExpression(node)) {
+      return node.templateSpans.some(span => recur(span.expression));
+    }
+    if (ts.isArrayLiteralExpression(node)) {
+      if (this.objectArrayFactories.has(node) || this.objectArrayFactories.has(ts.getOriginalNode(node))) return true;
+      return node.elements.some(el => recur(el));
+    }
+    if (ts.isCallExpression(node)) {
+      if (this.helperCalls.get(node)) return true;
+      const called = calleeName(node.expression);
+      if (this.globalHelpers?.has(called) || this.functionProcedures.has(called) || nilIntrinsic(called)) return true;
+      if (isMemberCallName(called, "getVar")) return node.arguments.some(arg => recur(arg));
+      const varHandle = selfVariableHandleCall(node);
+      if (varHandle?.methodName === "get") return node.arguments.some(arg => recur(arg));
+      const listHandle = selfListHandleCall(node);
+      if (listHandle && ["get", "item", "length", "indexOf", "contains"].includes(listHandle.methodName)) {
+        return node.arguments.some(arg => recur(arg));
+      }
+      if (isValueMethodCall(node)) return true;
+      const target = this.inlineFunctions.get(called);
+      if (target) {
+        if (inspecting.has(called)) return true;
+        if (node.arguments.some(arg => recur(arg))) return true;
+        inspecting.add(called);
+        const bodyEval = this.expressionHasEvaluation(target.body, { depth: 0, inspecting, seen: new Set() });
+        inspecting.delete(called);
+        if (bodyEval) return true;
+        const analysis = this.analyzeInlineExpressionBody(target);
+        if (analysis?.locals.some(l => (analysis.readCounts.get(l.name) ?? 0) > 1
+          && this.expressionIsExpensiveRead(l.initializer, { depth: 0 }))) return true;
+        if (node.arguments.some((arg, i) => this.expressionIsExpensiveRead(arg, { depth: nextDepth })
+          && (analysis ? (analysis.readCounts.get(target.params[i]) ?? 0) : analyzeParamReads(target.body, target.params[i]).reads) > 1)) {
+          return true;
+        }
+        return false;
+      }
+      const api = selfApiName(called);
+      const isPureBuiltin = PURE_NATIVE_CALLS.has(called)
+        || (called === "Number" && node.arguments.length === 1 && (constantNumber(node.arguments[0]) !== null || this.expressionType?.(node.arguments[0]) === "number"))
+        || (called.startsWith("Math.") && PURE_MATH_METHODS.has(called.slice(5)))
+        || isMemberCallName(called, "getVar")
+        || PURE_READ_ONLY_APIS.has(api)
+        || selfVariableHandleCall(node)?.methodName === "get"
+        || ["get", "item", "length", "indexOf", "contains"].includes(selfListHandleCall(node)?.methodName);
+      if (!isPureBuiltin) return true;
+      return node.arguments.some(arg => recur(arg));
+    }
+    return true;
+  }
+
+  expressionIsExpensiveRead(rawNode, { depth = this.expressionBindings.length, inspecting = new Set(), seen = new Set() } = {}) {
+    if (!rawNode) return true;
+    const { node, depth: nextDepth } = this.resolveBindingWithDepth(rawNode, depth, new Set(seen));
+    const recur = (child, d = nextDepth) => this.expressionIsExpensiveRead(child, { depth: d, inspecting, seen });
+    if (ts.isAsExpression(node) || ts.isNonNullExpression(node)
+      || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
+      return recur(node.expression);
+    }
+    if (this.expressionHasEvaluation(node, { depth: nextDepth })) return true;
+    if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
+      || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword,
+        ts.SyntaxKind.UndefinedKeyword, ts.SyntaxKind.ThisKeyword].includes(node.kind)) {
+      return false;
+    }
+    if (ts.isIdentifier(node)) return false;
+    if (ts.isBlock(node)) {
+      const statements = Array.from(node.statements).filter(s => !this.isTypeOnlyStatement(s));
+      if (!statements.length) return true;
+      for (const stmt of statements.slice(0, -1)) {
+        if (!ts.isVariableStatement(stmt)) return true;
+        for (const decl of stmt.declarationList.declarations) {
+          if (!decl.initializer || recur(decl.initializer)) return true;
+        }
+      }
+      const last = statements.at(-1);
+      return !(ts.isReturnStatement(last) && last.expression && !recur(last.expression));
+    }
+    if (ts.isPropertyAccessExpression(node)) {
+      return !(ts.isIdentifier(node.expression) && (node.expression.text === "Math" || this.enumValues.has(node.expression.text)));
+    }
+    if (ts.isElementAccessExpression(node) || ts.isArrayLiteralExpression(node) || ts.isTemplateExpression(node)) {
+      return true;
+    }
+    if (ts.isPrefixUnaryExpression(node)) return recur(node.operand);
+    if (ts.isBinaryExpression(node)) return recur(node.left) || recur(node.right);
+    if (ts.isCallExpression(node)) {
+      const called = calleeName(node.expression);
+      const api = selfApiName(called);
+      const listHandle = selfListHandleCall(node);
+      if (EXPENSIVE_PURE_CALLS.has(called) || EXPENSIVE_PURE_CALLS.has(api)) return true;
+      if (listHandle && ["item", "length", "indexOf", "contains"].includes(listHandle.methodName)) return true;
+      const target = this.inlineFunctions.get(called);
+      if (target) {
+        if (inspecting.has(called)) return true;
+        if (node.arguments.some(arg => recur(arg))) return true;
+        inspecting.add(called);
+        const bodyExpensive = this.expressionIsExpensiveRead(target.body, { depth: 0, inspecting, seen: new Set() });
+        inspecting.delete(called);
+        return bodyExpensive;
+      }
+      return node.arguments.some(arg => recur(arg));
+    }
+    return true;
+  }
+
+  isCheapPureExpression(rawNode, depth = this.expressionBindings.length) {
+    return !this.expressionHasEvaluation(rawNode, { depth })
+      && !this.expressionIsExpensiveRead(rawNode, { depth });
   }
 }
 

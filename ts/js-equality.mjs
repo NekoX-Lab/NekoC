@@ -32,6 +32,9 @@ export function equalityValue(c, left, right, parent, negate = false) {
 }
 
 export function jsEquality(c, left, right, parent, negate = false) {
+  if (c.isCheapPureExpression?.(left) && c.isCheapPureExpression?.(right)) {
+    return equalityValue(c, left, right, parent, negate);
+  }
   return evaluatedChoice(c, [left, right], parent, ([a, b], definition) => {
     const ret = c.addReturnValueBlock(definition);
     c.connectInput(ret, equalityValue(c, a, b, ret, negate), "VALUE", "value");
