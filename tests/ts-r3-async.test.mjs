@@ -347,7 +347,7 @@ for (const name of ["say", "think", "wait"]) {
       const expected = mode === "callback" ? ["15", "15"] : ["15"];
       assert.deepEqual(await nodeLogs(source), expected);
       const report = compileFile(entry, hostFor(source));
-      const helpers = report.procedures.filter(p => /^__forEach\d+ \(implementation\)$/.test(p.name));
+      const helpers = report.procedures.filter(p => /^__forEach\d+(?: \(implementation\))?$/.test(p.name));
       assert.ok(helpers.length);
       assert.ok(helpers.every(p => Object.values(p.workspaceData.blocks).some(b => b.type === "warp")));
       for (const actual of vmLogs(source, `shadow-${name}-${mode}`, {}, true)) assert.deepEqual(actual, expected);
@@ -367,7 +367,7 @@ test("r3-tsasync shadowed API names still propagate genuine cooperative waits", 
   for (const name of ["say", "think"]) {
     const report = compileFile(entry, hostFor(`function ${name}(value: number) { wait(0.01); console.log(value); }
       setTimeout(() => {}, 0); [1,2].forEach(value => { ${name}(value); });`));
-    const helper = report.procedures.find(p => /^__forEach\d+ \(implementation\)$/.test(p.name));
+    const helper = report.procedures.find(p => /^__forEach\d+(?: \(implementation\))?$/.test(p.name));
     assert.ok(helper);
     assert.equal(Object.values(helper.workspaceData.blocks).some(b => b.type === "warp"), false);
   }
@@ -432,7 +432,7 @@ test("r3-tsasync synchronous array forEach helpers are atomic, explicitly waitin
     const source = `function pause() { wait(0.01); } setTimeout(() => {}, 0);
       [1,2].forEach(value => { ${body} });`;
     const report = compileFile(entry, hostFor(source));
-    const helper = report.procedures.find(p => /^__forEach\d+ \(implementation\)$/.test(p.name));
+    const helper = report.procedures.find(p => /^__forEach\d+(?: \(implementation\))?$/.test(p.name));
     assert.ok(helper);
     assert.equal(Object.values(helper.workspaceData.blocks).some(b => b.type === "warp"), atomic);
   }

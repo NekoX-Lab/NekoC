@@ -1526,7 +1526,7 @@ class WorkspaceCompiler {
       // 但里面的局部变量无法被提升为脚本变量（落成全局变量，每次写约 7.4 µs）；直接编成 scriptLocals 过程更快。
       const preferScriptLocalProc = this.target.name !== "kitten4" && simpleStatement
         && fn.params.length > 0 && hasStmtLocals && fn.budgetEligible && !hasFieldCall
-        && !fn.event && !fn.capturedEvents?.size && !this.objectSlots.size
+        && !fn.event && !fn.capturedEvents?.size
         && !fn.classGenerated && !arrayHelper && !reachesDeep(name, name);
       returnValues.set(name, fn.statementEvent ? false : returnsValue);
       if (!fn.event && !fn.capturedEvents?.size
@@ -1548,7 +1548,7 @@ class WorkspaceCompiler {
       const isUncapturedCallback = /^__cb\d+$/.test(name) && !capturedOwners.has(name);
       fn.scriptLocals = this.target.name !== "kitten4"
         && (!fn.event || isUncapturedCallback) && !fn.capturedEvents?.size
-        && !fn.classGenerated && !this.objectSlots.size && !fn.recursive;
+        && !fn.classGenerated && !fn.recursive;
       const arrayHelper = name.startsWith("__arr") || name.startsWith("__str_") || /^__(cb|map|filter|forEach|reduce|find|findIndex|some|every)\d+$/.test(name);
       let callbackRecursive = false;
       if (fn.recursive) {
@@ -1563,7 +1563,7 @@ class WorkspaceCompiler {
       }
       fn.recursiveFrameOpt = this.target.name !== "kitten4"
         && fn.recursive && !fn.event && !fn.capturedEvents?.size
-        && !fn.classGenerated && !this.objectSlots.size && !arrayHelper
+        && !fn.classGenerated && !arrayHelper
         && !unsafeRec.has(name) && !callbackRecursive;
     }
     // 函数名被当作值使用（而不是直接调用）时，无法确定调用关系，保守地保留帧列表。
@@ -1745,7 +1745,7 @@ class WorkspaceCompiler {
       }
       const generatedLocal = name => /^__(?:flow_|for_|thrown|error|arrDestructure)/.test(name)
         || fn.event && name.startsWith("__nekoc_ts_")
-        || fn.classGenerated && /^__objectTarget\d+$/.test(name);
+        || /^__objectTarget\d+$/.test(name);
       const locals = new Set([...this.globalVariables].filter((name) => declared.has(name) || this.invocationLocals?.has(name)
         || (!outerVariables.has(name) && generatedLocal(name))));
       if (scriptLocals && fn.recursiveFrameOpt && !forceFrame && locals.size > 0) {
