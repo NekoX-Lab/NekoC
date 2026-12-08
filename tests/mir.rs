@@ -1169,3 +1169,592 @@ mod cse {
         assert_eq!(cse::eliminate_common_subexpressions(&mut elseif_cond), 0);
     }
 }
+
+mod constprop {
+    use super::{block, input, num, statement};
+    use nekoc::mir::{self, Graph, constprop};
+    use nekoc::optimizer::optimize_report_for_kn;
+    use serde_json::{Value, json};
+
+    const T: &str = "__nekoc_ts_1_t";
+    const U: &str = "__for_local_1_u";
+
+    fn var(id: &str, parent: &str, kind: &str, name: &str) -> (String, Value) {
+        block(
+            id,
+            parent,
+            kind,
+            json!({"variable": name}),
+            kind == "variables_get",
+        )
+    }
+
+    fn text(id: &str, parent: &str, s: &str) -> (String, Value) {
+        block(id, parent, "text", json!({"TEXT": s}), true)
+    }
+
+    fn boolean(id: &str, parent: &str, b: bool) -> (String, Value) {
+        block(
+            id,
+            parent,
+            "logic_boolean",
+            json!({"BOOL": if b { "true" } else { "false" }}),
+            true,
+        )
+    }
+
+    fn edges(pairs: &[(&str, &str, Value)]) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        for (parent, child, edge) in pairs {
+            map.entry(parent.to_string()).or_insert_with(|| json!({}))[*child] = edge.clone();
+        }
+        map
+    }
+
+    fn report(
+        chain: &[&str],
+        blocks: Vec<(String, Value)>,
+        mut edges: serde_json::Map<String, Value>,
+    ) -> Value {
+        let mut all: serde_json::Map<String, Value> = [block(
+            "hat",
+            "",
+            "on_running_group_activated",
+            json!({}),
+            false,
+        )]
+        .into_iter()
+        .collect();
+        all.extend(blocks);
+        let mut previous = "hat".to_owned();
+        for id in chain {
+            edges.entry(previous.clone()).or_insert_with(|| json!({}))[*id] =
+                json!({"type": "next"});
+            previous = (*id).to_owned();
+        }
+        json!({
+            "workspaceData": {"blocks": all, "connections": edges},
+            "initialValues": {"total": 0, "g": 1, "xs": [1, 2]},
+            "procedures": [],
+        })
+    }
+
+    fn graph(report: &Value) -> Graph {
+        Graph::lift(&report["workspaceData"]).unwrap()
+    }
+
+    #[test]
+    fn folds_literal_text_join_and_same_type_comparisons() {
+        // text_join("hi ", 10, true) -> "hi 10true"
+        let ws = json!({
+            "blocks": {
+                "hat": block("hat", "", "on_running_group_activated", json!({}), false).1,
+                "set": var("set", "hat", "variables_set", "total").1,
+                "join": {
+                    "id": "join", "type": "text_join", "parent_id": "set",
+                    "mutation": "<mutation items=\"3\"></mutation>", "is_output": true
+                },
+                "p0": text("p0", "join", "hi ").1,
+                "p1": num("p1", "join", "10").1,
+                "p2": boolean("p2", "join", true).1,
+            },
+            "connections": {
+                "hat": {"set": {"type": "next"}},
+                "set": {"join": input("value")},
+                "join": {"p0": input("ADD0"), "p1": input("ADD1"), "p2": input("ADD2")},
+            }
+        });
+        let (out, stats) = mir::optimize_workspace(&ws);
+        let g = Graph::lift(&out).unwrap();
+        assert_eq!(g.kind("join"), "text");
+        assert_eq!(g.field("join", "TEXT"), "hi 10true");
+        assert_eq!(stats.constant_folded, 1);
+
+        // 含非字面量或缺少槽位的 text_join 不折叠。
+        let mut with_var = ws.clone();
+        with_var["blocks"]["p2"] = var("p2", "join", "variables_get", "g").1;
+        let (_, stats) = mir::optimize_workspace(&with_var);
+        assert_eq!(stats.constant_folded, 0);
+
+        let mut missing_slot = ws.clone();
+        missing_slot["blocks"]["join"]["mutation"] = json!("<mutation items=\"4\"></mutation>");
+        let (_, stats) = mir::optimize_workspace(&missing_slot);
+        assert_eq!(stats.constant_folded, 0);
+
+        // Kitten N 文本比较：区分格式（"02" != "2"），关系按 UTF-16 码元字典序（"10" < "2"，"😀" < "\u{E000}"）。
+        let cmp_case = |op: &str, a: (String, Value), b: (String, Value)| {
+            let mut blocks = serde_json::Map::new();
+            blocks.insert(
+                "hat".into(),
+                block("hat", "", "on_running_group_activated", json!({}), false).1,
+            );
+            blocks.insert("set".into(), var("set", "hat", "variables_set", "total").1);
+            blocks.insert(
+                "cmp".into(),
+                block("cmp", "set", "logic_compare", json!({"OP": op}), true).1,
+            );
+            blocks.insert("a".into(), a.1);
+            blocks.insert("b".into(), b.1);
+            json!({
+                "blocks": blocks,
+                "connections": {
+                    "hat": {"set": {"type": "next"}},
+                    "set": {"cmp": input("value")},
+                    "cmp": {"a": input("A"), "b": input("B")},
+                }
+            })
+        };
+
+        for (op, a, b, expected) in [
+            ("EQ", text("a", "cmp", "02"), text("b", "cmp", "2"), false),
+            ("NEQ", text("a", "cmp", "02"), text("b", "cmp", "2"), true),
+            ("LT", text("a", "cmp", "10"), text("b", "cmp", "2"), true),
+            ("GT", text("a", "cmp", "10"), text("b", "cmp", "2"), false),
+            (
+                "EQ",
+                boolean("a", "cmp", true),
+                boolean("b", "cmp", false),
+                false,
+            ),
+            (
+                "NEQ",
+                boolean("a", "cmp", true),
+                boolean("b", "cmp", false),
+                true,
+            ),
+        ] {
+            let (out, stats) = mir::optimize_workspace(&cmp_case(op, a, b));
+            let g = Graph::lift(&out).unwrap();
+            assert_eq!(g.kind("cmp"), "logic_boolean");
+            assert_eq!(
+                g.field("cmp", "BOOL"),
+                if expected { "true" } else { "false" }
+            );
+            assert_eq!(stats.constant_folded, 1);
+        }
+
+        // 非 ASCII 文本的大小比较不折叠（官方 UTF-16 序与字节序可能不同）。
+        let (out, _) = mir::optimize_workspace(&cmp_case(
+            "LT",
+            text("a", "cmp", "😀"),
+            text("b", "cmp", "\u{E000}"),
+        ));
+        assert_eq!(Graph::lift(&out).unwrap().kind("cmp"), "logic_compare");
+
+        // 混合类型组合与布尔大小比较不折叠。
+        for (op, a, b) in [
+            ("EQ", text("a", "cmp", "10"), num("b", "cmp", "10")),
+            ("GT", text("a", "cmp", "10"), num("b", "cmp", "2")),
+            ("EQ", boolean("a", "cmp", true), num("b", "cmp", "1")),
+            ("EQ", text("a", "cmp", "true"), boolean("b", "cmp", true)),
+            ("LT", boolean("a", "cmp", false), boolean("b", "cmp", true)),
+        ] {
+            let (_, stats) = mir::optimize_workspace(&cmp_case(op, a, b));
+            assert_eq!(stats.constant_folded, 0);
+        }
+    }
+
+    #[test]
+    fn propagates_single_literal_assignment_across_script_and_folds_chain() {
+        // t = 2; u = t + 3; total = u * 4  ->  total = 20
+        let r = report(
+            &["set_t", "set_u", "set_total"],
+            vec![
+                var("set_t", "hat", "variables_set", T),
+                num("two", "set_t", "2"),
+                var("set_u", "set_t", "variables_set", U),
+                block(
+                    "add",
+                    "set_u",
+                    "math_arithmetic",
+                    json!({"type": "add"}),
+                    true,
+                ),
+                var("gt", "add", "variables_get", T),
+                num("three", "add", "3"),
+                var("set_total", "set_u", "variables_set", "total"),
+                block(
+                    "mul",
+                    "set_total",
+                    "math_arithmetic",
+                    json!({"type": "multiply"}),
+                    true,
+                ),
+                var("gu", "mul", "variables_get", U),
+                num("four", "mul", "4"),
+            ],
+            edges(&[
+                ("set_t", "two", input("value")),
+                ("set_u", "add", input("value")),
+                ("add", "gt", input("A")),
+                ("add", "three", input("B")),
+                ("set_total", "mul", input("value")),
+                ("mul", "gu", input("A")),
+                ("mul", "four", input("B")),
+            ]),
+        );
+        let opt = optimize_report_for_kn(&r);
+        assert_eq!(opt["optimization"]["propagated"], 2);
+        assert_eq!(opt["optimization"]["constantFolded"], 2);
+        assert_eq!(opt["optimization"]["deadStores"], 2);
+        let g = graph(&opt);
+        assert_eq!(g.next("hat"), Some("set_total"));
+        assert_eq!(g.kind("mul"), "math_number");
+        assert_eq!(g.field("mul", "NUM"), "20");
+
+        // 文本/布尔传播并跨语句、在后续分支与循环中多次读取。
+        let r_multi = report(
+            &["set_s", "mid", "if"],
+            vec![
+                var("set_s", "hat", "variables_set", T),
+                text("hi", "set_s", "hi"),
+                var("mid", "set_s", "variables_set", "g"),
+                num("one", "mid", "1"),
+                block("if", "mid", "controls_if", json!({}), false),
+                boolean("cond", "if", true),
+                block("log1", "if", "console_log", json!({}), false),
+                var("gs1", "log1", "variables_get", T),
+                block("log2", "log1", "console_log", json!({}), false),
+                var("gs2", "log2", "variables_get", T),
+            ],
+            edges(&[
+                ("set_s", "hi", input("value")),
+                ("mid", "one", input("value")),
+                ("if", "cond", input("IF0")),
+                ("if", "log1", statement("DO0")),
+                ("log1", "gs1", input("console_log")),
+                ("log1", "log2", json!({"type": "next"})),
+                ("log2", "gs2", input("console_log")),
+            ]),
+        );
+        let mut r_prop = r_multi.clone();
+        assert_eq!(constprop::propagate_constants(&mut r_prop), 2);
+        let g = graph(&r_prop);
+        assert_eq!(g.kind("gs1"), "text");
+        assert_eq!(g.field("gs1", "TEXT"), "hi");
+        assert_eq!(g.kind("gs2"), "text");
+        assert_eq!(g.field("gs2", "TEXT"), "hi");
+    }
+
+    #[test]
+    fn propagates_inside_same_branch_or_statement_body_hat() {
+        // if (g) { t = true; total = t; }
+        let mut r = report(
+            &["if"],
+            vec![
+                block("if", "hat", "controls_if", json!({}), false),
+                var("cond", "if", "variables_get", "g"),
+                var("set", "if", "variables_set", T),
+                boolean("bt", "set", true),
+                var("use", "set", "variables_set", "total"),
+                var("get", "use", "variables_get", T),
+            ],
+            edges(&[
+                ("if", "cond", input("IF0")),
+                ("if", "set", statement("DO0")),
+                ("set", "bt", input("value")),
+                ("set", "use", json!({"type": "next"})),
+                ("use", "get", input("value")),
+            ]),
+        );
+        assert_eq!(constprop::propagate_constants(&mut r), 1);
+        let g = graph(&r);
+        assert_eq!(g.kind("get"), "logic_boolean");
+        assert_eq!(g.field("get", "BOOL"), "true");
+
+        // self_listen 语句槽内先写后读。
+        let mut listen = json!({
+            "workspaceData": {
+                "blocks": {
+                    "hat": {"id": "hat", "type": "self_listen", "parent_id": "", "is_output": false},
+                    "msg": {"id": "msg", "type": "text", "parent_id": "hat", "fields": {"TEXT": "go"}, "is_output": true},
+                    "set": var("set", "hat", "variables_set", T).1,
+                    "n": num("n", "set", "7").1,
+                    "use": var("use", "set", "variables_set", "total").1,
+                    "get": var("get", "use", "variables_get", T).1,
+                },
+                "connections": {
+                    "hat": {"msg": input("message"), "set": statement("DO")},
+                    "set": {"n": input("value"), "use": {"type": "next"}},
+                    "use": {"get": input("value")},
+                }
+            },
+            "initialValues": {"total": 0},
+            "procedures": [],
+        });
+        assert_eq!(constprop::propagate_constants(&mut listen), 1);
+        assert_eq!(graph(&listen).field("get", "NUM"), "7");
+    }
+
+    #[test]
+    fn propagation_rejects_all_unsafe_variables_and_control_flow() {
+        // 1. 用户变量与 `__` 库变量不处理。
+        for name in ["user_var", "__pd_color"] {
+            let mut r = report(
+                &["set", "use"],
+                vec![
+                    var("set", "hat", "variables_set", name),
+                    num("one", "set", "1"),
+                    var("use", "set", "variables_set", "total"),
+                    var("get", "use", "variables_get", name),
+                ],
+                edges(&[
+                    ("set", "one", input("value")),
+                    ("use", "get", input("value")),
+                ]),
+            );
+            assert_eq!(constprop::propagate_constants(&mut r), 0, "{name}");
+        }
+
+        // 2. 在 initialValues 里不处理。
+        let mut in_init = report(
+            &["set", "use"],
+            vec![
+                var("set", "hat", "variables_set", T),
+                num("one", "set", "1"),
+                var("use", "set", "variables_set", "total"),
+                var("get", "use", "variables_get", T),
+            ],
+            edges(&[
+                ("set", "one", input("value")),
+                ("use", "get", input("value")),
+            ]),
+        );
+        in_init["initialValues"][T] = json!(0);
+        assert_eq!(constprop::propagate_constants(&mut in_init), 0);
+
+        // 3. 被赋值两次不处理。
+        let mut two_sets = report(
+            &["s1", "s2", "use"],
+            vec![
+                var("s1", "hat", "variables_set", T),
+                num("n1", "s1", "1"),
+                var("s2", "s1", "variables_set", T),
+                num("n2", "s2", "2"),
+                var("use", "s2", "variables_set", "total"),
+                var("get", "use", "variables_get", T),
+            ],
+            edges(&[
+                ("s1", "n1", input("value")),
+                ("s2", "n2", input("value")),
+                ("use", "get", input("value")),
+            ]),
+        );
+        assert_eq!(constprop::propagate_constants(&mut two_sets), 0);
+
+        // 4. 有 change_variables 引用不处理。
+        let mut with_chg = report(
+            &["set", "chg", "use"],
+            vec![
+                var("set", "hat", "variables_set", T),
+                num("n1", "set", "1"),
+                block(
+                    "chg",
+                    "set",
+                    "change_variables",
+                    json!({"variable": T, "increase": "increase"}),
+                    false,
+                ),
+                num("n2", "chg", "1"),
+                var("use", "chg", "variables_set", "total"),
+                var("get", "use", "variables_get", T),
+            ],
+            edges(&[
+                ("set", "n1", input("value")),
+                ("chg", "n2", input("value")),
+                ("use", "get", input("value")),
+            ]),
+        );
+        assert_eq!(constprop::propagate_constants(&mut with_chg), 0);
+
+        // 5. 先读后写不处理。
+        let mut read_before = report(
+            &["use", "set"],
+            vec![
+                var("use", "hat", "variables_set", "total"),
+                var("get", "use", "variables_get", T),
+                var("set", "use", "variables_set", T),
+                num("n1", "set", "1"),
+            ],
+            edges(&[
+                ("use", "get", input("value")),
+                ("set", "n1", input("value")),
+            ]),
+        );
+        assert_eq!(constprop::propagate_constants(&mut read_before), 0);
+
+        // 6. if 分支内赋值、分支外或 else 分支读取不处理。
+        let mut if_escape = report(
+            &["if", "use"],
+            vec![
+                block("if", "hat", "controls_if", json!({}), false),
+                var("cond", "if", "variables_get", "g"),
+                var("set", "if", "variables_set", T),
+                num("n1", "set", "1"),
+                var("use", "if", "variables_set", "total"),
+                var("get", "use", "variables_get", T),
+            ],
+            edges(&[
+                ("if", "cond", input("IF0")),
+                ("if", "set", statement("DO0")),
+                ("set", "n1", input("value")),
+                ("use", "get", input("value")),
+            ]),
+        );
+        assert_eq!(constprop::propagate_constants(&mut if_escape), 0);
+
+        // 7. 循环体里赋值、循环条件或循环后读取不处理；循环体里先读后写不处理。
+        let mut loop_cond = report(
+            &["loop"],
+            vec![
+                block("loop", "hat", "repeat_forever_until", json!({}), false),
+                var("get", "loop", "variables_get", T),
+                var("set", "loop", "variables_set", T),
+                num("n1", "set", "1"),
+            ],
+            edges(&[
+                ("loop", "get", input("condition")),
+                ("loop", "set", statement("DO")),
+                ("set", "n1", input("value")),
+            ]),
+        );
+        assert_eq!(constprop::propagate_constants(&mut loop_cond), 0);
+
+        let mut loop_read_first = report(
+            &["loop"],
+            vec![
+                block("loop", "hat", "repeat_n_times", json!({}), false),
+                num("times", "loop", "3"),
+                var("use", "loop", "variables_set", "total"),
+                var("get", "use", "variables_get", T),
+                var("set", "use", "variables_set", T),
+                num("n1", "set", "1"),
+            ],
+            edges(&[
+                ("loop", "times", input("times")),
+                ("loop", "use", statement("DO")),
+                ("use", "get", input("value")),
+                ("use", "set", json!({"type": "next"})),
+                ("set", "n1", input("value")),
+            ]),
+        );
+        assert_eq!(constprop::propagate_constants(&mut loop_read_first), 0);
+
+        // 8. 跨事件脚本读取或过程定义内引用不处理。
+        let mut cross_root = json!({
+            "workspaceData": {
+                "blocks": {
+                    "hat1": block("hat1", "", "on_running_group_activated", json!({}), false).1,
+                    "set": var("set", "hat1", "variables_set", T).1,
+                    "n1": num("n1", "set", "1").1,
+                    "hat2": block("hat2", "", "on_running_group_activated", json!({}), false).1,
+                    "use": var("use", "hat2", "variables_set", "total").1,
+                    "get": var("get", "use", "variables_get", T).1,
+                },
+                "connections": {
+                    "hat1": {"set": {"type": "next"}},
+                    "set": {"n1": input("value")},
+                    "hat2": {"use": {"type": "next"}},
+                    "use": {"get": input("value")},
+                }
+            },
+            "initialValues": {"total": 0},
+            "procedures": [],
+        });
+        assert_eq!(constprop::propagate_constants(&mut cross_root), 0);
+
+        let mut in_proc = report(
+            &["set", "use"],
+            vec![
+                var("set", "hat", "variables_set", T),
+                num("n1", "set", "1"),
+                var("use", "set", "variables_set", "total"),
+                var("get", "use", "variables_get", T),
+            ],
+            edges(&[
+                ("set", "n1", input("value")),
+                ("use", "get", input("value")),
+            ]),
+        );
+        in_proc["procedures"] = json!([{
+            "workspaceData": {
+                "blocks": {
+                    "def": {"id": "def", "type": "procedures_2_defnoreturn", "parent_id": "", "is_output": false},
+                    "g": var("g", "def", "variables_get", T).1,
+                },
+                "connections": {"def": {"g": statement("STACK")}}
+            }
+        }]);
+        assert_eq!(constprop::propagate_constants(&mut in_proc), 0);
+    }
+
+    #[test]
+    fn eliminates_dead_stores_only_when_unread_and_pure() {
+        // 级联无用存储：u = 5; t = u + 1; total = 9（t、u 都没人读）。
+        let mut r = report(
+            &["su", "st", "keep"],
+            vec![
+                var("su", "hat", "variables_set", U),
+                num("five", "su", "5"),
+                var("st", "su", "variables_set", T),
+                block("add", "st", "math_arithmetic", json!({"type": "add"}), true),
+                var("gu", "add", "variables_get", U),
+                num("one", "add", "1"),
+                var("keep", "st", "variables_set", "total"),
+                num("nine", "keep", "9"),
+            ],
+            edges(&[
+                ("su", "five", input("value")),
+                ("st", "add", input("value")),
+                ("add", "gu", input("A")),
+                ("add", "one", input("B")),
+                ("keep", "nine", input("value")),
+            ]),
+        );
+        assert_eq!(constprop::eliminate_dead_stores(&mut r), 2);
+        let g = graph(&r);
+        assert_eq!(g.next("hat"), Some("keep"));
+        assert!(g.block("su").is_none() && g.block("st").is_none());
+
+        // 含过程调用或非纯积木（random_num）时不删除。
+        let mut with_call = report(
+            &["st"],
+            vec![
+                var("st", "hat", "variables_set", T),
+                block("call", "st", "procedures_2_callreturn", json!({}), true),
+            ],
+            edges(&[("st", "call", input("value"))]),
+        );
+        assert_eq!(constprop::eliminate_dead_stores(&mut with_call), 0);
+
+        let mut with_rng = report(
+            &["st"],
+            vec![
+                var("st", "hat", "variables_set", T),
+                block("rng", "st", "random_num", json!({}), true),
+            ],
+            edges(&[("st", "rng", input("value"))]),
+        );
+        assert_eq!(constprop::eliminate_dead_stores(&mut with_rng), 0);
+
+        // 用户变量 / `__` 变量 / initialValues 中的变量不删除。
+        for name in ["total", "__pd_color"] {
+            let mut user_r = report(
+                &["st"],
+                vec![
+                    var("st", "hat", "variables_set", name),
+                    num("one", "st", "1"),
+                ],
+                edges(&[("st", "one", input("value"))]),
+            );
+            assert_eq!(constprop::eliminate_dead_stores(&mut user_r), 0, "{name}");
+        }
+        let mut init_r = report(
+            &["st"],
+            vec![var("st", "hat", "variables_set", T), num("one", "st", "1")],
+            edges(&[("st", "one", input("value"))]),
+        );
+        init_r["initialValues"][T] = json!(0);
+        assert_eq!(constprop::eliminate_dead_stores(&mut init_r), 0);
+    }
+}

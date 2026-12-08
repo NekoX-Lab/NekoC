@@ -6,6 +6,7 @@
 //! 降回后逐字节不变，这一点由测试保证。
 //!
 //! pass 的取舍按官方 Kitten N 运行时的实测代价来定，见 docs/compiler-ir-design.md。
+pub mod constprop;
 pub mod cse;
 pub mod fold;
 pub mod forward;

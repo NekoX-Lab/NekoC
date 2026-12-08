@@ -736,11 +736,13 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
                 )?;
                 if let Some(stats) = optimized.get("optimization").filter(|_| !json) {
                     eprintln!(
-                        "Optimized: folded={}, removed={}, simplified={}, forwarded={}, cse={}, script variables={}",
+                        "Optimized: folded={}, removed={}, simplified={}, forwarded={}, propagated={}, dead stores={}, cse={}, script variables={}",
                         stats["constantFolded"],
                         stats["deadRemoved"],
                         stats["simplified"],
                         stats["forwarded"],
+                        stats["propagated"],
+                        stats["deadStores"],
                         stats["cse"],
                         stats["scriptVariables"]
                     );
