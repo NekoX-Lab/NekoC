@@ -65,7 +65,9 @@ test("function implementation and captured helper parameter ids remain self-cont
   const report = compileFile("virtual/frames.ts", { readFile: () => `
 function sum(n: number) { let saved = n; if (n <= 0) return saved; sum(n - 1); return true ? saved++ : saved; }
 console.log(sum(4));` });
-  assert.ok(report.procedures.some((procedure) => procedure.id.endsWith("-impl")));
+  // saved 跨递归调用存活，改由 liveness 保存/恢复辅助过程处理，不再走 -impl 帧过程。
+  assert.ok(report.procedures.some((procedure) => procedure.id.startsWith("kn-proc-rec-")));
+  assert.ok(!report.procedures.some((procedure) => procedure.id.endsWith("-impl")));
   for (const procedure of report.procedures) {
     const blocks = Object.values(procedure.workspaceData.blocks);
     for (const parameter of procedure.params.filter((parameter) => parameter.type === "String")) {
