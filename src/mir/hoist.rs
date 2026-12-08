@@ -7,10 +7,13 @@
 //!    变量/脚本变量/参数/列表读、全子树纯且循环不变、位于循环必达路径、且满足官方代价模型
 //!    （`cost > 0.63 µs`）的最大公共纯子树（含 `math_arithmetic`、`math_function`、
 //!    `math_round`、`logic_compare`、`logic_operation`、`text_join`、`list_item` 等）。
+//!    在循环内不被写入（含被调用过程写入）的脚本变量（`hoist`/`sink` 影子、前端脚本变量、
+//!    外层 `traverse_number` 值）也作为循环不变叶子处理；外提赋值放在已外提叶子之后、循环之前。
 //!    非必达分支内的读（如 `controls_if` 分支或提前退出后的语句）不提前外提；
 //!    随机数、计时器、传感器、鼠标/键盘等读外部状态积木绝不处理。
-//! 3. **安全 `warp` 区域外提**：未命中外层循环的安全 `warp` 区域（不含异步/让出/未知积木
-//!    或可能让出的过程调用）仍可对其内部循环或 `>= 2` 次必达读取外提。
+//! 3. **安全 `warp` 区域外提与不动点迭代**：未命中外层循环的安全 `warp` 区域（不含异步/让出/
+//!    未知积木或可能让出的过程调用）仍可对其内部循环或 `>= 2` 次必达读取外提；外提过程中
+//!    同步更新可提升脚本变量集合并迭代至不动点（上限 16 轮）。
 //!
 //! 影子变量使用 [`LOCAL_PREFIXES`] 前缀并确认可被 [`super::storage::promote_temporaries`]
 //! 提升为脚本变量；无法提升或遇到不确定积木时保守跳过。
@@ -546,6 +549,9 @@ fn analyze_expr_info(
                     is_cheap_leaf = is_promotable;
                     is_global_var = !is_promotable;
                     !ctx.scan.written_vars.contains(&name)
+                        && (!is_promotable
+                            || (!ctx.scan.unknown_script_written
+                                && !ctx.scan.written_script_vars.contains(&name)))
                         && (ctx.cand_vars.contains(name.as_str()) || is_promotable)
                 }
                 Ok(Some(VarRef::Script(name))) => {
@@ -900,6 +906,7 @@ fn apply_region_hoist(
     workspaces: &mut [Workspace],
     index: usize,
     initial: &BTreeSet<String>,
+    promotable: &mut BTreeSet<String>,
     used_names: &mut HashSet<String>,
     next_id: &mut usize,
     region_id: &str,
@@ -945,10 +952,11 @@ fn apply_region_hoist(
 
     trial.remove_unreachable();
 
-    // 确认 storage::promote_temporaries 一定能把所有影子变量提升成脚本变量。
+    // 确认 storage::promote_temporaries 一定能把所有影子变量提升成脚本变量，并同步刷新可用集合。
     let saved = std::mem::replace(&mut workspaces[index].graph, trial);
-    let promotable = promotable_variables(initial, workspaces);
-    if new_shadows.iter().all(|s| promotable.contains(s)) {
+    let next_promotable = promotable_variables(initial, workspaces);
+    if new_shadows.iter().all(|s| next_promotable.contains(s)) {
+        *promotable = next_promotable;
         new_shadows.len()
     } else {
         workspaces[index].graph = saved;
@@ -964,7 +972,7 @@ fn hoist_in_chain(
     procs: &ProcAnalysis,
     cand_vars: &[String],
     cand_lists: &[String],
-    promotable: &BTreeSet<String>,
+    promotable: &mut BTreeSet<String>,
     initial: &BTreeSet<String>,
     used_names: &mut HashSet<String>,
     next_id: &mut usize,
@@ -980,111 +988,119 @@ fn hoist_in_chain(
         let kind = workspaces[index].graph.kind(&stmt).to_owned();
 
         if is_loop(&kind) {
-            let mut scanner = RegionScanner {
-                graph: &workspaces[index].graph,
-                procs,
-                stmt_guard: HashSet::new(),
-                expr_guard: HashSet::new(),
-                scan: RegionScan::default(),
-            };
-            if scanner.scan_stmt(&stmt) && !scanner.scan.unsafe_region {
-                let var_set: HashSet<&str> = cand_vars.iter().map(String::as_str).collect();
-                let list_set: HashSet<&str> = cand_lists.iter().map(String::as_str).collect();
-                let ctx = InvariantCtx {
-                    scan: &scanner.scan,
-                    cand_vars: &var_set,
-                    cand_lists: &list_set,
-                    promotable,
+            let mut chosen = {
+                let mut scanner = RegionScanner {
+                    graph: &workspaces[index].graph,
+                    procs,
+                    stmt_guard: HashSet::new(),
+                    expr_guard: HashSet::new(),
+                    scan: RegionScan::default(),
                 };
-                let mut memo = HashMap::new();
-                let mut groups = HashMap::new();
-                let mut order = 0;
-                collect_stmt_hits(
-                    &workspaces[index].graph,
-                    &stmt,
-                    &ctx,
-                    &mut memo,
-                    false,
-                    false,
-                    true,
-                    true,
-                    &mut order,
-                    &mut groups,
-                );
-                let mut chosen: Vec<HoistGroup> = groups
-                    .into_values()
-                    .filter(|g| {
-                        g.must_exec
-                            && (g.per_iter_count >= 1 || g.total_count >= 2)
-                            && g.cost > SCRIPT_VAR_READ_COST
-                    })
-                    .collect();
-                chosen.sort_by_key(|g| g.first_order);
-                *hoisted += apply_region_hoist(
-                    workspaces, index, initial, used_names, next_id, &stmt, false, chosen,
-                );
-            }
+                if scanner.scan_stmt(&stmt) && !scanner.scan.unsafe_region {
+                    let var_set: HashSet<&str> = cand_vars.iter().map(String::as_str).collect();
+                    let list_set: HashSet<&str> = cand_lists.iter().map(String::as_str).collect();
+                    let ctx = InvariantCtx {
+                        scan: &scanner.scan,
+                        cand_vars: &var_set,
+                        cand_lists: &list_set,
+                        promotable,
+                    };
+                    let mut memo = HashMap::new();
+                    let mut groups = HashMap::new();
+                    let mut order = 0;
+                    collect_stmt_hits(
+                        &workspaces[index].graph,
+                        &stmt,
+                        &ctx,
+                        &mut memo,
+                        false,
+                        false,
+                        true,
+                        true,
+                        &mut order,
+                        &mut groups,
+                    );
+                    groups
+                        .into_values()
+                        .filter(|g| {
+                            g.must_exec
+                                && (g.per_iter_count >= 1 || g.total_count >= 2)
+                                && g.cost > SCRIPT_VAR_READ_COST
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            chosen.sort_by_key(|g| g.first_order);
+            *hoisted += apply_region_hoist(
+                workspaces, index, initial, promotable, used_names, next_id, &stmt, false, chosen,
+            );
         } else if kind == "warp"
             && let Some(do_head) = workspaces[index]
                 .graph
                 .statement(&stmt, "DO")
                 .map(str::to_owned)
         {
-            let mut scanner = RegionScanner {
-                graph: &workspaces[index].graph,
-                procs,
-                stmt_guard: HashSet::new(),
-                expr_guard: HashSet::new(),
-                scan: RegionScan::default(),
-            };
-            if scanner.scan_chain(Some(&do_head))
-                && !scanner.scan.unsafe_region
-                && !scanner.scan.unsafe_warp
-            {
-                let var_set: HashSet<&str> = cand_vars.iter().map(String::as_str).collect();
-                let list_set: HashSet<&str> = cand_lists.iter().map(String::as_str).collect();
-                let ctx = InvariantCtx {
-                    scan: &scanner.scan,
-                    cand_vars: &var_set,
-                    cand_lists: &list_set,
-                    promotable,
+            let mut chosen = {
+                let mut scanner = RegionScanner {
+                    graph: &workspaces[index].graph,
+                    procs,
+                    stmt_guard: HashSet::new(),
+                    expr_guard: HashSet::new(),
+                    scan: RegionScan::default(),
                 };
-                let mut memo = HashMap::new();
-                let mut groups = HashMap::new();
-                let mut order = 0;
-                collect_chain_hits(
-                    &workspaces[index].graph,
-                    Some(&do_head),
-                    &ctx,
-                    &mut memo,
-                    false,
-                    false,
-                    true,
-                    &mut order,
-                    &mut groups,
-                );
-                let mut chosen: Vec<HoistGroup> = groups
-                    .into_values()
-                    .filter(|g| {
-                        if !g.must_exec {
-                            return false;
-                        }
-                        if g.in_inner_loop {
-                            g.cost > SCRIPT_VAR_READ_COST
-                        } else if g.is_global_var {
-                            g.total_count >= 2
-                        } else if g.is_list_len {
-                            false
-                        } else {
-                            cse_profitable(g.cost, g.total_count)
-                        }
-                    })
-                    .collect();
-                chosen.sort_by_key(|g| g.first_order);
-                *hoisted += apply_region_hoist(
-                    workspaces, index, initial, used_names, next_id, &stmt, true, chosen,
-                );
-            }
+                if scanner.scan_chain(Some(&do_head))
+                    && !scanner.scan.unsafe_region
+                    && !scanner.scan.unsafe_warp
+                {
+                    let var_set: HashSet<&str> = cand_vars.iter().map(String::as_str).collect();
+                    let list_set: HashSet<&str> = cand_lists.iter().map(String::as_str).collect();
+                    let ctx = InvariantCtx {
+                        scan: &scanner.scan,
+                        cand_vars: &var_set,
+                        cand_lists: &list_set,
+                        promotable,
+                    };
+                    let mut memo = HashMap::new();
+                    let mut groups = HashMap::new();
+                    let mut order = 0;
+                    collect_chain_hits(
+                        &workspaces[index].graph,
+                        Some(&do_head),
+                        &ctx,
+                        &mut memo,
+                        false,
+                        false,
+                        true,
+                        &mut order,
+                        &mut groups,
+                    );
+                    groups
+                        .into_values()
+                        .filter(|g| {
+                            if !g.must_exec {
+                                return false;
+                            }
+                            if g.in_inner_loop {
+                                g.cost > SCRIPT_VAR_READ_COST
+                            } else if g.is_global_var {
+                                g.total_count >= 2
+                            } else if g.is_list_len {
+                                false
+                            } else {
+                                cse_profitable(g.cost, g.total_count)
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            chosen.sort_by_key(|g| g.first_order);
+            *hoisted += apply_region_hoist(
+                workspaces, index, initial, promotable, used_names, next_id, &stmt, true, chosen,
+            );
         }
 
         if !matches!(kind.as_str(), "tell" | "sync_tell") && is_control_stmt(&kind) {
@@ -1117,8 +1133,10 @@ fn hoist_in_chain(
     }
 }
 
+const MAX_HOIST_ROUNDS: usize = 16;
+
 /// 对整份报告跑循环不变读与复合纯表达式外提（及安全 `warp` 区域外提），
-/// 返回成功外提的表达式个数。
+/// 迭代至不动点（上限 `MAX_HOIST_ROUNDS`），返回成功外提的表达式个数。
 pub fn hoist_warp_reads(report: &mut Value) -> usize {
     let initial: BTreeSet<String> = report
         .get("initialValues")
@@ -1128,64 +1146,72 @@ pub fn hoist_warp_reads(report: &mut Value) -> usize {
 
     let mut workspaces = Vec::new();
     collect(report, false, &mut workspaces);
-    let procs = ProcAnalysis::analyze(&workspaces);
-    let candidates = analyze_candidates(&workspaces);
-    let promotable = promotable_variables(&initial, &workspaces);
-    let has_mirror = has_mirror_block(&workspaces);
-    let exclusive = collect_exclusive_procs(&workspaces);
-
-    let mut roots: BTreeMap<(usize, String), (usize, String)> = BTreeMap::new();
-    for (index, workspace) in workspaces.iter().enumerate() {
-        if workspace.procedure || (has_mirror && workspace.sprite) {
-            continue;
-        }
-        let graph = &workspace.graph;
-        for root in graph.roots() {
-            if body_of(graph, &root).is_some() && is_non_concurrent_hat(graph.kind(&root)) {
-                let key = (index, root);
-                roots.insert(key.clone(), key);
-            }
-        }
-    }
-    for (proc_root, owner_script) in exclusive.proc_to_owner {
-        roots.insert(proc_root, owner_script);
-    }
-
-    if roots.is_empty() {
-        return 0;
-    }
-
     let mut used_names = collect_used_names(&initial, &workspaces);
     let mut next_id = 0;
     let mut hoisted = 0;
 
-    for ((index, root), owner_script) in roots {
-        let cand_vars = candidates
-            .vars_by_root
-            .get(&owner_script)
-            .cloned()
-            .unwrap_or_default();
-        let cand_lists = candidates
-            .lists_by_root
-            .get(&owner_script)
-            .cloned()
-            .unwrap_or_default();
-        let first = body_head(&workspaces[index].graph, &root);
-        let mut guard = HashSet::new();
-        hoist_in_chain(
-            &mut workspaces,
-            index,
-            first.as_deref(),
-            &procs,
-            &cand_vars,
-            &cand_lists,
-            &promotable,
-            &initial,
-            &mut used_names,
-            &mut next_id,
-            &mut guard,
-            &mut hoisted,
-        );
+    for _ in 0..MAX_HOIST_ROUNDS {
+        let procs = ProcAnalysis::analyze(&workspaces);
+        let candidates = analyze_candidates(&workspaces);
+        let mut promotable = promotable_variables(&initial, &workspaces);
+        let has_mirror = has_mirror_block(&workspaces);
+        let exclusive = collect_exclusive_procs(&workspaces);
+
+        let mut roots: BTreeMap<(usize, String), (usize, String)> = BTreeMap::new();
+        for (index, workspace) in workspaces.iter().enumerate() {
+            if workspace.procedure || (has_mirror && workspace.sprite) {
+                continue;
+            }
+            let graph = &workspace.graph;
+            for root in graph.roots() {
+                if body_of(graph, &root).is_some() && is_non_concurrent_hat(graph.kind(&root)) {
+                    let key = (index, root);
+                    roots.insert(key.clone(), key);
+                }
+            }
+        }
+        for (proc_root, owner_script) in exclusive.proc_to_owner {
+            roots.insert(proc_root, owner_script);
+        }
+
+        if roots.is_empty() {
+            break;
+        }
+
+        let mut round_hoisted = 0;
+        for ((index, root), owner_script) in roots {
+            let cand_vars = candidates
+                .vars_by_root
+                .get(&owner_script)
+                .cloned()
+                .unwrap_or_default();
+            let cand_lists = candidates
+                .lists_by_root
+                .get(&owner_script)
+                .cloned()
+                .unwrap_or_default();
+            let first = body_head(&workspaces[index].graph, &root);
+            let mut guard = HashSet::new();
+            hoist_in_chain(
+                &mut workspaces,
+                index,
+                first.as_deref(),
+                &procs,
+                &cand_vars,
+                &cand_lists,
+                &mut promotable,
+                &initial,
+                &mut used_names,
+                &mut next_id,
+                &mut guard,
+                &mut round_hoisted,
+            );
+        }
+
+        hoisted += round_hoisted;
+        if round_hoisted == 0 {
+            break;
+        }
     }
 
     if hoisted > 0 {

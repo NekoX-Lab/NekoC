@@ -72,8 +72,9 @@ fn propagate_and_fold(report: &mut Value, total_stats: &mut Stats) -> usize {
 }
 
 /// 编译成 Kitten N 时的完整优化：在 [`optimize_report`] 之后，做常量传播与折叠、
-/// 单次使用前推、无用存储删除、CSE，最后把只在一个脚本里用的编译器临时变量改成官方脚本变量
-/// （见 `crate::mir::storage`）。其他输出（工作区 JSON、Kitten 4）不认脚本变量，只用 [`optimize_report`]。
+/// 单次使用前推、无用存储删除、全局写下沉、循环不变读/复合纯表达式外提、CSE（与二次外提），
+/// 最后把只在一个脚本里用的编译器临时变量改成官方脚本变量（见 `crate::mir::storage`）。
+/// 其他输出（工作区 JSON、Kitten 4）不认脚本变量，只用 [`optimize_report`]。
 pub fn optimize_report_for_kn(report: &Value) -> Value {
     let mut report = optimize_report(report);
     let mut total_stats = Stats {
@@ -91,9 +92,10 @@ pub fn optimize_report_for_kn(report: &Value) -> Value {
         propagated += propagate_and_fold(&mut report, &mut total_stats);
     }
     let dead_stores = crate::mir::constprop::eliminate_dead_stores(&mut report);
-    let cse = crate::mir::cse::eliminate_common_subexpressions(&mut report);
     let sunk = crate::mir::sink::sink_globals(&mut report);
-    let hoisted = crate::mir::hoist::hoist_warp_reads(&mut report);
+    let mut hoisted = crate::mir::hoist::hoist_warp_reads(&mut report);
+    let cse = crate::mir::cse::eliminate_common_subexpressions(&mut report);
+    hoisted += crate::mir::hoist::hoist_warp_reads(&mut report);
     let promoted = crate::mir::storage::promote_temporaries(&mut report);
     if let Some(stats) = report
         .get_mut("optimization")
