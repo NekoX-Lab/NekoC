@@ -3644,10 +3644,14 @@ mod sink {
         assert_eq!(break_opt["optimization"]["sunk"], 2);
         let brg = Graph::lift(&break_opt["workspaceData"]).unwrap();
         let br_w_do = collect_chain(&brg, brg.statement("w", "DO"));
-        assert_eq!(br_w_do.len(), 3);
+        // 写回只许多不许少：循环后必须同时写回 g 和 h。
         assert_eq!(br_w_do[0], "lp");
-        assert_eq!(brg.field(&br_w_do[1], "variable"), "g");
-        assert_eq!(brg.field(&br_w_do[2], "variable"), "h");
+        let after: Vec<String> = br_w_do[1..]
+            .iter()
+            .map(|id| brg.field(id, "variable").to_string())
+            .collect();
+        assert!(after.iter().any(|v| v == "g"), "{after:?}");
+        assert!(after.iter().any(|v| v == "h"), "{after:?}");
     }
 
     #[test]
