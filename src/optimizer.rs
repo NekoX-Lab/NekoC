@@ -58,12 +58,39 @@ pub fn optimize_report(report: &Value) -> Value {
     report
 }
 
-/// 编译成 Kitten N 时的完整优化：在 [`optimize_report`] 之后，把只在一个脚本里用的
-/// 编译器临时变量改成官方脚本变量（见 `crate::mir::storage`）。其他输出（工作区 JSON、
-/// Kitten 4）不认脚本变量，只用 [`optimize_report`]。
+fn propagate_and_fold(report: &mut Value, total_stats: &mut Stats) -> usize {
+    let mut propagated = 0;
+    loop {
+        let round = crate::mir::constprop::propagate_constants(report);
+        if round == 0 {
+            break;
+        }
+        propagated += round;
+        optimize_workspaces(report, total_stats);
+    }
+    propagated
+}
+
+/// 编译成 Kitten N 时的完整优化：在 [`optimize_report`] 之后，做常量传播与折叠、
+/// 单次使用前推、无用存储删除、CSE，最后把只在一个脚本里用的编译器临时变量改成官方脚本变量
+/// （见 `crate::mir::storage`）。其他输出（工作区 JSON、Kitten 4）不认脚本变量，只用 [`optimize_report`]。
 pub fn optimize_report_for_kn(report: &Value) -> Value {
     let mut report = optimize_report(report);
+    let mut total_stats = Stats {
+        constant_folded: report["optimization"]["constantFolded"]
+            .as_u64()
+            .unwrap_or(0) as usize,
+        dead_removed: report["optimization"]["deadRemoved"].as_u64().unwrap_or(0) as usize,
+        simplified: report["optimization"]["simplified"].as_u64().unwrap_or(0) as usize,
+    };
+
+    let mut propagated = propagate_and_fold(&mut report, &mut total_stats);
     let forwarded = crate::mir::forward::forward_single_use(&mut report);
+    if forwarded > 0 {
+        optimize_workspaces(&mut report, &mut total_stats);
+        propagated += propagate_and_fold(&mut report, &mut total_stats);
+    }
+    let dead_stores = crate::mir::constprop::eliminate_dead_stores(&mut report);
     let cse = crate::mir::cse::eliminate_common_subexpressions(&mut report);
     let sunk = crate::mir::sink::sink_globals(&mut report);
     let hoisted = crate::mir::hoist::hoist_warp_reads(&mut report);
@@ -72,7 +99,12 @@ pub fn optimize_report_for_kn(report: &Value) -> Value {
         .get_mut("optimization")
         .and_then(Value::as_object_mut)
     {
+        stats.insert("constantFolded".into(), json!(total_stats.constant_folded));
+        stats.insert("deadRemoved".into(), json!(total_stats.dead_removed));
+        stats.insert("simplified".into(), json!(total_stats.simplified));
         stats.insert("forwarded".into(), json!(forwarded));
+        stats.insert("propagated".into(), json!(propagated));
+        stats.insert("deadStores".into(), json!(dead_stores));
         stats.insert("cse".into(), json!(cse));
         stats.insert("sunk".into(), json!(sunk));
         stats.insert("hoisted".into(), json!(hoisted));

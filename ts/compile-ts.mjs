@@ -13,6 +13,7 @@ import { evaluateStaticNumericCall } from "./tsstr-numeric.mjs";
 import { boxedValue, evaluatedChoice, evaluatedStatement, evaluatedValue, lazyChoice, nonNullishBinding, returnChoice, updateValue } from "./control-expressions.mjs";
 import * as controlFlow from "./control-flow.mjs";
 import { jsEquality } from "./js-equality.mjs";
+import { analyzeRecursiveLocals, rewriteRecursiveCalls, shouldOptimizeRecursiveLocals } from "./recursive-frames.mjs";
 import { compileTarget, checkTargetBlock } from "./compile-target.mjs";
 import { lowerTsValues } from "./tsfeat-values.mjs";
 import { lowerTsSequences } from "./tsfeat-sequences.mjs";
@@ -1400,18 +1401,41 @@ class WorkspaceCompiler {
     // 判断能否用脚本变量时要保守：回调（例如 repeatTimes 的箭头函数）里的调用也算，
     // 否则经回调的递归会被漏掉，递归调用会清掉外层调用的脚本变量。
     const deepCalls = new Map();
+    const callbackCalls = new Map();
+    const unsafeRec = new Set();
+    const unsafeApis = new Set(["callProc", "callReporter", "forRange", "tell", "tellAndWait", "syncTell", "setTimeout", "setInterval"]);
     for (const [name, fn] of this.inlineFunctions) {
       const called = new Set();
-      const walk = node => {
+      const cbCalled = new Set();
+      const walk = (node, inCallback) => {
         const helper = this.helperCalls.get(node);
-        if (helper) called.add(helper.name);
-        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && this.inlineFunctions.has(node.expression.text)) {
-          called.add(node.expression.text);
+        if (helper) {
+          called.add(helper.name);
+          if (inCallback) cbCalled.add(helper.name);
         }
-        ts.forEachChild(node, walk);
+        if (ts.isCallExpression(node)) {
+          const rawName = calleeName(node.expression);
+          if (unsafeApis.has(selfApiName(rawName))) unsafeRec.add(name);
+          if (ts.isIdentifier(node.expression) && this.inlineFunctions.has(node.expression.text)) {
+            called.add(node.expression.text);
+            if (inCallback) cbCalled.add(node.expression.text);
+          }
+        }
+        const nextInCallback = inCallback || ts.isFunctionLike(node);
+        ts.forEachChild(node, child => walk(child, nextInCallback));
       };
-      walk(fn.body);
+      walk(fn.body, false);
       deepCalls.set(name, called);
+      callbackCalls.set(name, cbCalled);
+    }
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const [name, targets] of deepCalls) {
+        if (!unsafeRec.has(name) && [...targets].some(t => unsafeRec.has(t))) {
+          unsafeRec.add(name);
+          changed = true;
+        }
+      }
     }
     const reachesDeep = (from, target) => {
       const seen = new Set();
@@ -1425,6 +1449,10 @@ class WorkspaceCompiler {
       }
       return false;
     };
+    this.reachesDeep = reachesDeep;
+    for (const [name, fn] of this.inlineFunctions) {
+      fn.recursive = reachesDeep(name, name);
+    }
     const generated = fn => Number(functionSourceFile(fn).fileName.startsWith("__nekoc_"));
     const functions = [...this.inlineFunctions].sort(([, a], [, b]) => generated(a) - generated(b));
     for (const [name, fn] of functions) {
@@ -1501,22 +1529,43 @@ class WorkspaceCompiler {
       const isUncapturedCallback = /^__cb\d+$/.test(name) && !capturedOwners.has(name);
       fn.scriptLocals = this.target.name !== "kitten4"
         && (!fn.event || isUncapturedCallback) && !fn.capturedEvents?.size
-        && !fn.classGenerated && !this.objectSlots.size && !reachesDeep(name, name);
+        && !fn.classGenerated && !this.objectSlots.size && !fn.recursive;
+      const arrayHelper = name.startsWith("__arr") || name.startsWith("__str_") || /^__(cb|map|filter|forEach|reduce|find|findIndex|some|every)\d+$/.test(name);
+      let callbackRecursive = false;
+      if (fn.recursive) {
+        for (const [otherName, otherFn] of this.inlineFunctions) {
+          if (otherName !== name && !(reachesDeep(name, otherName) && reachesDeep(otherName, name))) continue;
+          if (otherFn.event) { callbackRecursive = true; break; }
+          for (const cbTarget of callbackCalls.get(otherName) ?? []) {
+            if (cbTarget === name || reachesDeep(cbTarget, name)) { callbackRecursive = true; break; }
+          }
+          if (callbackRecursive) break;
+        }
+      }
+      fn.recursiveFrameOpt = this.target.name !== "kitten4"
+        && fn.recursive && !fn.event && !fn.capturedEvents?.size
+        && !fn.classGenerated && !this.objectSlots.size && !arrayHelper
+        && !unsafeRec.has(name) && !callbackRecursive;
     }
     // 函数名被当作值使用（而不是直接调用）时，无法确定调用关系，保守地保留帧列表。
     const sources = new Set([...this.inlineFunctions.values()].map(fn => functionSourceFile(fn)));
     for (const source of sources) {
       const visit = (node) => {
-        if (ts.isIdentifier(node) && this.inlineFunctions.get(node.text)?.scriptLocals
-          && !(ts.isCallExpression(node.parent) && node.parent.expression === node)
-          && !(ts.isFunctionDeclaration(node.parent) && node.parent.name === node)) {
-          this.inlineFunctions.get(node.text).scriptLocals = false;
+        if (ts.isIdentifier(node)) {
+          const targetFn = this.inlineFunctions.get(node.text);
+          if (targetFn && (targetFn.scriptLocals || targetFn.recursiveFrameOpt)
+            && !(ts.isCallExpression(node.parent) && node.parent.expression === node)
+            && !(ts.isFunctionDeclaration(node.parent) && node.parent.name === node)) {
+            targetFn.scriptLocals = false;
+            targetFn.recursiveFrameOpt = false;
+          }
         }
         ts.forEachChild(node, visit);
       };
       visit(source);
     }
     this.planInlineBudget(required);
+    this.functionProceduresById = new Map();
     for (const [name, fn] of this.inlineFunctions) {
       if (!required.has(name)) continue;
       const returnsValue = returnValues.get(name);
@@ -1541,13 +1590,25 @@ class WorkspaceCompiler {
       for (const owner of fn.capturedEvents ?? []) {
         spec.params.push({ id: `${spec.id}-capture-${owner}`, type: "String", name: `__eventFrame_${owner}` });
       }
-      this.functionProcedures.set(name, { fn, spec, returnsValue });
+      const entry = { fn, spec, returnsValue };
+      this.functionProcedures.set(name, entry);
+      this.functionProceduresById.set(spec.id, entry);
     }
   }
 
   // Mutable locals live in a fresh list passed to an internal implementation.
-  // The public procedure allocates that list on every call, including recursion.
-  compileFunctionProcedure({ fn, spec, returnsValue }) {
+  // 递归函数优先按活跃分析去掉外壳和帧列表：未跨可重入调用存活的局部进脚本变量，
+  // 跨调用存活的局部在调用点经辅助参数保存/恢复，仅代价更高或未覆盖情况回退列表帧。
+  compileFunctionProcedure(entry) {
+    if (entry.fn.recursiveFrameOpt) {
+      if (this.compileFunctionProcedureBody(entry, false)) return;
+      this.compileFunctionProcedureBody(entry, true);
+      return;
+    }
+    this.compileFunctionProcedureBody(entry, false);
+  }
+
+  compileFunctionProcedureBody({ fn, spec, returnsValue }, forceFrame = false) {
     const savedFunction = this.currentFunction;
     this.currentFunction = fn;
     const savedStatementEvent = this.currentStatementEvent;
@@ -1563,6 +1624,9 @@ class WorkspaceCompiler {
     const saved = [this.blocks, this.connections, this.expressionBindings, this.inlineCallStack,
       this.rangeBindings, this.loopDepth, this.functionParams, this.tryStack, this.currentProcedureParams,
       this.globalVariables, this.arrayVariables, this.stringVariables];
+    const savedConstStrings = new Map(this.constStringLiterals);
+    const savedArrayDecls = new Map(this.arrayDeclarations);
+    const beforeNextId = this.nextId;
     const savedStatementNode = this.currentStatementNode;
     if (this.target.name === "kitten4") this.currentStatementNode = fn.sourceNode;
     const outerVariables = this.globalVariables;
@@ -1600,7 +1664,7 @@ class WorkspaceCompiler {
     }
     // 局部变量放脚本变量时，函数体直接编译成公开过程（沿用它的参数 id），
     // 不再有实现过程、包装过程和帧列表。
-    const scriptLocals = Boolean(fn.scriptLocals);
+    const scriptLocals = Boolean(fn.scriptLocals) || (Boolean(fn.recursiveFrameOpt) && !forceFrame);
     const implementation = scriptLocals ? { ...spec, params: [...spec.params] } : {
       ...spec, id: `${spec.id}-impl`, name: `${spec.name} (implementation)`,
       params: spec.params.map((param) => ({ ...param, id: `${param.id}-impl` })),
@@ -1665,13 +1729,56 @@ class WorkspaceCompiler {
         || fn.classGenerated && /^__objectTarget\d+$/.test(name);
       const locals = new Set([...this.globalVariables].filter((name) => declared.has(name) || this.invocationLocals?.has(name)
         || (!outerVariables.has(name) && generatedLocal(name))));
+      if (scriptLocals && fn.recursiveFrameOpt && !forceFrame && locals.size > 0) {
+        const specById = new Map();
+        for (const [id, entry] of this.functionProceduresById) specById.set(id, entry.spec);
+        for (const procSpec of this.procedureSpecs.values()) specById.set(procSpec.id, procSpec);
+        const reentrantProcIds = new Set();
+        for (const [id, entry] of this.functionProceduresById) {
+          if (entry.fn.name === fn.name || this.reachesDeep(entry.fn.name, fn.name)) {
+            reentrantProcIds.add(id);
+          }
+        }
+        const analysis = analyzeRecursiveLocals({
+          mainWorkspace: { blocks: this.blocks, connections: this.connections },
+          defId,
+          helperWorkspaces: this.procedures.slice(beforeProcedures),
+          locals,
+          reentrantProcIds,
+          namedVariableBlocks: this.namedVariableBlocks,
+          specById,
+        });
+        if (!analysis.ok || !shouldOptimizeRecursiveLocals({
+          localsCount: locals.size,
+          stats: analysis.stats,
+          liveAtCall: analysis.liveAtCall,
+        })) {
+          this.procedures.length = beforeProcedures;
+          this.constStringLiterals = savedConstStrings;
+          this.arrayDeclarations = savedArrayDecls;
+          for (let id = beforeNextId; id < this.nextId; id++) delete this.sourceMap[`b${id}`];
+          delete this.sourceMap[implementation.id];
+          for (const param of implementation.params) delete this.sourceMap[param.id];
+          return false;
+        }
+        if (analysis.stats.maxLive > 0) {
+          rewriteRecursiveCalls({
+            compiler: this,
+            fn,
+            locals,
+            liveAtCall: analysis.liveAtCall,
+            specById,
+            procHelpers: { procedureMutation, procedureDefinitionShadows, procedureCallMutation, procedureCallShadows },
+          });
+        }
+      }
       // Named-variable APIs can introduce genuine project globals during a
       // procedure compile; only lexical declarations/compiler temps are local.
       for (const name of this.globalVariables) if (!locals.has(name)) outerVariables.add(name);
       const slots = new Map([...locals].map((name, index) => [name, index + 1]));
       if (scriptLocals) {
         this.finishScriptLocalProcedure(fn, implementation, defId, locals, this.procedures.slice(beforeProcedures), outerVariables);
-        return;
+        return true;
       }
       if (fn.event) this.eventSlots.set(fn.name, slots);
       const rewrite = (workspace, parameterId, params) => {
@@ -1776,6 +1883,7 @@ class WorkspaceCompiler {
         params: spec.params,
         workspaceData: { blocks: this.blocks, connections: this.connections, comments: {} },
       });
+      return true;
     } finally {
       this.currentFunction = savedFunction;
       this.currentStatementEvent = savedStatementEvent;
