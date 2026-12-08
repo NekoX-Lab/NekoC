@@ -35,24 +35,37 @@ pub(super) fn is_user_variable(name: &str) -> bool {
 }
 
 pub(super) fn is_frontend_global(name: &str) -> bool {
-    if matches!(name, "__nekocObjectHeap" | "__nekoc_ready" | "__discard") {
+    if matches!(
+        name,
+        "__nekocObjectHeap" | "__nekoc_ready" | "__discard" | "__discardTimer"
+    ) {
         return true;
     }
     for prefix in [
-        "__flow_",
         "__objectTarget",
         "__tsfeatSequence",
         "__choiceValue",
+        "__arrDestructure",
     ] {
         if let Some(rest) = name.strip_prefix(prefix) {
             return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
         }
+    }
+    if let Some(rest) = name.strip_prefix("__flow_") {
+        let digits = rest
+            .strip_suffix("_value")
+            .or_else(|| rest.strip_suffix("_case"))
+            .unwrap_or(rest);
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
     }
     name.starts_with("__nekocClass_")
         || name.starts_with("__nekocMap_")
         || name.starts_with("__tsfeatMethods")
         || name.starts_with("__nekoc_local_")
         || name.starts_with("__nekocBit_")
+        || name.starts_with("__pd_")
+        || name.starts_with("__pf_")
+        || name.starts_with("__pc_")
 }
 
 pub(super) fn is_sinkable_var_name(name: &str) -> bool {
@@ -803,54 +816,6 @@ fn build_copy_stmt(graph: &mut Graph, target: &str, source: &str) -> String {
     build_copy_stmt_with_prefix(graph, "kn-sink", target, source)
 }
 
-fn stmt_writes_by_index(
-    graph: &Graph,
-    stmt: &str,
-    shadow_to_idx: &BTreeMap<String, usize>,
-    p_set: &BTreeSet<String>,
-    proc_any_writes: &HashMap<String, Vec<bool>>,
-    out: &mut [bool],
-) {
-    let mut stack = vec![stmt.to_owned()];
-    let mut visited = HashSet::new();
-    while let Some(id) = stack.pop() {
-        if !visited.insert(id.clone()) || graph.block(&id).is_none() {
-            continue;
-        }
-        let kind = graph.kind(&id);
-        if is_write(kind)
-            && let Some(&idx) = shadow_to_idx.get(graph.field(&id, "variable"))
-        {
-            out[idx] = true;
-        }
-        if matches!(
-            kind,
-            "procedures_2_callreturn" | "procedures_2_callnoreturn"
-        ) && let Some(target) = call_target(graph, &id)
-            && p_set.contains(target)
-            && let Some(pw) = proc_any_writes.get(target)
-        {
-            for (o, &w) in out.iter_mut().zip(pw.iter()) {
-                *o |= w;
-            }
-        }
-        let skip_stmts = matches!(kind, "tell" | "sync_tell");
-        for edge in graph.edges(&id) {
-            match edge.slot() {
-                Slot::Input(_) => stack.push(edge.child.clone()),
-                Slot::Statement(_) if !skip_stmts => {
-                    let mut cur = Some(edge.child.clone());
-                    while let Some(s) = cur {
-                        stack.push(s.clone());
-                        cur = graph.next(&s).map(str::to_owned);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct LoopCtx {
     in_warp: bool,
@@ -858,20 +823,27 @@ struct LoopCtx {
     innermost_loop_is_warp: Option<bool>,
 }
 
+#[derive(Clone, Copy)]
 struct ProcessEnv<'a> {
     vars: &'a [String],
     shadows: &'a [String],
     shadow_to_idx: &'a BTreeMap<String, usize>,
     p_set: &'a BTreeSet<String>,
-    proc_any_writes: &'a HashMap<String, Vec<bool>>,
     writes_on_return: &'a HashMap<String, Vec<bool>>,
+    passthrough_on_return: &'a HashMap<String, bool>,
     in_proc: bool,
     emit: bool,
 }
 
 struct ProcessState<'a> {
     dirty: &'a mut Vec<bool>,
+    passthrough: &'a mut bool,
     exit_dirty: &'a mut [bool],
+    exit_passthrough: &'a mut bool,
+    break_dirty: &'a mut [bool],
+    break_passthrough: &'a mut bool,
+    continue_dirty: &'a mut [bool],
+    continue_passthrough: &'a mut bool,
     entry_dirty: &'a mut HashMap<String, Vec<bool>>,
 }
 
@@ -881,10 +853,9 @@ fn flush_before(
     vars: &[String],
     shadows: &[String],
     dirty: &mut [bool],
-    indices: &[usize],
     emit: bool,
 ) {
-    for &i in indices {
+    for i in 0..vars.len() {
         if dirty[i] {
             if emit {
                 let flush = build_copy_stmt(graph, &vars[i], &shadows[i]);
@@ -926,7 +897,6 @@ fn process_chain(
     state: &mut ProcessState<'_>,
     ctx: LoopCtx,
 ) -> Option<String> {
-    let all_indices: Vec<usize> = (0..env.vars.len()).collect();
     let mut current = first.map(str::to_owned);
     let mut tail: Option<String> = None;
     let mut guard = HashSet::new();
@@ -944,15 +914,8 @@ fn process_chain(
             || ((is_break(&kind) || is_continue(&kind))
                 && ctx.innermost_loop_is_warp == Some(false))
         {
-            flush_before(
-                graph,
-                &stmt,
-                env.vars,
-                env.shadows,
-                state.dirty,
-                &all_indices,
-                env.emit,
-            );
+            flush_before(graph, &stmt, env.vars, env.shadows, state.dirty, env.emit);
+            *state.passthrough = false;
         }
 
         let stmt_calls = collect_stmt_p_calls(graph, &stmt, env.p_set);
@@ -977,8 +940,21 @@ fn process_chain(
                     }
                 }
             }
-            for (d, &u) in state.dirty.iter_mut().zip(union_calls_dirty.iter()) {
-                *d |= u;
+            // 单次无条件调用会先写回全部入参脏集合：若过程在所有返回路径都必定写回过，
+            // 调用点在过程返回后只需保留过程自身返回时可能仍脏的集合。
+            let clears_caller_dirty = stmt_calls.len() == 1
+                && kind != "controls_if"
+                && env
+                    .passthrough_on_return
+                    .get(&stmt_calls[0])
+                    .is_some_and(|&pt| !pt);
+            if clears_caller_dirty {
+                *state.dirty = union_calls_dirty;
+                *state.passthrough = false;
+            } else {
+                for (d, &u) in state.dirty.iter_mut().zip(union_calls_dirty.iter()) {
+                    *d |= u;
+                }
             }
         }
 
@@ -996,15 +972,24 @@ fn process_chain(
                 .iter()
                 .any(|e| e.slot() == Slot::Statement("ELSE".into()));
             let mut branch_dirties = Vec::with_capacity(branches.len());
+            let mut branch_pts = Vec::with_capacity(branches.len());
             for head in branches {
                 let mut branch_dirty = state.dirty.clone();
+                let mut branch_pt = *state.passthrough;
                 let mut branch_state = ProcessState {
                     dirty: &mut branch_dirty,
+                    passthrough: &mut branch_pt,
                     exit_dirty: state.exit_dirty,
+                    exit_passthrough: state.exit_passthrough,
+                    break_dirty: state.break_dirty,
+                    break_passthrough: state.break_passthrough,
+                    continue_dirty: state.continue_dirty,
+                    continue_passthrough: state.continue_passthrough,
                     entry_dirty: state.entry_dirty,
                 };
                 process_chain(graph, Some(&head), env, &mut branch_state, ctx);
                 branch_dirties.push(branch_dirty);
+                branch_pts.push(branch_pt);
             }
             for (i, slot_dirty) in state.dirty.iter_mut().enumerate() {
                 let any_branch = branch_dirties.iter().any(|b| b[i]);
@@ -1014,6 +999,12 @@ fn process_chain(
                     *slot_dirty || any_branch
                 };
             }
+            let any_branch_pt = branch_pts.iter().any(|&p| p);
+            *state.passthrough = if has_else {
+                any_branch_pt
+            } else {
+                *state.passthrough || any_branch_pt
+            };
         } else if kind == "warp" {
             if let Some(do_head) = graph.statement(&stmt, "DO").map(str::to_owned) {
                 process_chain(
@@ -1028,33 +1019,25 @@ fn process_chain(
                 );
             }
         } else if is_loop(&kind) {
-            let dirty_before_do = state.dirty.clone();
-            let mut body_writes = vec![false; env.vars.len()];
-            stmt_writes_by_index(
-                graph,
-                &stmt,
-                env.shadow_to_idx,
-                env.p_set,
-                env.proc_any_writes,
-                &mut body_writes,
-            );
-            let mut body_dirty: Vec<bool> = if ctx.in_warp {
-                state
-                    .dirty
-                    .iter()
-                    .zip(body_writes.iter())
-                    .map(|(&d, &w)| d || w)
-                    .collect()
-            } else {
-                state.dirty.clone()
-            };
-            let mut body_tail = graph
-                .statement(&stmt, "DO")
-                .map(str::to_owned)
-                .and_then(|h| {
+            let n = env.vars.len();
+            let do_head = graph.statement(&stmt, "DO").map(str::to_owned);
+            if !ctx.in_warp {
+                let mut body_dirty = vec![false; n];
+                let mut body_pt = false;
+                let mut body_break = vec![false; n];
+                let mut body_break_pt = false;
+                let mut body_continue = vec![false; n];
+                let mut body_continue_pt = false;
+                let mut body_tail = do_head.and_then(|h| {
                     let mut body_state = ProcessState {
                         dirty: &mut body_dirty,
+                        passthrough: &mut body_pt,
                         exit_dirty: state.exit_dirty,
+                        exit_passthrough: state.exit_passthrough,
+                        break_dirty: &mut body_break,
+                        break_passthrough: &mut body_break_pt,
+                        continue_dirty: &mut body_continue,
+                        continue_passthrough: &mut body_continue_pt,
                         entry_dirty: state.entry_dirty,
                     };
                     process_chain(
@@ -1063,13 +1046,12 @@ fn process_chain(
                         env,
                         &mut body_state,
                         LoopCtx {
-                            in_warp: ctx.in_warp,
-                            in_warp_loop: ctx.in_warp,
-                            innermost_loop_is_warp: Some(ctx.in_warp),
+                            in_warp: false,
+                            in_warp_loop: false,
+                            innermost_loop_is_warp: Some(false),
                         },
                     )
                 });
-            if !ctx.in_warp {
                 flush_after(
                     graph,
                     &mut body_tail,
@@ -1078,31 +1060,151 @@ fn process_chain(
                     &mut body_dirty,
                     env.emit,
                 );
-                *state.dirty = dirty_before_do;
+                state.dirty.fill(false);
+                *state.passthrough = false;
+            } else if let Some(ref h) = do_head {
+                let mut loop_entry = state.dirty.clone();
+                let mut loop_entry_pt = *state.passthrough;
+                let mut iter_env = *env;
+                iter_env.emit = false;
+                let (final_entry, final_entry_pt) = loop {
+                    let mut iter_dirty = loop_entry.clone();
+                    let mut iter_pt = loop_entry_pt;
+                    let mut dummy_exit = vec![false; n];
+                    let mut dummy_exit_pt = false;
+                    let mut iter_break = vec![false; n];
+                    let mut iter_break_pt = false;
+                    let mut iter_continue = vec![false; n];
+                    let mut iter_continue_pt = false;
+                    let mut dummy_entry_dirty = HashMap::new();
+                    let mut body_state = ProcessState {
+                        dirty: &mut iter_dirty,
+                        passthrough: &mut iter_pt,
+                        exit_dirty: &mut dummy_exit,
+                        exit_passthrough: &mut dummy_exit_pt,
+                        break_dirty: &mut iter_break,
+                        break_passthrough: &mut iter_break_pt,
+                        continue_dirty: &mut iter_continue,
+                        continue_passthrough: &mut iter_continue_pt,
+                        entry_dirty: &mut dummy_entry_dirty,
+                    };
+                    process_chain(
+                        graph,
+                        Some(h),
+                        &iter_env,
+                        &mut body_state,
+                        LoopCtx {
+                            in_warp: true,
+                            in_warp_loop: true,
+                            innermost_loop_is_warp: Some(true),
+                        },
+                    );
+                    let mut next_entry = state.dirty.clone();
+                    for i in 0..n {
+                        next_entry[i] |= iter_dirty[i] || iter_continue[i];
+                    }
+                    let next_pt = *state.passthrough || iter_pt || iter_continue_pt;
+                    if next_entry == loop_entry && next_pt == loop_entry_pt {
+                        break (loop_entry, loop_entry_pt);
+                    }
+                    loop_entry = next_entry;
+                    loop_entry_pt = next_pt;
+                };
+
+                let mut body_dirty = final_entry;
+                let mut body_pt = final_entry_pt;
+                let mut body_break = vec![false; n];
+                let mut body_break_pt = false;
+                let mut body_continue = vec![false; n];
+                let mut body_continue_pt = false;
+                let mut body_state = ProcessState {
+                    dirty: &mut body_dirty,
+                    passthrough: &mut body_pt,
+                    exit_dirty: state.exit_dirty,
+                    exit_passthrough: state.exit_passthrough,
+                    break_dirty: &mut body_break,
+                    break_passthrough: &mut body_break_pt,
+                    continue_dirty: &mut body_continue,
+                    continue_passthrough: &mut body_continue_pt,
+                    entry_dirty: state.entry_dirty,
+                };
+                process_chain(
+                    graph,
+                    Some(h),
+                    env,
+                    &mut body_state,
+                    LoopCtx {
+                        in_warp: true,
+                        in_warp_loop: true,
+                        innermost_loop_is_warp: Some(true),
+                    },
+                );
+
+                let mut exit_d = if kind == "repeat_forever" {
+                    body_break
+                } else {
+                    let mut d = state.dirty.clone();
+                    for i in 0..n {
+                        d[i] |= body_dirty[i] || body_break[i];
+                    }
+                    d
+                };
+                let exit_pt = if kind == "repeat_forever" {
+                    body_break_pt
+                } else {
+                    *state.passthrough || body_pt || body_break_pt
+                };
+
+                if !ctx.in_warp_loop {
+                    flush_after(
+                        graph,
+                        &mut tail,
+                        env.vars,
+                        env.shadows,
+                        &mut exit_d,
+                        env.emit,
+                    );
+                    state.dirty.fill(false);
+                    *state.passthrough = false;
+                } else {
+                    *state.dirty = exit_d;
+                    *state.passthrough = exit_pt;
+                }
             } else if !ctx.in_warp_loop {
-                let flushed_mask = body_dirty.clone();
                 flush_after(
                     graph,
                     &mut tail,
                     env.vars,
                     env.shadows,
-                    &mut body_dirty,
+                    state.dirty,
                     env.emit,
                 );
-                for (i, &flushed) in flushed_mask.iter().enumerate() {
-                    if flushed {
-                        state.dirty[i] = false;
-                    }
-                }
-            } else {
-                for (i, d) in state.dirty.iter_mut().enumerate() {
-                    *d = *d || body_dirty[i];
-                }
+                *state.passthrough = false;
             }
         } else if is_write(&kind) {
             if let Some(&idx) = env.shadow_to_idx.get(graph.field(&stmt, "variable")) {
                 state.dirty[idx] = true;
             }
+        } else if is_break(&kind) {
+            if ctx.innermost_loop_is_warp == Some(true) {
+                for (b, &d) in state.break_dirty.iter_mut().zip(state.dirty.iter()) {
+                    *b |= d;
+                }
+                *state.break_passthrough |= *state.passthrough;
+            }
+            state.dirty.fill(false);
+            *state.passthrough = false;
+            break;
+        } else if is_continue(&kind) {
+            if ctx.innermost_loop_is_warp == Some(true) {
+                for (c, &d) in state.continue_dirty.iter_mut().zip(state.dirty.iter()) {
+                    *c |= d;
+                }
+                *state.continue_passthrough |= *state.passthrough;
+            }
+            state.dirty.fill(false);
+            *state.passthrough = false;
+            break;
         } else if is_terminating_stmt(graph, &stmt) {
             if env.in_proc
                 && matches!(
@@ -1113,8 +1215,11 @@ fn process_chain(
                 for (e, &d) in state.exit_dirty.iter_mut().zip(state.dirty.iter()) {
                     *e |= d;
                 }
+                *state.exit_passthrough |= *state.passthrough;
             }
             state.dirty.fill(false);
+            *state.passthrough = false;
+            break;
         }
 
         current = next;
@@ -1231,48 +1336,41 @@ pub fn sink_globals(report: &mut Value) -> usize {
         let n = chosen.len();
         let topo = analyzed.exclusive.topo_order(&p_set);
 
-        // 1. 计算每个过程是否写过各影子变量，以及从过程返回时各影子是否可能仍为脏。
-        let mut proc_any_writes: HashMap<String, Vec<bool>> = HashMap::new();
+        // 1. 计算从过程返回时各影子是否可能仍为脏，以及过程是否在所有返回路径都写回过。
         let mut writes_on_return: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut passthrough_on_return: HashMap<String, bool> = HashMap::new();
         for p in topo.iter().rev() {
             let (p_ws, ref p_root) = analyzed.exclusive.valid_procs[p];
             let p_graph = &mut trials.get_mut(&p_ws).unwrap().clone();
-            let mut any_w = vec![false; n];
             let p_first = body_head(p_graph, p_root);
-            let mut cur = p_first.clone();
-            let mut guard = HashSet::new();
-            while let Some(stmt) = cur {
-                if !guard.insert(stmt.clone()) {
-                    break;
-                }
-                stmt_writes_by_index(
-                    p_graph,
-                    &stmt,
-                    &shadow_to_idx,
-                    &p_set,
-                    &proc_any_writes,
-                    &mut any_w,
-                );
-                cur = p_graph.next(&stmt).map(str::to_owned);
-            }
-            proc_any_writes.insert(p.clone(), any_w);
-
             let mut dirty = vec![false; n];
+            let mut passthrough = true;
             let mut exit_dirty = vec![false; n];
+            let mut exit_passthrough = false;
+            let mut break_dirty = vec![false; n];
+            let mut break_passthrough = false;
+            let mut continue_dirty = vec![false; n];
+            let mut continue_passthrough = false;
             let mut unused_entry = HashMap::new();
             let env = ProcessEnv {
                 vars: &chosen,
                 shadows: &shadows,
                 shadow_to_idx: &shadow_to_idx,
                 p_set: &p_set,
-                proc_any_writes: &proc_any_writes,
                 writes_on_return: &writes_on_return,
+                passthrough_on_return: &passthrough_on_return,
                 in_proc: true,
                 emit: false,
             };
             let mut state = ProcessState {
                 dirty: &mut dirty,
+                passthrough: &mut passthrough,
                 exit_dirty: &mut exit_dirty,
+                exit_passthrough: &mut exit_passthrough,
+                break_dirty: &mut break_dirty,
+                break_passthrough: &mut break_passthrough,
+                continue_dirty: &mut continue_dirty,
+                continue_passthrough: &mut continue_passthrough,
                 entry_dirty: &mut unused_entry,
             };
             process_chain(
@@ -1289,7 +1387,9 @@ pub fn sink_globals(report: &mut Value) -> usize {
             for (e, &d) in exit_dirty.iter_mut().zip(dirty.iter()) {
                 *e |= d;
             }
+            exit_passthrough |= passthrough;
             writes_on_return.insert(p.clone(), exit_dirty);
+            passthrough_on_return.insert(p.clone(), exit_passthrough);
         }
 
         // 2. 自顶向下在 S 与 P(S) 中插入写回。
@@ -1297,20 +1397,32 @@ pub fn sink_globals(report: &mut Value) -> usize {
         {
             let s_graph = trials.get_mut(&index).unwrap();
             let mut dirty = vec![false; n];
+            let mut passthrough = false;
             let mut unused_exit = vec![false; n];
+            let mut unused_exit_pt = false;
+            let mut unused_break = vec![false; n];
+            let mut unused_break_pt = false;
+            let mut unused_continue = vec![false; n];
+            let mut unused_continue_pt = false;
             let env = ProcessEnv {
                 vars: &chosen,
                 shadows: &shadows,
                 shadow_to_idx: &shadow_to_idx,
                 p_set: &p_set,
-                proc_any_writes: &proc_any_writes,
                 writes_on_return: &writes_on_return,
+                passthrough_on_return: &passthrough_on_return,
                 in_proc: false,
                 emit: true,
             };
             let mut state = ProcessState {
                 dirty: &mut dirty,
+                passthrough: &mut passthrough,
                 exit_dirty: &mut unused_exit,
+                exit_passthrough: &mut unused_exit_pt,
+                break_dirty: &mut unused_break,
+                break_passthrough: &mut unused_break_pt,
+                continue_dirty: &mut unused_continue,
+                continue_passthrough: &mut unused_continue_pt,
                 entry_dirty: &mut entry_dirty,
             };
             let mut script_tail = process_chain(
@@ -1342,20 +1454,32 @@ pub fn sink_globals(report: &mut Value) -> usize {
                 .get(p)
                 .cloned()
                 .unwrap_or_else(|| vec![false; n]);
+            let mut passthrough = false;
             let mut unused_exit = vec![false; n];
+            let mut unused_exit_pt = false;
+            let mut unused_break = vec![false; n];
+            let mut unused_break_pt = false;
+            let mut unused_continue = vec![false; n];
+            let mut unused_continue_pt = false;
             let env = ProcessEnv {
                 vars: &chosen,
                 shadows: &shadows,
                 shadow_to_idx: &shadow_to_idx,
                 p_set: &p_set,
-                proc_any_writes: &proc_any_writes,
                 writes_on_return: &writes_on_return,
+                passthrough_on_return: &passthrough_on_return,
                 in_proc: true,
                 emit: true,
             };
             let mut state = ProcessState {
                 dirty: &mut dirty,
+                passthrough: &mut passthrough,
                 exit_dirty: &mut unused_exit,
+                exit_passthrough: &mut unused_exit_pt,
+                break_dirty: &mut unused_break,
+                break_passthrough: &mut unused_break_pt,
+                continue_dirty: &mut unused_continue,
+                continue_passthrough: &mut unused_continue_pt,
                 entry_dirty: &mut entry_dirty,
             };
             process_chain(
