@@ -1,17 +1,23 @@
-//! 全局写下沉（安全子集）：只对单个非并发事件脚本独享、且无过程/显示/其他脚本引用的
-//! 用户全局变量，在脚本开头加载到影子脚本变量，脚本内改写为读写影子变量，并在脚本末尾、
-//! 显式让出/等待、过程调用、非 warp 循环体末尾与 warp 循环结束处插回全局变量。
+//! 全局写下沉（安全子集 + 单脚本调用过程）：
+//! 对单个非并发事件脚本 `S` 及其独占的非递归被调过程集合 `P(S)` 独享、
+//! 且无其他脚本/非独占或递归过程/显示积木/`tell`/不可达积木引用的全局变量
+//! （用户变量或已确认的前端普通全局变量），在 `S` 开头加载到影子脚本变量，
+//! `S` 和 `P(S)` 内的读写改写为影子变量，并在 `S` 末尾、显式让出/等待、
+//! `S` 或 `P(S)` 内的 `stop`、调用 `P(S)` 以外过程前、非 warp 循环体末尾与
+//! `break`/`continue` 前、以及最外层 warp 循环结束处插回全局变量；调用 `P(S)`
+//! 内部过程前不再写回。
 //!
 //! 影子变量使用 [`LOCAL_PREFIXES`] 前缀并确保后续 [`super::storage::promote_temporaries`]
 //! 能够将其提升为脚本变量；无法提升或控制流不确定时保守跳过。
 use super::cse::collect_used_names;
-use super::storage::{
-    Body, LOCAL_PREFIXES, Workspace, body_of, collect, is_descriptor, promotable_variables,
-    subtree, write_back,
+pub(super) use super::storage::{
+    Body, ExclusiveProcs, LOCAL_PREFIXES, Workspace, body_of, call_target, collect,
+    collect_tell_body_field, has_mirror_block, is_descriptor, is_non_concurrent_hat,
+    promotable_variables, subtree, write_back,
 };
 use super::{Graph, Slot};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 fn is_access(kind: &str) -> bool {
     matches!(kind, "variables_get" | "variables_set" | "change_variables")
@@ -28,6 +34,34 @@ pub(super) fn is_user_variable(name: &str) -> bool {
         && !LOCAL_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
+pub(super) fn is_frontend_global(name: &str) -> bool {
+    if matches!(name, "__nekocObjectHeap" | "__nekoc_ready" | "__discard") {
+        return true;
+    }
+    for prefix in [
+        "__flow_",
+        "__objectTarget",
+        "__tsfeatSequence",
+        "__choiceValue",
+    ] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
+    name.starts_with("__nekocClass_")
+        || name.starts_with("__nekocMap_")
+        || name.starts_with("__tsfeatMethods")
+        || name.starts_with("__nekoc_local_")
+        || name.starts_with("__nekocBit_")
+}
+
+pub(super) fn is_sinkable_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && !is_descriptor(name)
+        && !LOCAL_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        && (!name.starts_with("__") || is_frontend_global(name))
+}
+
 pub(super) fn is_loop(kind: &str) -> bool {
     matches!(
         kind,
@@ -37,10 +71,6 @@ pub(super) fn is_loop(kind: &str) -> bool {
             | "controls_while"
             | "traverse_number"
     )
-}
-
-pub(super) fn is_non_concurrent_hat(kind: &str) -> bool {
-    kind == "on_running_group_activated"
 }
 
 fn is_break(kind: &str) -> bool {
@@ -198,67 +228,55 @@ fn is_yield_or_call_stmt_kind(kind: &str) -> bool {
         )
 }
 
-fn is_flush_before_stmt(graph: &Graph, stmt: &str) -> bool {
-    let kind = graph.kind(stmt);
-    if is_yield_or_call_stmt_kind(kind) {
-        return true;
+fn expr_has_external_call_or_async(graph: &Graph, root: &str, p_set: &BTreeSet<String>) -> bool {
+    let mut pending = vec![root.to_owned()];
+    let mut visited = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id.clone()) || graph.block(&id).is_none() {
+            continue;
+        }
+        let kind = graph.kind(&id);
+        if kind == "procedures_2_callreturn" {
+            if !call_target(graph, &id).is_some_and(|t| p_set.contains(t)) {
+                return true;
+            }
+        } else if is_async_or_call_leaf(kind) {
+            return true;
+        }
+        for edge in graph.edges(&id) {
+            if matches!(edge.slot(), Slot::Input(_)) {
+                pending.push(edge.child.clone());
+            }
+        }
     }
-    graph
-        .edges(stmt)
-        .iter()
-        .any(|e| matches!(e.slot(), Slot::Input(_)) && expr_has_call_or_async(graph, &e.child))
+    false
 }
 
-pub(super) fn has_mirror_block(workspaces: &[Workspace]) -> bool {
-    workspaces.iter().any(|w| {
-        w.graph.ids().into_iter().any(|id| {
-            matches!(
-                w.graph.kind(&id),
-                "mirror" | "start_as_clone" | "start_as_a_mirror"
-            )
-        })
+fn is_flush_before_stmt(
+    graph: &Graph,
+    stmt: &str,
+    p_set: &BTreeSet<String>,
+    in_proc: bool,
+) -> bool {
+    let kind = graph.kind(stmt);
+    let skip_kind_flush = (in_proc
+        && matches!(kind, "_return_statement" | "procedures_2_return_value"))
+        || (kind == "procedures_2_callnoreturn"
+            && call_target(graph, stmt).is_some_and(|t| p_set.contains(t)));
+    if !skip_kind_flush && is_yield_or_call_stmt_kind(kind) {
+        return true;
+    }
+    graph.edges(stmt).iter().any(|e| {
+        matches!(e.slot(), Slot::Input(_))
+            && expr_has_external_call_or_async(graph, &e.child, p_set)
     })
 }
 
-pub(super) fn collect_sprite_workspace_indices(
-    value: &Value,
-    in_sprites: bool,
-    index: &mut usize,
-    out: &mut HashSet<usize>,
-) {
-    match value {
-        Value::Object(map) => {
-            if map.get("workspaceData").and_then(Graph::lift).is_some() {
-                if in_sprites {
-                    out.insert(*index);
-                }
-                *index += 1;
-            }
-            for (key, child) in map {
-                if key != "workspaceData" {
-                    collect_sprite_workspace_indices(
-                        child,
-                        in_sprites || key == "sprites",
-                        index,
-                        out,
-                    );
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_sprite_workspace_indices(item, in_sprites, index, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(super) fn collect_tell_body_field(
+fn collect_calls_in_expr(
     graph: &Graph,
     root: &str,
-    field: &str,
-    pinned: &mut BTreeSet<String>,
+    p_set: &BTreeSet<String>,
+    out: &mut Vec<String>,
 ) {
     let mut pending = vec![root.to_owned()];
     let mut visited = HashSet::new();
@@ -266,31 +284,110 @@ pub(super) fn collect_tell_body_field(
         if !visited.insert(id.clone()) || graph.block(&id).is_none() {
             continue;
         }
-        if matches!(graph.kind(&id), "tell" | "sync_tell") {
-            for edge in graph.edges(&id) {
-                if matches!(edge.slot(), Slot::Statement(_)) {
-                    for inner in subtree(graph, &edge.child) {
-                        if let Some(name) = graph
-                            .block(&inner)
-                            .and_then(|b| b.get("fields"))
-                            .and_then(|f| f.get(field))
-                            .and_then(Value::as_str)
-                        {
-                            pinned.insert(name.to_owned());
-                        }
-                    }
-                }
-            }
+        if matches!(
+            graph.kind(&id),
+            "procedures_2_callreturn" | "procedures_2_callnoreturn"
+        ) && let Some(target) = call_target(graph, &id)
+            && p_set.contains(target)
+        {
+            out.push(target.to_owned());
         }
         for edge in graph.edges(&id) {
-            pending.push(edge.child.clone());
+            if matches!(edge.slot(), Slot::Input(_)) {
+                pending.push(edge.child.clone());
+            }
         }
     }
 }
 
-fn loop_written_vars(graph: &Graph, root: &str, candidates: &BTreeSet<String>) -> BTreeSet<String> {
-    let mut written = BTreeSet::new();
-    let mut pending: Vec<(String, bool)> = vec![(root.to_owned(), false)];
+fn collect_stmt_p_calls(graph: &Graph, stmt: &str, p_set: &BTreeSet<String>) -> Vec<String> {
+    let mut calls = Vec::new();
+    for edge in graph.edges(stmt) {
+        if matches!(edge.slot(), Slot::Input(_)) {
+            collect_calls_in_expr(graph, &edge.child, p_set, &mut calls);
+        }
+    }
+    if graph.kind(stmt) == "procedures_2_callnoreturn"
+        && let Some(target) = call_target(graph, stmt)
+        && p_set.contains(target)
+    {
+        calls.push(target.to_owned());
+    }
+    calls
+}
+
+fn collect_called_in_loop_for_graph(
+    graph: &Graph,
+    first: Option<&str>,
+    initial_in_loop: bool,
+    p_set: &BTreeSet<String>,
+    called_in_loop: &mut BTreeSet<String>,
+) {
+    let mut stack = vec![(first.map(str::to_owned), initial_in_loop)];
+    let mut visited = HashSet::new();
+    while let Some((head, in_loop)) = stack.pop() {
+        let mut current = head;
+        while let Some(stmt) = current {
+            if !visited.insert((stmt.clone(), in_loop)) {
+                break;
+            }
+            if in_loop {
+                for target in collect_stmt_p_calls(graph, &stmt, p_set) {
+                    called_in_loop.insert(target);
+                }
+            }
+            let kind = graph.kind(&stmt);
+            if !matches!(kind, "tell" | "sync_tell") {
+                let child_in_loop = in_loop || is_loop(kind);
+                for edge in graph.edges(&stmt) {
+                    if matches!(edge.slot(), Slot::Statement(_)) {
+                        stack.push((Some(edge.child.clone()), child_in_loop));
+                    }
+                }
+            }
+            current = graph.next(&stmt).map(str::to_owned);
+        }
+    }
+}
+
+fn compute_called_in_loop(
+    workspaces: &[Workspace],
+    script: &(usize, String),
+    p_set: &BTreeSet<String>,
+    exclusive: &ExclusiveProcs,
+) -> BTreeSet<String> {
+    let mut called_in_loop = BTreeSet::new();
+    let s_graph = &workspaces[script.0].graph;
+    collect_called_in_loop_for_graph(
+        s_graph,
+        body_head(s_graph, &script.1).as_deref(),
+        false,
+        p_set,
+        &mut called_in_loop,
+    );
+    for proc_id in exclusive.topo_order(p_set) {
+        let (p_ws, p_root) = &exclusive.valid_procs[&proc_id];
+        let p_graph = &workspaces[*p_ws].graph;
+        let start_in_loop = called_in_loop.contains(&proc_id);
+        collect_called_in_loop_for_graph(
+            p_graph,
+            body_head(p_graph, p_root).as_deref(),
+            start_in_loop,
+            p_set,
+            &mut called_in_loop,
+        );
+    }
+    called_in_loop
+}
+
+fn loop_written_vars_in_graph(
+    graph: &Graph,
+    root: &str,
+    initial_in_loop: bool,
+    candidates: &BTreeSet<String>,
+    written: &mut BTreeSet<String>,
+) {
+    let mut pending: Vec<(String, bool)> = vec![(root.to_owned(), initial_in_loop)];
     let mut visited = HashSet::new();
     while let Some((id, in_loop)) = pending.pop() {
         if !visited.insert((id.clone(), in_loop)) || graph.block(&id).is_none() {
@@ -319,7 +416,6 @@ fn loop_written_vars(graph: &Graph, root: &str, candidates: &BTreeSet<String>) -
             pending.push((edge.child.clone(), next_in_loop));
         }
     }
-    written
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -329,14 +425,39 @@ pub struct Analysis {
     pub loop_written_count: usize,
 }
 
-/// 第一步分析：找出满足全部安全条件的候选全局变量，并统计候选变量数与循环体内写次数。
-pub fn analyze(report: &Value) -> Analysis {
-    let mut workspaces = Vec::new();
-    collect(report, false, &mut workspaces);
-    let has_mirror = has_mirror_block(&workspaces);
-    let mut sprite_workspaces = HashSet::new();
-    let mut idx = 0;
-    collect_sprite_workspace_indices(report, false, &mut idx, &mut sprite_workspaces);
+struct AnalyzedWorkspaces {
+    analysis: Analysis,
+    exclusive: ExclusiveProcs,
+    procs_by_script: BTreeMap<(usize, String), BTreeSet<String>>,
+}
+
+fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
+    let has_mirror = has_mirror_block(workspaces);
+    let exclusive = ExclusiveProcs::build(workspaces);
+    let mut procs_by_script: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();
+    let mut proc_to_owner: HashMap<(usize, String), (usize, String)> = HashMap::new();
+
+    for (ws_idx, ws) in workspaces.iter().enumerate() {
+        if ws.procedure || (has_mirror && ws.sprite) {
+            continue;
+        }
+        for root in ws.graph.roots() {
+            if body_of(&ws.graph, &root).is_some() && is_non_concurrent_hat(ws.graph.kind(&root)) {
+                let script = (ws_idx, root);
+                let mut p_set = exclusive.exclusive_procs_for(&script);
+                p_set.retain(|p| {
+                    let (p_ws, ref p_root) = exclusive.valid_procs[p];
+                    let p_graph = &workspaces[p_ws].graph;
+                    script_control_flow_safe(p_graph, body_head(p_graph, p_root).as_deref())
+                });
+                exclusive.prune_exclusive(&script, &mut p_set);
+                for p in &p_set {
+                    proc_to_owner.insert(exclusive.valid_procs[p].clone(), script.clone());
+                }
+                procs_by_script.insert(script, p_set);
+            }
+        }
+    }
 
     let mut owners: BTreeMap<String, BTreeSet<(usize, String)>> = BTreeMap::new();
     let mut pinned = BTreeSet::new();
@@ -358,9 +479,8 @@ pub fn analyze(report: &Value) -> Analysis {
                 let Some(name) = fields.get("variable").and_then(Value::as_str) else {
                     continue;
                 };
-                if workspace.procedure
-                    || !is_access(graph.kind(&id))
-                    || graph.kind(&root).starts_with("procedures_")
+                if !is_access(graph.kind(&id))
+                    || (!workspace.procedure && graph.kind(&root).starts_with("procedures_"))
                 {
                     pinned.insert(name.to_owned());
                 }
@@ -387,23 +507,38 @@ pub fn analyze(report: &Value) -> Analysis {
 
     let mut per_root: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();
     for (name, places) in &owners {
-        if !is_user_variable(name) || pinned.contains(name) || places.len() != 1 {
+        if !is_sinkable_var_name(name) || pinned.contains(name) || places.is_empty() {
             continue;
         }
-        let place = places.iter().next().unwrap().clone();
-        per_root.entry(place).or_default().insert(name.clone());
+        let mut owner_script: Option<(usize, String)> = None;
+        let mut ok = true;
+        for place in places {
+            let mapped = if !workspaces[place.0].procedure {
+                procs_by_script.contains_key(place).then(|| place.clone())
+            } else {
+                proc_to_owner.get(place).cloned()
+            };
+            let Some(script) = mapped else {
+                ok = false;
+                break;
+            };
+            if let Some(ref existing) = owner_script {
+                if existing != &script {
+                    ok = false;
+                    break;
+                }
+            } else {
+                owner_script = Some(script);
+            }
+        }
+        if ok && let Some(script) = owner_script {
+            per_root.entry(script).or_default().insert(name.clone());
+        }
     }
 
     let mut analysis = Analysis::default();
     for ((index, root), mut candidates) in per_root {
         let graph = &workspaces[index].graph;
-        if workspaces[index].procedure
-            || body_of(graph, &root).is_none()
-            || !is_non_concurrent_hat(graph.kind(&root))
-            || (has_mirror && sprite_workspaces.contains(&index))
-        {
-            continue;
-        }
         let root_var = graph.field(&root, "variable");
         if !root_var.is_empty() {
             candidates.remove(root_var);
@@ -411,15 +546,40 @@ pub fn analyze(report: &Value) -> Analysis {
         if candidates.is_empty() {
             continue;
         }
-        let loop_written = loop_written_vars(graph, &root, &candidates);
+        let script = (index, root.clone());
+        let p_set = &procs_by_script[&script];
+        let called_in_loop = compute_called_in_loop(workspaces, &script, p_set, &exclusive);
+        let mut loop_written = BTreeSet::new();
+        loop_written_vars_in_graph(graph, &root, false, &candidates, &mut loop_written);
+        for p in p_set {
+            let (p_ws, ref p_root) = exclusive.valid_procs[p];
+            loop_written_vars_in_graph(
+                &workspaces[p_ws].graph,
+                p_root,
+                called_in_loop.contains(p),
+                &candidates,
+                &mut loop_written,
+            );
+        }
         analysis.candidate_count += candidates.len();
         analysis.loop_written_count += loop_written.len();
         analysis
             .candidates_by_root
-            .insert((index, root), candidates.into_iter().collect());
+            .insert(script, candidates.into_iter().collect());
     }
 
-    analysis
+    AnalyzedWorkspaces {
+        analysis,
+        exclusive,
+        procs_by_script,
+    }
+}
+
+/// 第一步分析：找出满足全部安全条件的候选全局变量，并统计候选变量数与循环体内写次数。
+pub fn analyze(report: &Value) -> Analysis {
+    let mut workspaces = Vec::new();
+    collect(report, false, &mut workspaces);
+    analyze_workspaces(&workspaces).analysis
 }
 
 pub(super) fn body_head(graph: &Graph, root: &str) -> Option<String> {
@@ -647,6 +807,8 @@ fn stmt_writes_by_index(
     graph: &Graph,
     stmt: &str,
     shadow_to_idx: &BTreeMap<String, usize>,
+    p_set: &BTreeSet<String>,
+    proc_any_writes: &HashMap<String, Vec<bool>>,
     out: &mut [bool],
 ) {
     let mut stack = vec![stmt.to_owned()];
@@ -655,20 +817,35 @@ fn stmt_writes_by_index(
         if !visited.insert(id.clone()) || graph.block(&id).is_none() {
             continue;
         }
-        if is_write(graph.kind(&id))
+        let kind = graph.kind(&id);
+        if is_write(kind)
             && let Some(&idx) = shadow_to_idx.get(graph.field(&id, "variable"))
         {
             out[idx] = true;
         }
-        if !matches!(graph.kind(&id), "tell" | "sync_tell") {
-            for edge in graph.edges(&id) {
-                if matches!(edge.slot(), Slot::Statement(_)) {
+        if matches!(
+            kind,
+            "procedures_2_callreturn" | "procedures_2_callnoreturn"
+        ) && let Some(target) = call_target(graph, &id)
+            && p_set.contains(target)
+            && let Some(pw) = proc_any_writes.get(target)
+        {
+            for (o, &w) in out.iter_mut().zip(pw.iter()) {
+                *o |= w;
+            }
+        }
+        let skip_stmts = matches!(kind, "tell" | "sync_tell");
+        for edge in graph.edges(&id) {
+            match edge.slot() {
+                Slot::Input(_) => stack.push(edge.child.clone()),
+                Slot::Statement(_) if !skip_stmts => {
                     let mut cur = Some(edge.child.clone());
                     while let Some(s) = cur {
                         stack.push(s.clone());
                         cur = graph.next(&s).map(str::to_owned);
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -681,6 +858,23 @@ struct LoopCtx {
     innermost_loop_is_warp: Option<bool>,
 }
 
+struct ProcessEnv<'a> {
+    vars: &'a [String],
+    shadows: &'a [String],
+    shadow_to_idx: &'a BTreeMap<String, usize>,
+    p_set: &'a BTreeSet<String>,
+    proc_any_writes: &'a HashMap<String, Vec<bool>>,
+    writes_on_return: &'a HashMap<String, Vec<bool>>,
+    in_proc: bool,
+    emit: bool,
+}
+
+struct ProcessState<'a> {
+    dirty: &'a mut Vec<bool>,
+    exit_dirty: &'a mut [bool],
+    entry_dirty: &'a mut HashMap<String, Vec<bool>>,
+}
+
 fn flush_before(
     graph: &mut Graph,
     before: &str,
@@ -688,11 +882,14 @@ fn flush_before(
     shadows: &[String],
     dirty: &mut [bool],
     indices: &[usize],
+    emit: bool,
 ) {
     for &i in indices {
         if dirty[i] {
-            let flush = build_copy_stmt(graph, &vars[i], &shadows[i]);
-            graph.insert_before(before, &flush);
+            if emit {
+                let flush = build_copy_stmt(graph, &vars[i], &shadows[i]);
+                graph.insert_before(before, &flush);
+            }
             dirty[i] = false;
         }
     }
@@ -704,15 +901,18 @@ fn flush_after(
     vars: &[String],
     shadows: &[String],
     dirty: &mut [bool],
+    emit: bool,
 ) {
     let Some(mut anchor) = tail.clone() else {
         return;
     };
     for i in 0..vars.len() {
         if dirty[i] {
-            let flush = build_copy_stmt(graph, &vars[i], &shadows[i]);
-            graph.insert_after(&anchor, &flush);
-            anchor = flush;
+            if emit {
+                let flush = build_copy_stmt(graph, &vars[i], &shadows[i]);
+                graph.insert_after(&anchor, &flush);
+                anchor = flush;
+            }
             dirty[i] = false;
         }
     }
@@ -722,13 +922,11 @@ fn flush_after(
 fn process_chain(
     graph: &mut Graph,
     first: Option<&str>,
-    vars: &[String],
-    shadows: &[String],
-    shadow_to_idx: &BTreeMap<String, usize>,
-    dirty: &mut Vec<bool>,
+    env: &ProcessEnv<'_>,
+    state: &mut ProcessState<'_>,
     ctx: LoopCtx,
 ) -> Option<String> {
-    let all_indices: Vec<usize> = (0..vars.len()).collect();
+    let all_indices: Vec<usize> = (0..env.vars.len()).collect();
     let mut current = first.map(str::to_owned);
     let mut tail: Option<String> = None;
     let mut guard = HashSet::new();
@@ -741,12 +939,47 @@ fn process_chain(
         let kind = graph.kind(&stmt).to_owned();
         tail = Some(stmt.clone());
 
-        if is_flush_before_stmt(graph, &stmt)
+        if is_flush_before_stmt(graph, &stmt, env.p_set, env.in_proc)
             || (is_loop(&kind) && !ctx.in_warp)
             || ((is_break(&kind) || is_continue(&kind))
                 && ctx.innermost_loop_is_warp == Some(false))
         {
-            flush_before(graph, &stmt, vars, shadows, dirty, &all_indices);
+            flush_before(
+                graph,
+                &stmt,
+                env.vars,
+                env.shadows,
+                state.dirty,
+                &all_indices,
+                env.emit,
+            );
+        }
+
+        let stmt_calls = collect_stmt_p_calls(graph, &stmt, env.p_set);
+        if !stmt_calls.is_empty() {
+            let n = env.vars.len();
+            let mut union_calls_dirty = vec![false; n];
+            for callee in &stmt_calls {
+                if let Some(wr) = env.writes_on_return.get(callee) {
+                    for (u, &w) in union_calls_dirty.iter_mut().zip(wr.iter()) {
+                        *u |= w;
+                    }
+                }
+            }
+            for callee in &stmt_calls {
+                let entry = state
+                    .entry_dirty
+                    .entry(callee.clone())
+                    .or_insert_with(|| vec![false; n]);
+                for i in 0..n {
+                    if state.dirty[i] || (stmt_calls.len() > 1 && union_calls_dirty[i]) {
+                        entry[i] = true;
+                    }
+                }
+            }
+            for (d, &u) in state.dirty.iter_mut().zip(union_calls_dirty.iter()) {
+                *d |= u;
+            }
         }
 
         if kind == "controls_if" {
@@ -764,19 +997,16 @@ fn process_chain(
                 .any(|e| e.slot() == Slot::Statement("ELSE".into()));
             let mut branch_dirties = Vec::with_capacity(branches.len());
             for head in branches {
-                let mut branch_dirty = dirty.clone();
-                process_chain(
-                    graph,
-                    Some(&head),
-                    vars,
-                    shadows,
-                    shadow_to_idx,
-                    &mut branch_dirty,
-                    ctx,
-                );
+                let mut branch_dirty = state.dirty.clone();
+                let mut branch_state = ProcessState {
+                    dirty: &mut branch_dirty,
+                    exit_dirty: state.exit_dirty,
+                    entry_dirty: state.entry_dirty,
+                };
+                process_chain(graph, Some(&head), env, &mut branch_state, ctx);
                 branch_dirties.push(branch_dirty);
             }
-            for (i, slot_dirty) in dirty.iter_mut().enumerate() {
+            for (i, slot_dirty) in state.dirty.iter_mut().enumerate() {
                 let any_branch = branch_dirties.iter().any(|b| b[i]);
                 *slot_dirty = if has_else {
                     any_branch
@@ -789,10 +1019,8 @@ fn process_chain(
                 process_chain(
                     graph,
                     Some(&do_head),
-                    vars,
-                    shadows,
-                    shadow_to_idx,
-                    dirty,
+                    env,
+                    state,
                     LoopCtx {
                         in_warp: true,
                         ..ctx
@@ -800,28 +1028,40 @@ fn process_chain(
                 );
             }
         } else if is_loop(&kind) {
-            let mut body_writes = vec![false; vars.len()];
-            stmt_writes_by_index(graph, &stmt, shadow_to_idx, &mut body_writes);
+            let dirty_before_do = state.dirty.clone();
+            let mut body_writes = vec![false; env.vars.len()];
+            stmt_writes_by_index(
+                graph,
+                &stmt,
+                env.shadow_to_idx,
+                env.p_set,
+                env.proc_any_writes,
+                &mut body_writes,
+            );
             let mut body_dirty: Vec<bool> = if ctx.in_warp {
-                dirty
+                state
+                    .dirty
                     .iter()
                     .zip(body_writes.iter())
                     .map(|(&d, &w)| d || w)
                     .collect()
             } else {
-                dirty.clone()
+                state.dirty.clone()
             };
             let mut body_tail = graph
                 .statement(&stmt, "DO")
                 .map(str::to_owned)
                 .and_then(|h| {
+                    let mut body_state = ProcessState {
+                        dirty: &mut body_dirty,
+                        exit_dirty: state.exit_dirty,
+                        entry_dirty: state.entry_dirty,
+                    };
                     process_chain(
                         graph,
                         Some(&h),
-                        vars,
-                        shadows,
-                        shadow_to_idx,
-                        &mut body_dirty,
+                        env,
+                        &mut body_state,
                         LoopCtx {
                             in_warp: ctx.in_warp,
                             in_warp_loop: ctx.in_warp,
@@ -830,27 +1070,51 @@ fn process_chain(
                     )
                 });
             if !ctx.in_warp {
-                flush_after(graph, &mut body_tail, vars, shadows, &mut body_dirty);
-                dirty.fill(false);
+                flush_after(
+                    graph,
+                    &mut body_tail,
+                    env.vars,
+                    env.shadows,
+                    &mut body_dirty,
+                    env.emit,
+                );
+                *state.dirty = dirty_before_do;
             } else if !ctx.in_warp_loop {
-                let mut post_flush = body_dirty;
-                flush_after(graph, &mut tail, vars, shadows, &mut post_flush);
-                for (i, (&d, &w)) in dirty.clone().iter().zip(body_writes.iter()).enumerate() {
-                    if d || w {
-                        dirty[i] = false;
+                let flushed_mask = body_dirty.clone();
+                flush_after(
+                    graph,
+                    &mut tail,
+                    env.vars,
+                    env.shadows,
+                    &mut body_dirty,
+                    env.emit,
+                );
+                for (i, &flushed) in flushed_mask.iter().enumerate() {
+                    if flushed {
+                        state.dirty[i] = false;
                     }
                 }
             } else {
-                for (i, d) in dirty.iter_mut().enumerate() {
+                for (i, d) in state.dirty.iter_mut().enumerate() {
                     *d = *d || body_dirty[i];
                 }
             }
         } else if is_write(&kind) {
-            if let Some(&idx) = shadow_to_idx.get(graph.field(&stmt, "variable")) {
-                dirty[idx] = true;
+            if let Some(&idx) = env.shadow_to_idx.get(graph.field(&stmt, "variable")) {
+                state.dirty[idx] = true;
             }
         } else if is_terminating_stmt(graph, &stmt) {
-            dirty.fill(false);
+            if env.in_proc
+                && matches!(
+                    kind.as_str(),
+                    "_return_statement" | "procedures_2_return_value"
+                )
+            {
+                for (e, &d) in state.exit_dirty.iter_mut().zip(state.dirty.iter()) {
+                    *e |= d;
+                }
+            }
+            state.dirty.fill(false);
         }
 
         current = next;
@@ -876,23 +1140,32 @@ pub fn sink_globals(report: &mut Value) -> usize {
         .and_then(Value::as_object)
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
-    let analysis = analyze(report);
-    if analysis.candidates_by_root.is_empty() {
+    let mut workspaces = Vec::new();
+    collect(report, false, &mut workspaces);
+    let analyzed = analyze_workspaces(&workspaces);
+    if analyzed.analysis.candidates_by_root.is_empty() {
         return 0;
     }
 
-    let mut workspaces = Vec::new();
-    collect(report, false, &mut workspaces);
     let mut used_names = collect_used_names(&initial, &workspaces);
     let mut next_id = 0;
     let mut sunk = 0;
 
-    for ((index, root), candidates) in analysis.candidates_by_root {
-        let first = body_head(&workspaces[index].graph, &root);
+    for (script, candidates) in analyzed.analysis.candidates_by_root {
+        let (index, ref root) = script;
+        let first = body_head(&workspaces[index].graph, root);
         if first.is_none() || !script_control_flow_safe(&workspaces[index].graph, first.as_deref())
         {
             continue;
         }
+        let p_set = analyzed
+            .procs_by_script
+            .get(&script)
+            .cloned()
+            .unwrap_or_default();
+        let called_in_loop =
+            compute_called_in_loop(&workspaces, &script, &p_set, &analyzed.exclusive);
+
         let mut counts = BTreeMap::new();
         count_accesses(
             &workspaces[index].graph,
@@ -901,6 +1174,18 @@ pub fn sink_globals(report: &mut Value) -> usize {
             false,
             &mut counts,
         );
+        for p in &p_set {
+            let (p_ws, ref p_root) = analyzed.exclusive.valid_procs[p];
+            let p_graph = &workspaces[p_ws].graph;
+            count_accesses(
+                p_graph,
+                body_head(p_graph, p_root).as_deref(),
+                &candidates,
+                called_in_loop.contains(p),
+                &mut counts,
+            );
+        }
+
         let chosen: Vec<String> = candidates
             .into_iter()
             .filter(|name| counts.get(name).is_some_and(profitable))
@@ -908,12 +1193,19 @@ pub fn sink_globals(report: &mut Value) -> usize {
         if chosen.is_empty() {
             continue;
         }
-
-        let Some(body) = body_of(&workspaces[index].graph, &root) else {
+        let Some(body) = body_of(&workspaces[index].graph, root) else {
             continue;
         };
 
-        let mut trial = workspaces[index].graph.clone();
+        let mut trials: BTreeMap<usize, Graph> = BTreeMap::new();
+        trials.insert(index, workspaces[index].graph.clone());
+        for p in &p_set {
+            let (p_ws, _) = analyzed.exclusive.valid_procs[p];
+            trials
+                .entry(p_ws)
+                .or_insert_with(|| workspaces[p_ws].graph.clone());
+        }
+
         let mut shadows = Vec::with_capacity(chosen.len());
         let mut var_to_shadow = BTreeMap::new();
         let mut shadow_to_idx = BTreeMap::new();
@@ -924,42 +1216,188 @@ pub fn sink_globals(report: &mut Value) -> usize {
             shadows.push(shadow);
         }
 
-        rewrite_body_accesses(&mut trial, first.as_deref(), &var_to_shadow);
-
-        let mut dirty = vec![false; chosen.len()];
-        let mut script_tail = process_chain(
-            &mut trial,
+        rewrite_body_accesses(
+            trials.get_mut(&index).unwrap(),
             first.as_deref(),
-            &chosen,
-            &shadows,
-            &shadow_to_idx,
-            &mut dirty,
-            LoopCtx {
-                in_warp: false,
-                in_warp_loop: false,
-                innermost_loop_is_warp: None,
-            },
+            &var_to_shadow,
         );
-        flush_after(&mut trial, &mut script_tail, &chosen, &shadows, &mut dirty);
+        for p in &p_set {
+            let (p_ws, ref p_root) = analyzed.exclusive.valid_procs[p];
+            let p_graph = trials.get_mut(&p_ws).unwrap();
+            let p_first = body_head(p_graph, p_root);
+            rewrite_body_accesses(p_graph, p_first.as_deref(), &var_to_shadow);
+        }
 
+        let n = chosen.len();
+        let topo = analyzed.exclusive.topo_order(&p_set);
+
+        // 1. 计算每个过程是否写过各影子变量，以及从过程返回时各影子是否可能仍为脏。
+        let mut proc_any_writes: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut writes_on_return: HashMap<String, Vec<bool>> = HashMap::new();
+        for p in topo.iter().rev() {
+            let (p_ws, ref p_root) = analyzed.exclusive.valid_procs[p];
+            let p_graph = &mut trials.get_mut(&p_ws).unwrap().clone();
+            let mut any_w = vec![false; n];
+            let p_first = body_head(p_graph, p_root);
+            let mut cur = p_first.clone();
+            let mut guard = HashSet::new();
+            while let Some(stmt) = cur {
+                if !guard.insert(stmt.clone()) {
+                    break;
+                }
+                stmt_writes_by_index(
+                    p_graph,
+                    &stmt,
+                    &shadow_to_idx,
+                    &p_set,
+                    &proc_any_writes,
+                    &mut any_w,
+                );
+                cur = p_graph.next(&stmt).map(str::to_owned);
+            }
+            proc_any_writes.insert(p.clone(), any_w);
+
+            let mut dirty = vec![false; n];
+            let mut exit_dirty = vec![false; n];
+            let mut unused_entry = HashMap::new();
+            let env = ProcessEnv {
+                vars: &chosen,
+                shadows: &shadows,
+                shadow_to_idx: &shadow_to_idx,
+                p_set: &p_set,
+                proc_any_writes: &proc_any_writes,
+                writes_on_return: &writes_on_return,
+                in_proc: true,
+                emit: false,
+            };
+            let mut state = ProcessState {
+                dirty: &mut dirty,
+                exit_dirty: &mut exit_dirty,
+                entry_dirty: &mut unused_entry,
+            };
+            process_chain(
+                p_graph,
+                p_first.as_deref(),
+                &env,
+                &mut state,
+                LoopCtx {
+                    in_warp: false,
+                    in_warp_loop: false,
+                    innermost_loop_is_warp: None,
+                },
+            );
+            for (e, &d) in exit_dirty.iter_mut().zip(dirty.iter()) {
+                *e |= d;
+            }
+            writes_on_return.insert(p.clone(), exit_dirty);
+        }
+
+        // 2. 自顶向下在 S 与 P(S) 中插入写回。
+        let mut entry_dirty: HashMap<String, Vec<bool>> = HashMap::new();
+        {
+            let s_graph = trials.get_mut(&index).unwrap();
+            let mut dirty = vec![false; n];
+            let mut unused_exit = vec![false; n];
+            let env = ProcessEnv {
+                vars: &chosen,
+                shadows: &shadows,
+                shadow_to_idx: &shadow_to_idx,
+                p_set: &p_set,
+                proc_any_writes: &proc_any_writes,
+                writes_on_return: &writes_on_return,
+                in_proc: false,
+                emit: true,
+            };
+            let mut state = ProcessState {
+                dirty: &mut dirty,
+                exit_dirty: &mut unused_exit,
+                entry_dirty: &mut entry_dirty,
+            };
+            let mut script_tail = process_chain(
+                s_graph,
+                first.as_deref(),
+                &env,
+                &mut state,
+                LoopCtx {
+                    in_warp: false,
+                    in_warp_loop: false,
+                    innermost_loop_is_warp: None,
+                },
+            );
+            flush_after(
+                s_graph,
+                &mut script_tail,
+                &chosen,
+                &shadows,
+                &mut dirty,
+                true,
+            );
+        }
+
+        for p in &topo {
+            let (p_ws, ref p_root) = analyzed.exclusive.valid_procs[p];
+            let p_graph = trials.get_mut(&p_ws).unwrap();
+            let p_first = body_head(p_graph, p_root);
+            let mut dirty = entry_dirty
+                .get(p)
+                .cloned()
+                .unwrap_or_else(|| vec![false; n]);
+            let mut unused_exit = vec![false; n];
+            let env = ProcessEnv {
+                vars: &chosen,
+                shadows: &shadows,
+                shadow_to_idx: &shadow_to_idx,
+                p_set: &p_set,
+                proc_any_writes: &proc_any_writes,
+                writes_on_return: &writes_on_return,
+                in_proc: true,
+                emit: true,
+            };
+            let mut state = ProcessState {
+                dirty: &mut dirty,
+                exit_dirty: &mut unused_exit,
+                entry_dirty: &mut entry_dirty,
+            };
+            process_chain(
+                p_graph,
+                p_first.as_deref(),
+                &env,
+                &mut state,
+                LoopCtx {
+                    in_warp: false,
+                    in_warp_loop: false,
+                    innermost_loop_is_warp: None,
+                },
+            );
+        }
+
+        let s_graph = trials.get_mut(&index).unwrap();
         let mut after: Option<String> = None;
         for (var, shadow) in chosen.iter().zip(shadows.iter()) {
-            let load = build_copy_stmt(&mut trial, shadow, var);
+            let load = build_copy_stmt(s_graph, shadow, var);
             match (&after, &body) {
-                (Some(prev), _) => trial.insert_after(prev, &load),
-                (None, Body::Next) => trial.insert_after(&root, &load),
-                (None, Body::Slot(slot)) => trial.insert_first(&root, slot, &load),
+                (Some(prev), _) => s_graph.insert_after(prev, &load),
+                (None, Body::Next) => s_graph.insert_after(root, &load),
+                (None, Body::Slot(slot)) => s_graph.insert_first(root, slot, &load),
             }
             after = Some(load);
         }
 
         // 确认 storage::promote_temporaries 一定能把所有影子变量提升成脚本变量。
-        let saved = std::mem::replace(&mut workspaces[index].graph, trial);
+        let mut saved: BTreeMap<usize, Graph> = BTreeMap::new();
+        for (ws_idx, trial) in trials {
+            saved.insert(
+                ws_idx,
+                std::mem::replace(&mut workspaces[ws_idx].graph, trial),
+            );
+        }
         let promotable = promotable_variables(&initial, &workspaces);
         if shadows.iter().all(|s| promotable.contains(s)) {
             sunk += chosen.len();
         } else {
-            workspaces[index].graph = saved;
+            for (ws_idx, old_graph) in saved {
+                workspaces[ws_idx].graph = old_graph;
+            }
         }
     }
 
