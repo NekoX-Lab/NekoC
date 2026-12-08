@@ -3188,8 +3188,9 @@ mod sink {
         let brg = Graph::lift(&break_opt["workspaceData"]).unwrap();
         let br_w_do = collect_chain(&brg, brg.statement("w", "DO"));
         // 写回只许多不许少：循环后必须同时写回 g 和 h。
-        assert_eq!(br_w_do[0], "lp");
-        let after: Vec<String> = br_w_do[1..]
+        // 循环前可能多出外提的读；只看循环之后的语句。
+        let lp_at = br_w_do.iter().position(|id| id == "lp").expect("lp");
+        let after: Vec<String> = br_w_do[lp_at + 1..]
             .iter()
             .map(|id| brg.field(id, "variable").to_string())
             .collect();
