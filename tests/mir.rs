@@ -1343,9 +1343,8 @@ mod sink {
         assert_eq!(g.kind(&do_chain[2]), "variables_set");
         assert_eq!(g.field(&do_chain[2], "variable"), "g");
         assert_eq!(do_chain[3], "cont");
-        // 循环体末尾插回
-        assert_eq!(g.kind(&do_chain[4]), "variables_set");
-        assert_eq!(g.field(&do_chain[4], "variable"), "g");
+        // continue 之后执行不到，不再重复插回循环体末尾的写回。
+        assert_eq!(do_chain.len(), 4);
         // break 前插回
         let if_do = collect_chain(&g, g.statement("ifb", "DO0"));
         assert_eq!(g.kind(&if_do[0]), "variables_set");
