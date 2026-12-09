@@ -107,6 +107,7 @@ const positives = [
   ["new arguments evaluate once before fields and constructor", `let trace = ""; function value(s: string) { trace += s; return 3; } class C { x = value("field;"); constructor(public n: number) { trace += "body;"; } read() { return this.x + this.n; } } const c = new C(value("argument;")); console.log(trace); console.log(c.read());`],
   ["methods allocate and return fresh class instances", `class C { constructor(public x: number) {} copy(): C { return new C(this.x); } add(n: number): C { this.x += n; return this; } } const a = new C(3); const b = a.copy().add(2); console.log(a.x); console.log(b.x); console.log(a === b);`],
   ["empty field layouts retain distinct instance identity", `class C { read(): number { return 7; } } const a = new C(); const b = new C(); console.log(a === b); console.log(a.read());`],
+  ["for...of over a field inside a method", `class C { h: number[] = [1, 2, 4]; fold(): number { let acc = 0; for (const x of this.h) { acc = acc + x; } return acc; } } console.log(new C().fold());`],
   ["receiver is captured before arguments change its alias", `class C { constructor(public x: number) {} add(n: number): number { this.x += n; return this.x; } } const a = new C(1); const b = new C(10); let current = a; function argument(): number { current = b; return 2; } console.log(current.add(argument())); console.log(a.x); console.log(b.x); console.log(current === b);`],
 ];
 for (const [name, source] of positives) {
