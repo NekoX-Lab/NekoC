@@ -14,6 +14,7 @@ for (const [name, source] of [
   ["write inside callback with pop", "onStart(() => { const a = [10]; [1, 2].forEach(x => { a[0] = x; a.pop(); }); console.log(a.length); });"],
   ["index from function call evaluated once", "let calls = 0; function k(): number { calls++; return 1; } onStart(() => { const a = [5, 6]; a[k()] = 9; console.log(a.join(',')); console.log(calls); });"],
   ["index evaluated before value", "let order = ''; function i(): number { order += 'i'; return 0; } function v(): number { order += 'v'; return 7; } onStart(() => { const a = [1]; a[i()] = v(); console.log(order); console.log(a[0]); });"],
+  ["parameter index survives recursion in value", "const cells: number[] = [1, 2, 3, 4, 5]; function walk(n: number): number { if (n <= 0) { return cells[0]; } cells[n] = cells[n] + walk(n - 1); return cells[n] % 13; } onStart(() => { console.log(walk(4)); console.log(cells.join(',')); });"],
   ["push return value", "onStart(() => { const xs: number[] = [1]; const n: number = xs.push(5); const m: number = n + xs.push(n * 2); console.log(n); console.log(m); console.log(xs.join(',')); });"],
 ]) test(`guarded array write: ${name}`, () => assertJsLogs(source));
 
@@ -26,6 +27,7 @@ for (const source of [
   "onStart(() => { const a = [1]; a[3] = 5; });",
   "onStart(() => { const a = [1]; a[-1] = 3; });",
   "onStart(() => { const a = [1]; a[0.5] = 3; });",
+  "let k = 0; const c: number[] = [1, 2, 3]; function walk(n: number): number { if (n <= 0) { return 0; } c[k] = c[k] + walk(n - 1); return 1; } onStart(() => { k = c.length - 3; walk(2); });",
 ]) test(`guarded array write: constant bad index still rejected: ${source}`, () => {
   assert.throws(() => compile(source), error => error instanceof CompileError && error.location?.line > 0);
 });
