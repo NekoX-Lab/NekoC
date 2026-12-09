@@ -346,7 +346,8 @@ export function lowerTsClasses(input, sourceIdentity = input.fileName) {
     while (changed) {
       changed = false;
       if (member.body) walk(member.body, node => {
-        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && ts.isIdentifier(unwrap(node.initializer))
+        // for...of 的循环变量没有初始值。
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isIdentifier(unwrap(node.initializer))
           && aliases.has(checker.getSymbolAtLocation(unwrap(node.initializer)))) {
           const key = checker.getSymbolAtLocation(node.name);
           if (!aliases.has(key)) { aliases.add(key); changed = true; }
