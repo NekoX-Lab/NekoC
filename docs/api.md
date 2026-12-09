@@ -252,8 +252,15 @@ See [r3 string boundaries and official block evidence](ts-r3-string.md).
   elements. Compound assignments evaluate the target, index and old value once.
   User writes require a dense literal initializer (including direct aliases) and
   a provably in-range nonnegative integer index: constants, stable numeric locals,
-  or bounded increasing `for` indices and their `+`/`-` expressions. Unknown,
-  negative, fractional and sparse writes produce a located compile error.
+  or bounded increasing `for` indices and their `+`/`-` expressions. Constant
+  negative, fractional and sparse indices produce a located compile error.
+  A plain `a[i] = value` on an array variable whose index cannot be proven
+  in range compiles to a runtime check instead: the index, then the value, is
+  evaluated once; an integer index in `[0, length)` replaces that element and an
+  index equal to `length` appends (as in JavaScript). Other indices (negative,
+  fractional, or past the end) write nothing, where JavaScript would create a
+  sparse array or a property. Compound assignments and `++`/`--` keep the
+  static proof requirement.
   `+=` preserves statically known string elements or string right operands;
   unknown/mixed element types without a string right operand are rejected.
   Element `++`/`--` requires known numeric elements. Length-changing calls,
@@ -289,6 +296,7 @@ See [r3 string boundaries and official block evidence](ts-r3-string.md).
   Non-numeric or explicit null/undefined bounds are rejected with a location
   and a conversion/omission hint. This does not add sparse arrays or change
   ordinary out-of-bounds element reads or native list indexing.
+- Single-argument `push(value)` used as a value returns the new length.
 - Statement calls to `push`, `unshift` and `splice` evaluate the receiver once,
   then every argument once from left to right, before changing the list. Saved
   references and values are invocation-local, including recursive argument calls.

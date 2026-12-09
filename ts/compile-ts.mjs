@@ -2166,6 +2166,9 @@ class WorkspaceCompiler {
           }
         }
         used.add(method);
+        // 只有把 push 的返回值（新长度）当值用时才需要辅助过程。
+        if (method === "push" && node.arguments.length === 1 && !ts.isExpressionStatement(node.parent)
+          && this.isArrayExpression(node.expression.expression)) used.add("__pushValue");
         const callback = node.arguments[0];
         if (CALLBACK_METHODS.has(method) && callback && (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback))) {
           parts.push(this.synthesizeCallbackHelper(node, method, callback, sourceFile, callbackBodies));
@@ -3752,6 +3755,7 @@ class WorkspaceCompiler {
     if (ts.isElementAccessExpression(expression.left) && this.isArrayExpression(expression.left.expression)) {
       this.checkArrayWrite(expression);
       if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return this.compileArrayCompoundAssignment(expression, parentId);
+      if (this.guardedArrayWrites?.has(expression)) return this.compileGuardedArrayWrite(expression, parentId);
       // a[i] = v -> replace item i + 1
       const id = this.addBlock({ type: "replace_list_item", parent_id: parentId, fields: { item: "any" } });
       this.connectInput(id, this.compileExpression(expression.left.expression, id), "list", "value");
@@ -3982,7 +3986,7 @@ class WorkspaceCompiler {
       }
       return null;
     };
-    let resized = false;
+    let resized = false, grown = false;
     const aliases = new Set();
     for (const [name, declaration] of this.arrayDeclarations) {
       if (literal && this.arrayLiteralFor(declaration.initializer) === literal) aliases.add(name);
@@ -4004,6 +4008,10 @@ class WorkspaceCompiler {
       const relevant = node.pos < expression.end || repeated || node.pos < loopEnd || deferred && deferred !== owner;
       if (relevant && ts.isIdentifier(node) && aliases.has(node.text)) {
         const ref = wrappedReference(node), p = ref.parent;
+        if (ts.isPropertyAccessExpression(p) && ["push", "unshift", "splice"].includes(p.name.text)) grown = true;
+        // 前面的下标写入可能正好写在长度处而追加。
+        if (ts.isElementAccessExpression(p) && p.expression === ref && p !== expression.left && ts.isBinaryExpression(p.parent)
+          && p.parent.left === p && p.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) grown = true;
         if (ts.isPropertyAccessExpression(p) && ["pop", "shift", "splice", "length"].includes(p.name.text)
           && (ts.isCallExpression(p.parent) && p.parent.expression === p || ts.isBinaryExpression(p.parent) && p.parent.left === p
             && assignmentOperatorSpec(p.parent.operatorToken.kind)
@@ -4018,8 +4026,79 @@ class WorkspaceCompiler {
     scan(this.sourceFile);
     const range = interval(expression.left.argumentExpression);
     if (size === undefined || resized || !range || range[0] < 0 || range[1] >= size) {
+      // 证明不了范围的普通 `xs[i] = v`：编译成运行时判断，范围内替换，
+      // 正好等于长度时追加（与 JS 一致），会制造空洞或下标非整数时不写。
+      // 常量下标在编译时就能判定：负数、小数或越过长度（会制造空洞）仍然报错。
+      const constant = constantNumber(expression.left.argumentExpression);
+      const provablyBad = constant !== null && (constant < 0 || !Number.isInteger(constant)
+        || size !== undefined && !resized && !grown && constant > size);
+      if (!provablyBad && expression.operatorToken?.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(stripParens(target))) {
+        (this.guardedArrayWrites ??= new Set()).add(expression);
+        return;
+      }
       this.unsupported(expression.left, "Array writes require a provably nonnegative integer index within existing elements of a stable dense literal array");
     }
+  }
+
+  compileGuardedArrayWrite(expression, parentId) {
+    // JS 求值顺序：先下标再右值，各存一次临时变量，避免重复求值。
+    const f = ts.factory;
+    const n = this.nextId;
+    const target = stripParens(expression.left.expression);
+    const index = f.createIdentifier(`__arrayIndex${n}`);
+    const value = f.createIdentifier(`__arrayValue${n}`);
+    const assign = (left, right) => this.compileAssignmentExpression(f.createBinaryExpression(left, ts.SyntaxKind.EqualsToken, right), parentId);
+    const kind = this.expressionType?.(expression.right);
+    if (kind === "string") this.stringVariables.add(value.text);
+    const first = assign(index, expression.left.argumentExpression);
+    const second = assign(value, expression.right);
+    this.connectNext(first, second);
+    const get = (name, parent) => this.addBlock({ type: "variables_get", parent_id: parent, fields: { variable: name }, is_output: true });
+    const length = parent => {
+      const id = this.addBlock({ type: "list_length", parent_id: parent, is_output: true });
+      this.connectInput(id, this.compileExpression(target, id), "list", "value");
+      return id;
+    };
+    const compare = (parent, op, a, b) => {
+      const id = this.addBlock({ type: "logic_compare", parent_id: parent, fields: { OP: op }, is_output: true });
+      this.connectInput(id, a(id), "A", "value");
+      this.connectInput(id, b(id), "B", "value");
+      return id;
+    };
+    const and = (parent, a, b) => {
+      const id = this.addBlock({ type: "logic_operation", parent_id: parent, fields: { type: "and" }, is_output: true });
+      this.connectInput(id, a(id), "A", "value");
+      this.connectInput(id, b(id), "B", "value");
+      return id;
+    };
+    const num = text => parent => this.addBlock({ type: "math_number", parent_id: parent, fields: { NUM: text }, is_output: true });
+    const idx = parent => get(index.text, parent);
+    const floor = parent => {
+      const id = this.addBlock({ type: "math_round", parent_id: parent, fields: { type: "round_down" }, is_output: true });
+      this.connectInput(id, idx(id), "num", "value");
+      return id;
+    };
+    // 0 <= i 且 i == floor(i)：此时 i < length 替换，i == length 追加。
+    const outer = this.addBlock({ type: "controls_if", parent_id: parentId });
+    this.connectInput(outer, and(outer, p => compare(p, "GTE", idx, num("0")), p => compare(p, "EQ", idx, floor)), "IF0", "value");
+    const inner = this.addBlock({ type: "controls_if", parent_id: outer,
+      mutation: '<mutation xmlns="http://www.w3.org/1999/xhtml" else="1"></mutation>' });
+    this.connectInput(inner, compare(inner, "LT", idx, length), "IF0", "value");
+    const replace = this.addBlock({ type: "replace_list_item", parent_id: inner, fields: { item: "any" } });
+    this.connectInput(replace, this.compileExpression(target, replace), "list", "value");
+    this.connectInput(replace, this.compilePlusOne(index, replace), "list_index", "value");
+    this.connectInput(replace, get(value.text, replace), "list_item_value", "value");
+    this.connectInput(inner, replace, "DO0", "statement");
+    const tail = this.addBlock({ type: "controls_if", parent_id: inner });
+    this.connectInput(tail, compare(tail, "EQ", idx, length), "IF0", "value");
+    const append = this.addBlock({ type: "list_append", parent_id: tail });
+    this.connectInput(append, this.compileExpression(target, append), "list", "value");
+    this.connectInput(append, get(value.text, append), "list_item_value", "value");
+    this.connectInput(tail, append, "DO0", "statement");
+    this.connectInput(inner, tail, "ELSE", "statement");
+    this.connectInput(outer, inner, "DO0", "statement");
+    this.connectNext(second, outer);
+    return first;
   }
 
   compileArrayCompoundAssignment(expression, parentId) {
@@ -7135,6 +7214,7 @@ class WorkspaceCompiler {
         case "pop": return helper("__arr_pop");
         case "shift": return helper("__arr_shift");
         case "sort": return helper("__arr_sort");
+        case "push": if (args.length === 1) return helper("__arr_pushLen", args[0]); break;
       }
       return null;
     }
@@ -8089,6 +8169,7 @@ const SHARED_HELPERS = {
   __arr_indexOf: { source: `function __arr_indexOf(__arrL, __value, __from, __numeric) { const __size = __arrL.length; let __index = Math.trunc(__from); if (__numeric && String(__value) === "NaN") return -1; if (!(__index >= 0) && !(__index < 0)) __index = 0; if (__index < 0) __index = Math.max(0, __size + __index); while (__index < __size) { if (__arrL[__index] === __value) return __index; __index++; } return -1; }` },
   __arr_lastIndexOf: { source: `function __arr_lastIndexOf(__arrL, __value, __from, __given, __numeric) { const __size = __arrL.length; let __index = Math.trunc(__from); if (__numeric && String(__value) === "NaN") return -1; if (!(__index >= 0) && !(__index < 0)) __index = 0; if (!__given) __index = __size - 1; else if (__index < 0) __index = __size + __index; else __index = Math.min(__index, __size - 1); while (__index >= 0) { if (__arrL[__index] === __value) return __index; __index--; } return -1; }` },
   __arr_pop: { source: `function __arr_pop(__arrL) { const __pV = __arrL[__arrL.length - 1]; __listDeleteLast(__arrL); return __pV; }` },
+  __arr_pushLen: { source: `function __arr_pushLen(__arrL, __pushV) { __arrL.push(__pushV); return __arrL.length; }` },
   __arr_shift: { source: `function __arr_shift(__arrL) { const __hV = __arrL[0]; __listDelete(__arrL, 1); return __hV; }` },
   // Official convert_type(type=string) calls String(value); logic_compare
   // GT uses JS > (crc_libs.8196dbd1.js, module 70542, offset 820058).
@@ -8169,7 +8250,7 @@ const SHARED_HELPERS = {
 // Method name -> shared helpers it may need (array or string form).
 const METHOD_HELPERS = {
   join: ["__arr_join"], slice: ["__arr_slice"], reverse: ["__arr_reverse"],
-  at: ["__arr_at"], flat: ["__arr_flat"],
+  at: ["__arr_at"], flat: ["__arr_flat"], __pushValue: ["__arr_pushLen"],
   lastIndexOf: ["__arr_lastIndexOf", "__str_lastIndexOf"], pop: ["__arr_pop"], shift: ["__arr_shift"],
   sort: ["__arr_sort"], includes: ["__arr_includes", "__str_includes", "__str_contains"], indexOf: ["__arr_indexOf", "__str_indexOf"], startsWith: ["__str_startsWith", "__str_starts"], endsWith: ["__str_endsWith"],
   charAt: ["__str_charAt"], substring: ["__str_substring"], split: ["__str_split"],
