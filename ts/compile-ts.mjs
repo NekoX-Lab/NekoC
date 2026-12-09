@@ -452,8 +452,17 @@ class WorkspaceCompiler {
       const collectionCall = timerForEach.find(call => !arrays.has(key(call)));
       if (collectionCall) this.unsupported(collectionCall, "Timers cannot be combined with forEach calls on Map/Set or unknown receivers in the same import graph: collection helpers implicitly yield and may run callbacks before synchronous code returns or cancels a timer; alternative: use an explicit cooperative event state machine, or remove timers from this program");
     }
-    this.expressionType = createExpressionTypes(this.typeSourceFiles,
-      this.host.readFile(DECLARATIONS) ?? defaultHost.readFile(DECLARATIONS) ?? "", path,
+    // 用户顶层函数遮蔽同名内置 API：去掉对应的 ambient 声明，
+    // 否则检查器把两者合成重载，按内置签名推断返回类型（如 join 被当成字符串）。
+    const userFunctions = new Set();
+    for (const file of this.typeSourceFiles.values()) {
+      for (const statement of file.statements) {
+        if (ts.isFunctionDeclaration(statement) && statement.name && statement.body) userFunctions.add(statement.name.text);
+      }
+    }
+    const declarations = (this.host.readFile(DECLARATIONS) ?? defaultHost.readFile(DECLARATIONS) ?? "")
+      .replace(/^declare function ([A-Za-z_$][\w$]*)\b[^\n]*$/gm, (line, name) => userFunctions.has(name) ? "" : line);
+    this.expressionType = createExpressionTypes(this.typeSourceFiles, declarations, path,
       // TypeScript's own lib files come from the installed package when one
       // exists; a catch-all memory host must not replace them with user code.
       name => defaultHost.readFile(name) ?? this.host.readFile(name));
@@ -5393,6 +5402,12 @@ class WorkspaceCompiler {
 
   compileExpressionCall(call, parentId) {
     const name = calleeName(call.expression);
+    // 与 compileStatementCall 一致：用户声明的函数遮蔽同名内置 API（如 mod、abs）。
+    // Number/String/parseInt/parseFloat 被遮蔽时仍走下面的专门报错。
+    if (ts.isIdentifier(call.expression) && !["Number", "parseFloat", "String", "parseInt"].includes(name)) {
+      if (this.functionProcedures.has(name)) return this.compileFunctionProcedureCall(call, parentId, true);
+      if (this.inlineFunctions.has(name)) return this.compileInlineExpressionFunction(call, parentId, name);
+    }
     const nil = nilIntrinsic(name);
     if (nil) return compileNilIntrinsic(this, nil, call, parentId);
     if (name === "Array.isArray") {
