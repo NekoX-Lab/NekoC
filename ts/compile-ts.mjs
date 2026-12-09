@@ -4049,6 +4049,26 @@ class WorkspaceCompiler {
     }
   }
 
+  // 表达式沿调用链（含内联函数和自制积木函数的函数体）能否调用到名为 target 的函数。
+  reachesFunction(node, target, seen = new Set()) {
+    let found = false;
+    const visit = child => {
+      if (found) return;
+      if (ts.isCallExpression(child)) {
+        const name = calleeName(child.expression);
+        if (name === target) { found = true; return; }
+        const fn = this.functionProcedures.get(name)?.fn ?? this.inlineFunctions.get(name);
+        if (fn?.body && !seen.has(name)) {
+          seen.add(name);
+          if (this.reachesFunction(fn.body, target, seen)) { found = true; return; }
+        }
+      }
+      ts.forEachChild(child, visit);
+    };
+    visit(node);
+    return found;
+  }
+
   compileGuardedArrayWrite(expression, parentId) {
     // JS 求值顺序：先下标再右值，各存一次临时变量，避免重复求值。
     const f = ts.factory;
@@ -4059,9 +4079,18 @@ class WorkspaceCompiler {
     const assign = (left, right) => this.compileAssignmentExpression(f.createBinaryExpression(left, ts.SyntaxKind.EqualsToken, right), parentId);
     const kind = this.expressionType?.(expression.right);
     if (kind === "string") this.stringVariables.add(value.text);
-    const first = assign(index, expression.left.argumentExpression);
+    // 临时变量是全局的：右值若递归回到这处写入，会覆盖外层存好的下标。
+    // 常量或函数参数下标在右值求值期间不会变，直接用原表达式，不存临时变量。
+    const rawIndex = stripParens(expression.left.argumentExpression);
+    const stableIndex = constantNumber(rawIndex) !== null
+      || (ts.isIdentifier(rawIndex) && this.functionParams?.has(rawIndex.text) && !this.lookupExpressionBinding(rawIndex.text));
+    // 只有写在自制积木函数体里才可能被递归重入；顶层脚本里的写入不受影响。
+    if (!stableIndex && this.currentFunction?.name && this.reachesFunction(expression.right, this.currentFunction.name)) {
+      this.unsupported(expression, "An array write whose index is not a constant or parameter cannot call a procedure (recursive) function in its value: the index would be overwritten on re-entry; store the value in a local variable first");
+    }
     const second = assign(value, expression.right);
-    this.connectNext(first, second);
+    const first = stableIndex ? second : assign(index, expression.left.argumentExpression);
+    if (!stableIndex) this.connectNext(first, second);
     const get = (name, parent) => this.addBlock({ type: "variables_get", parent_id: parent, fields: { variable: name }, is_output: true });
     const length = parent => {
       const id = this.addBlock({ type: "list_length", parent_id: parent, is_output: true });
@@ -4081,7 +4110,7 @@ class WorkspaceCompiler {
       return id;
     };
     const num = text => parent => this.addBlock({ type: "math_number", parent_id: parent, fields: { NUM: text }, is_output: true });
-    const idx = parent => get(index.text, parent);
+    const idx = parent => stableIndex ? this.compileExpression(rawIndex, parent) : get(index.text, parent);
     const floor = parent => {
       const id = this.addBlock({ type: "math_round", parent_id: parent, fields: { type: "round_down" }, is_output: true });
       this.connectInput(id, idx(id), "num", "value");
@@ -4095,7 +4124,7 @@ class WorkspaceCompiler {
     this.connectInput(inner, compare(inner, "LT", idx, length), "IF0", "value");
     const replace = this.addBlock({ type: "replace_list_item", parent_id: inner, fields: { item: "any" } });
     this.connectInput(replace, this.compileExpression(target, replace), "list", "value");
-    this.connectInput(replace, this.compilePlusOne(index, replace), "list_index", "value");
+    this.connectInput(replace, this.compilePlusOne(stableIndex ? rawIndex : index, replace), "list_index", "value");
     this.connectInput(replace, get(value.text, replace), "list_item_value", "value");
     this.connectInput(inner, replace, "DO0", "statement");
     const tail = this.addBlock({ type: "controls_if", parent_id: inner });
