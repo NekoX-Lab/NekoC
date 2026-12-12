@@ -120,7 +120,7 @@ enum Command {
         check: bool,
         /// 整活：性能退化器，每条语句前插入 N 次无用的全局变量写入（默认 3），结果不变、只变慢
         #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "3",
-              value_parser = clap::value_parser!(u32).range(1..=1000))]
+              value_parser = clap::value_parser!(u32).range(1..=200))]
         pessimize: Option<u32>,
     },
     /// 使用指定模板将 TS/JS 编译为 Kitten N 作品
@@ -138,7 +138,7 @@ enum Command {
         optimize: bool,
         /// 整活：性能退化器，每条语句前插入 N 次无用的全局变量写入（默认 3），结果不变、只变慢
         #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "3",
-              value_parser = clap::value_parser!(u32).range(1..=1000))]
+              value_parser = clap::value_parser!(u32).range(1..=200))]
         pessimize: Option<u32>,
     },
     /// 将 TypeScript 编译为原生 Kitten 4 .bcm 作品

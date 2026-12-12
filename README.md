@@ -294,10 +294,12 @@ nekoc compile-ts input.ts --out output.json --optimize
 
 ```bash
 nekoc build game.ts --pessimize       # 每条语句前插 3 次无用写入
-nekoc build game.ts --pessimize 50    # 插 50 次，最多 1000
+nekoc build game.ts --pessimize 50    # 插 50 次，最多 200
 ```
 
 原理是在每条语句前给一个没人读的全局变量 `__nekoc_pessimize_tax` 赋 0。官方 Kitten N 运行时每写一次全局变量都要发一次变量更新事件，单次约 7.4 µs，所以作品会按语句数成比例变慢。可以和 `--optimize` 一起用：先优化，再退化。
+
+实测（官方运行时，同一个 2000 次循环）：N=3 约慢 2.5 倍，N=30 约 16 倍，N=100 约 47 倍。上限定为 200，是因为 N 到 300 时插入的积木太多，官方编辑器 2 分钟内都加载不完作品。
 
 适合拿来演示「为什么要优化」，或者给朋友的作品加点难度。别在正经作品上用。
 
