@@ -12,6 +12,7 @@ mod effects;
 pub mod fold;
 pub mod forward;
 pub mod hoist;
+pub mod pessimize;
 pub mod sink;
 pub mod storage;
 

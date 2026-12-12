@@ -118,6 +118,10 @@ enum Command {
         /// 仅检查，不写入作品（等同 nekoc check）
         #[arg(long)]
         check: bool,
+        /// 整活：性能退化器，每条语句前插入 N 次无用的全局变量写入（默认 3），结果不变、只变慢
+        #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "3",
+              value_parser = clap::value_parser!(u32).range(1..=200))]
+        pessimize: Option<u32>,
     },
     /// 使用指定模板将 TS/JS 编译为 Kitten N 作品
     CompileTsBcmkn {
@@ -132,6 +136,10 @@ enum Command {
         /// 启用常量折叠等优化
         #[arg(long)]
         optimize: bool,
+        /// 整活：性能退化器，每条语句前插入 N 次无用的全局变量写入（默认 3），结果不变、只变慢
+        #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "3",
+              value_parser = clap::value_parser!(u32).range(1..=200))]
+        pessimize: Option<u32>,
     },
     /// 将 TypeScript 编译为原生 Kitten 4 .bcm 作品
     CompileTsKitten4 {
@@ -677,6 +685,7 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
             template,
             optimize,
             check,
+            pessimize,
         } => {
             if check {
                 run_check(&input, json, true, template.as_deref(), "kitten-n")?;
@@ -694,6 +703,12 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
                 serde_json::from_str(&std::fs::read_to_string(workspace_file.path())?)?;
             if optimize {
                 report = nekoc::optimizer::optimize_report_for_kn(&report);
+            }
+            if let Some(level) = pessimize {
+                let n = nekoc::mir::pessimize::pessimize_report(&mut report, level);
+                if !json {
+                    eprintln!("Pessimized: inserted {n} useless global writes");
+                }
             }
             let template = match template {
                 Some(path) => nekoc::project::load_project(path)?.value,
@@ -723,18 +738,29 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
             template,
             out,
             optimize,
+            pessimize,
         } => {
-            if optimize {
+            if optimize || pessimize.is_some() {
                 let workspace_file = tempfile::NamedTempFile::new()?;
                 let workspace_path = workspace_file.path();
                 nekoc::ts_frontend::compile_ts(&input, workspace_path)?;
                 let report = std::fs::read_to_string(workspace_path)?;
                 let report: serde_json::Value = serde_json::from_str(&report)?;
-                let optimized = nekoc::optimizer::optimize_report_for_kn(&report);
+                let mut optimized = if optimize {
+                    nekoc::optimizer::optimize_report_for_kn(&report)
+                } else {
+                    report
+                };
+                if let Some(level) = pessimize {
+                    let n = nekoc::mir::pessimize::pessimize_report(&mut optimized, level);
+                    if !json {
+                        eprintln!("Pessimized: inserted {n} useless global writes");
+                    }
+                }
                 nekoc::bcmkn_compiler::compile_workspace_bcmkn(
                     &optimized, &input, &template, &out,
                 )?;
-                if let Some(stats) = optimized.get("optimization").filter(|_| !json) {
+                if let Some(stats) = optimized.get("optimization").filter(|_| optimize && !json) {
                     eprintln!(
                         "Optimized: folded={}, removed={}, simplified={}, forwarded={}, propagated={}, dead stores={}, cse={}, sunk={}, hoisted={}, script variables={}",
                         stats["constantFolded"],

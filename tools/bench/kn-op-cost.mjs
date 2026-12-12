@@ -90,6 +90,9 @@ export const CASES = {
     body: "let s = 0; warp(() => { for (let i = 0; i < 100; i++) { s += fib(12); } }); total = s;",
     total: 100 * 144,
   },
+  // 性能退化器对照：同一个循环，第二个加 --pessimize 3（每条语句前 3 次无用全局写入）。
+  pessimizeOff: { body: loop("const x = i * 2; total += x;"), total: sum },
+  pessimizeOn: { body: loop("const x = i * 2; total += x;"), total: sum, args: ["--pessimize", "3"] },
 };
 
 function source(spec) {
@@ -100,7 +103,7 @@ function source(spec) {
 async function build(name, spec, dir) {
   const ts = path.join(dir, `${name}.ts`), out = path.join(dir, `${name}.bcmkn`);
   await writeFile(ts, source(spec));
-  execFileSync(values.nekoc, ["compile-ts-bcmkn", ts, "--template", path.join(root, "samples/kitten-n-0.27.4.bcmkn"), "--out", out, "--optimize"], {
+  execFileSync(values.nekoc, ["compile-ts-bcmkn", ts, "--template", path.join(root, "samples/kitten-n-0.27.4.bcmkn"), "--out", out, "--optimize", ...(spec.args ?? [])], {
     stdio: "pipe",
     env: { ...process.env, NEKOC_FRONTEND: process.env.NEKOC_FRONTEND ?? path.join(root, "ts") },
   });
