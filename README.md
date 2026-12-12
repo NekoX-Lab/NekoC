@@ -102,9 +102,9 @@ node tools/editor-compat.mjs dist-demo.bcmkn
 | 命令 | 说明 |
 |------|------|
 | `check <input> [--json] [--no-types] [--template <t>]` | 只做类型、兼容和结构检查，不写文件；有错误时退出码为 1 |
-| `build <input.ts> [-o <out.bcmkn>] [--template <t>] [--optimize]` | 编译成 `.bcmkn`；不给模板时用内置空作品，默认输出到源文件旁边 |
+| `build <input.ts> [-o <out.bcmkn>] [--template <t>] [--optimize] [--pessimize [N]]` | 编译成 `.bcmkn`；不给模板时用内置空作品，默认输出到源文件旁边 |
 | `compile-ts <input.ts> --out <output.json>` | 把 TS 编译成工作区 JSON |
-| `compile-ts-bcmkn <input.ts> --template <template.bcmkn> --out <out.bcmkn>` | 把 TS 编译成 `.bcmkn` |
+| `compile-ts-bcmkn <input.ts> --template <template.bcmkn> --out <out.bcmkn> [--optimize] [--pessimize [N]]` | 把 TS 编译成 `.bcmkn` |
 | `compile-ts-kitten4 <input.ts> --out <out.bcm> [--template <template.bcm>]` | 把 TS 编译成原生 Kitten 4 `.bcm` |
 | `compile-ts-scenario <input.ts> --template <t> --scenario <s> --out <out>` | 编译并按场景验证 |
 | `decompile <input.bcmkn> --out <output.ts>` | 把 `.bcmkn` 反编译成 TypeScript |
@@ -125,6 +125,7 @@ node tools/editor-compat.mjs dist-demo.bcmkn
 | 选项 | 说明 |
 |------|------|
 | `--optimize` | 开启常量折叠、死代码删除和表达式化简 |
+| `--pessimize [N]` | 整活：性能退化器，每条语句前插 N 次无用的全局写入（默认 3），结果不变、只变慢；见[性能退化器](#性能退化器整活) |
 | `--emit-ir <path>` | 额外输出 IR |
 | `--emit-analysis <path>` | 额外输出分析报告 |
 
@@ -286,6 +287,19 @@ nekoc compile-ts input.ts --out output.json --optimize
 - **常量折叠**：编译时把 `2 + 3` 算成 `5`。
 - **死代码删除**：从工作区语句入口遍历连接图，删除不可达的积木；保留未知事件入口和工作区元数据。
 - **保守的表达式化简**：对确定返回数值的表达式执行乘以 1、除以 1、1 次幂等化简。混合类型变量的数值转换会保留；不会使用可能丢失副作用、NaN 或有符号零语义的 `x * 0`、`x ** 0`、`x + 0` 化简。零除数及非有限常量结果留给目标运行时处理。
+
+### 性能退化器（整活）
+
+`--optimize` 的反面。`build` 和 `compile-ts-bcmkn` 加上 `--pessimize`，作品的运行结果不变，只是会变慢：
+
+```bash
+nekoc build game.ts --pessimize       # 每条语句前插 3 次无用写入
+nekoc build game.ts --pessimize 50    # 插 50 次，最多 1000
+```
+
+原理是在每条语句前给一个没人读的全局变量 `__nekoc_pessimize_tax` 赋 0。官方 Kitten N 运行时每写一次全局变量都要发一次变量更新事件，单次约 7.4 µs，所以作品会按语句数成比例变慢。可以和 `--optimize` 一起用：先优化，再退化。
+
+适合拿来演示「为什么要优化」，或者给朋友的作品加点难度。别在正经作品上用。
 
 ## 运行时
 
