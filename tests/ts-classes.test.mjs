@@ -23,7 +23,7 @@ function reportBlocks(value, found = []) {
   return found;
 }
 
-function assertOfficialClassLowering(report) {
+function assertOfficialClassLowering(report, { emptyLayout = false } = {}) {
   const blocks = reportBlocks(report);
   assert.ok(blocks.length > 0, "inspect emitted workspaces including methods and allocation helpers");
   const types = new Set(blocks.map(block => block.type));
@@ -31,7 +31,12 @@ function assertOfficialClassLowering(report) {
     assert.ok(!type.startsWith("_object_"), `private ${type} is not supported by the share player`);
     assert.ok(!["logic_ternary", "math_trig_rad"].includes(type), `${type} is not supported by the share player`);
   }
-  assert.ok(types.has("list_item"), "fields read through the shared list heap");
+  if (emptyLayout) {
+    assert.ok(types.has("list_length") && types.has("list_append"), "each empty instance still gets a fresh handle");
+    assert.ok(!types.has("list_item"), "an empty class without recursion needs no field or frame reads");
+  } else {
+    assert.ok(types.has("list_item"), "fields read through the shared list heap");
+  }
   assert.ok([...types].some(type => /^(?:list_(?:append|insert|replace|set)|replace_list_item)/.test(type)),
     "fields allocate or update the shared list heap");
   for (const procedure of report.procedures) {
@@ -92,6 +97,46 @@ test("class fixture matches Node logs through the real compiler and VM", () => {
   assertJsLogs(fixture);
 });
 
+test("nonrecursive methods share the object heap and keep invocation temporaries in script variables", () => {
+  const source = `class Point {
+    constructor(public x: number) {}
+    step(n: number): number { const saved = this.x; this.x += n; return saved; }
+    update(other: Point): number {
+      const saved = this.x;
+      const before = other.step(4);
+      return saved + this.step(3) + before;
+    }
+  }
+  const a = new Point(2); const b = new Point(9); const alias = a;
+  console.log(a.update(b), a.x, b.x);
+  console.log(a.update(alias), a.x, b.x);`;
+  const report = compileSource(source);
+  assertOfficialClassLowering(report);
+  const methods = report.procedures.filter(p => p.name.startsWith("__nekocClass_"));
+  assert.ok(methods.length >= 3);
+  assert.ok(!methods.some(p => p.params.some(q => q.name === "__nekocFrame")));
+  const slots = ["_step", "_update"].map(suffix => {
+    const p = methods.find(p => p.name.endsWith(suffix));
+    return Object.values(p.workspaceData.blocks).filter(b => b.type === "script_variables_param").map(b => b.fields.TEXT);
+  });
+  assert.ok(slots.every(names => names.length > 0));
+  assert.ok(slots[0].every(name => !slots[1].includes(name)));
+  assertJsLogs(source);
+});
+
+test("recursive methods and methods with opaque transitive calls retain per-invocation frames", () => {
+  for (const source of [
+    `class C { x = 1; f(n: number): number { const saved = n; if (n <= 0) return this.x; return saved + this.f(n - 1); } }
+      const c = new C(); console.log(c.f(2));`,
+    `function bounce() { callProc("other"); }
+      class C { x = 1; f(n: number): number { const old = this.x; bounce(); return n + old; } }
+      defineProc("other", [], () => {}); const c = new C(); console.log(c.f(2));`,
+  ]) {
+    const methods = compileSource(source).procedures.filter(p => p.name.includes("_C_f"));
+    assert.ok(methods.some(p => p.params.some(q => q.name === "__nekocFrame")));
+  }
+});
+
 const positives = [
   ["field defaults and constructor assignments", `class C { x: number; enabled = false; text = "a"; constructor(x: number) { this.x = x; } read() { return this.x; } } console.log(new C(4).read());`],
   ["public, private and readonly parameter properties", `class C { constructor(public x: number, private y: number, readonly z: number) {} total() { return this.x + this.y + this.z; } } console.log(new C(1, 2, 3).total());`],
@@ -106,12 +151,12 @@ const positives = [
   ["recursive methods on different receivers keep this per call", `class C { constructor(public base: number) {} sum(other: C, n: number): number { const saved = this.base; if (n <= 0) return saved; const child = other.sum(this, n - 1); return saved + child; } } const a = new C(2); const b = new C(5); console.log(a.sum(b, 3)); console.log(a.base); console.log(b.base);`],
   ["new arguments evaluate once before fields and constructor", `let trace = ""; function value(s: string) { trace += s; return 3; } class C { x = value("field;"); constructor(public n: number) { trace += "body;"; } read() { return this.x + this.n; } } const c = new C(value("argument;")); console.log(trace); console.log(c.read());`],
   ["methods allocate and return fresh class instances", `class C { constructor(public x: number) {} copy(): C { return new C(this.x); } add(n: number): C { this.x += n; return this; } } const a = new C(3); const b = a.copy().add(2); console.log(a.x); console.log(b.x); console.log(a === b);`],
-  ["empty field layouts retain distinct instance identity", `class C { read(): number { return 7; } } const a = new C(); const b = new C(); console.log(a === b); console.log(a.read());`],
+  ["empty field layouts retain distinct instance identity", `class C { read(): number { return 7; } } const a = new C(); const b = new C(); console.log(a === b); console.log(a.read());`, { emptyLayout: true }],
   ["for...of over a field inside a method", `class C { h: number[] = [1, 2, 4]; fold(): number { let acc = 0; for (const x of this.h) { acc = acc + x; } return acc; } } console.log(new C().fold());`],
   ["receiver is captured before arguments change its alias", `class C { constructor(public x: number) {} add(n: number): number { this.x += n; return this.x; } } const a = new C(1); const b = new C(10); let current = a; function argument(): number { current = b; return 2; } console.log(current.add(argument())); console.log(a.x); console.log(b.x); console.log(current === b);`],
 ];
-for (const [name, source] of positives) {
-  test(`classes compile: ${name}`, () => assertOfficialClassLowering(compileSource(source)));
+for (const [name, source, options] of positives) {
+  test(`classes compile: ${name}`, () => assertOfficialClassLowering(compileSource(source), options));
   test(`classes match JavaScript: ${name}`, () => assertJsLogs(source));
 }
 

@@ -374,6 +374,23 @@ fn compiled_screens_from_report(
     Ok(compiled)
 }
 
+/// TS assigns b1, b2, ... in emission order. Sorting b13 before b5 reverses
+/// concurrent starts when an unrelated helper changes the number of blocks.
+/// Retain the old lexical order for workspaces with arbitrary or mixed IDs.
+pub(crate) fn sort_workspace_roots(roots: &mut [&str]) {
+    if roots.iter().all(|id| {
+        id.strip_prefix('b').is_some_and(|digits| {
+            !digits.is_empty()
+                && !digits.starts_with('0')
+                && digits.bytes().all(|c| c.is_ascii_digit())
+        })
+    }) {
+        roots.sort_unstable_by_key(|&id| (id.len(), id));
+    } else {
+        roots.sort_unstable();
+    }
+}
+
 pub fn workspace_data_to_neko_blocks(workspace_data: &Value) -> Result<Vec<Value>> {
     let blocks = workspace_data
         .get("blocks")
@@ -398,12 +415,12 @@ pub fn workspace_data_to_neko_blocks(workspace_data: &Value) -> Result<Vec<Value
                 .unwrap_or(true);
             parent_is_empty && !child_ids.contains(id.as_str())
         })
-        .map(|(id, _)| id.to_owned())
+        .map(|(id, _)| id.as_str())
         .collect::<Vec<_>>();
-    roots.sort();
+    sort_workspace_roots(&mut roots);
 
     roots
-        .iter()
+        .into_iter()
         .map(|id| graph::nest(id, blocks, connections))
         .collect()
 }

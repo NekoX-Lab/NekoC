@@ -74,6 +74,16 @@ export const CASES = {
     total: 6 - N * (N - 1) / 2 - Math.floor(N / 11) * 55 - (N % 11) * (N % 11 - 1) / 2 },
   listLength: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a.length < 0) { total = 1; }")} total = a.length;`, total: 4 },
   listInsert: { body: `const a: number[] = []; ${loop("a.unshift(i);")} total = a.length;`, total: N },
+  arraySearch: { globals: ["xs: number[] = []"], body: `warp(() => {
+    for (let i = 0; i < 128; i++) xs.push(i * 2);
+    let s = 0;
+    for (let j = 0; j < 500; j++) { s += xs.indexOf(j % 257); if (xs.includes(j)) s++; }
+    total = s;
+  });`, total: 15387 },
+  arrayWords: { globals: ['words = ["alpha", "beta", "gamma", "delta", "zeta", "mu", "eta", "theta", "iota", "kappa"]'],
+    body: `warp(() => { let s = 0; for (let i = 0; i < 4500; i++) {
+      if (words.includes("iota")) s += words.indexOf("theta");
+    } total = s; });`, total: 31500 },
   // 每轮重新声明一次脚本变量（声明会把值重置为 0），再写一次。
   scriptDecl: { body: loop('scriptVars("y"); setVar("LOCAL_y", i); total += i * 2;'), total: sum, script: true },
   // 编译成自制积木的函数（多处 return），过程内有一个局部变量。
@@ -102,6 +112,18 @@ export const CASES = {
     total = (listLength("left") as number) + (listLength("right") as number)
       + (listItem("right", "any", 4096) as number);
   });`, total: 8192 },
+  classMethod: {
+    functions: `class Vec { x = 0; y = 0;
+      step(v: number): number {
+        const dx = v % 17; const dy = v % 19; this.x += dx; this.y += dy;
+        return this.x - this.y;
+      }
+    }`,
+    body: `warp(() => { const v = new Vec(); let sum = 0;
+      for (let i = 0; i < 7000; i++) sum += v.step(i);
+      total = sum + v.x + v.y;
+    });`, total: -24342622,
+  },
   // 递归函数去掉帧过程：旧编法（未触发的回调递归迫使保留外壳 + 帧列表）与新编法（单过程 + 脚本变量）对照。
   recOld: {
     functions: "function fib(n: number): number { const m = n - 1; if (n < 0) { repeatTimes(1, () => { fib(0); }); } if (n < 2) { return n; } return fib(m) + fib(n - 2); }",
