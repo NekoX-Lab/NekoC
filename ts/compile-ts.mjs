@@ -1754,6 +1754,7 @@ class WorkspaceCompiler {
       }
       const generatedLocal = name => /^__(?:flow_|for_|thrown|error|arrDestructure)/.test(name)
         || fn.event && name.startsWith("__nekoc_ts_")
+        || /^__nekoc_ts_array(?:Target|Index|Value|Old)\d+$/.test(name)
         || /^__objectTarget\d+$/.test(name);
       const locals = new Set([...this.globalVariables].filter((name) => declared.has(name) || this.invocationLocals?.has(name)
         || (!outerVariables.has(name) && generatedLocal(name))));
@@ -3762,9 +3763,9 @@ class WorkspaceCompiler {
       this.unsupported(expression.left.name, `Unsupported self property assignment: ${propertyName}`);
     }
     if (ts.isElementAccessExpression(expression.left) && this.isArrayExpression(expression.left.expression)) {
-      this.checkArrayWrite(expression);
+      const needsGuard = this.checkArrayWrite(expression);
       if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return this.compileArrayCompoundAssignment(expression, parentId);
-      if (this.guardedArrayWrites?.has(expression)) return this.compileGuardedArrayWrite(expression, parentId);
+      if (needsGuard) return this.compileGuardedArrayWrite(expression, parentId);
       // a[i] = v -> replace item i + 1
       const id = this.addBlock({ type: "replace_list_item", parent_id: parentId, fields: { item: "any" } });
       this.connectInput(id, this.compileExpression(expression.left.expression, id), "list", "value");
@@ -3920,10 +3921,10 @@ class WorkspaceCompiler {
   }
 
   checkArrayWrite(expression) {
-    // Synthesized helpers implement their own bounded loops. User writes must
-    // prove a dense, existing index; KN replace_list_item otherwise truncates
-    // fractional indices or appends instead of making JS sparse properties.
-    if (expression.pos < 0 || expression.getSourceFile?.() !== this.sourceFile) return;
+    // Return whether emission needs a dynamic guard. Do not cache the answer
+    // from preflight, where loop bindings and inlined arguments are absent.
+    // Synthesized helpers implement their own bounded loops.
+    if (expression.pos < 0 || expression.getSourceFile?.() !== this.sourceFile) return false;
     const target = expression.left.expression;
     const literal = this.arrayLiteralFor(target);
     const size = literal?.elements.length;
@@ -4042,11 +4043,15 @@ class WorkspaceCompiler {
       const provablyBad = constant !== null && (constant < 0 || !Number.isInteger(constant)
         || size !== undefined && !resized && !grown && constant > size);
       if (!provablyBad && expression.operatorToken?.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(stripParens(target))) {
-        (this.guardedArrayWrites ??= new Set()).add(expression);
-        return;
+        // A KN replacement also appends at length. Slot zero is always safe;
+        // a dense fill establishes length >= i + 1 after each iteration.
+        if (this.target.name === "kitten-n" && !this.expressionBindings.length && sideEffectFree(expression.right)
+          && (constant === 0 || this.isDenseArrayFill(expression))) return false;
+        return true;
       }
       this.unsupported(expression.left, "Array writes require a provably nonnegative integer index within existing elements of a stable dense literal array");
     }
+    return false;
   }
 
   // 表达式沿调用链（含内联函数和自制积木函数的函数体）能否调用到名为 target 的函数。
@@ -4069,19 +4074,50 @@ class WorkspaceCompiler {
     return found;
   }
 
+  isDenseArrayFill(expression) {
+    const index = stripParens(expression.left.argumentExpression);
+    if (!ts.isIdentifier(index) || !this.lookupRangeBinding(index.text)
+      || !ts.isExpressionStatement(expression.parent)) return false;
+    const statement = expression.parent;
+    const body = ts.isBlock(statement.parent) && statement.parent.statements.length === 1 ? statement.parent : statement;
+    const loop = body.parent;
+    if (!ts.isForStatement(loop) || loop.statement !== body || !loop.initializer
+      || !ts.isVariableDeclarationList(loop.initializer) || loop.initializer.declarations[0]?.name.text !== index.text
+      || controlFlow.analyzeProgramConcurrency(this).hasConcurrentScripts) return false;
+    // lookupRangeBinding ensures this for was lowered to traverse_number:
+    // bounds are evaluated only on entry and the counter cannot be mutated.
+    const { from, step, down } = this.nativeForLoopSpec(loop);
+    return !down && step === 1 && constantNumber(from) === 0;
+  }
+
+  // These values belong to one execution of the assignment. Give them the
+  // same storage as other TS locals, including invocation frames on re-entry.
+  arrayWriteTemp(part, n) {
+    const prefix = this.target.name === "kitten4" ? (part === "Target" ? "__arr" : "__array") : "__nekoc_ts_array";
+    return ts.factory.createIdentifier(`${prefix}${part}${n}`);
+  }
+
   compileGuardedArrayWrite(expression, parentId) {
+    const target = stripParens(expression.left.expression);
+    const rawIndex = stripParens(expression.left.argumentExpression);
+    if (this.target.name === "kitten-n" && ts.isPropertyAccessExpression(rawIndex)
+      && rawIndex.name.text === "length" && ts.isIdentifier(stripParens(rawIndex.expression))
+      && stripParens(rawIndex.expression).text === target.text
+      && !this.expressionBindings.length && sideEffectFree(expression.right)) {
+      // No intervening call or mutation can change the length or the receiver.
+      const append = this.addBlock({ type: "list_append", parent_id: parentId });
+      this.connectInput(append, this.compileExpression(target, append), "list", "value");
+      this.connectInput(append, this.compileExpression(expression.right, append), "list_item_value", "value");
+      return append;
+    }
     // JS 求值顺序：先下标再右值，各存一次临时变量，避免重复求值。
     const f = ts.factory;
     const n = this.nextId;
-    const target = stripParens(expression.left.expression);
-    const index = f.createIdentifier(`__arrayIndex${n}`);
-    const value = f.createIdentifier(`__arrayValue${n}`);
+    const index = this.arrayWriteTemp("Index", n);
+    const value = this.arrayWriteTemp("Value", n);
     const assign = (left, right) => this.compileAssignmentExpression(f.createBinaryExpression(left, ts.SyntaxKind.EqualsToken, right), parentId);
-    const kind = this.expressionType?.(expression.right);
-    if (kind === "string") this.stringVariables.add(value.text);
-    // 临时变量是全局的：右值若递归回到这处写入，会覆盖外层存好的下标。
+    if (this.expressionType?.(expression.right) === "string") this.stringVariables.add(value.text);
     // 常量或函数参数下标在右值求值期间不会变，直接用原表达式，不存临时变量。
-    const rawIndex = stripParens(expression.left.argumentExpression);
     const stableIndex = constantNumber(rawIndex) !== null
       || (ts.isIdentifier(rawIndex) && this.functionParams?.has(rawIndex.text) && !this.lookupExpressionBinding(rawIndex.text));
     // 只有写在自制积木函数体里才可能被递归重入；顶层脚本里的写入不受影响。
@@ -4116,25 +4152,38 @@ class WorkspaceCompiler {
       this.connectInput(id, idx(id), "num", "value");
       return id;
     };
-    // 0 <= i 且 i == floor(i)：此时 i < length 替换，i == length 追加。
+    const valid = p => and(p, q => compare(q, "GTE", idx, num("0")), q => compare(q, "EQ", idx, floor));
+    const replace = parent => {
+      const id = this.addBlock({ type: "replace_list_item", parent_id: parent, fields: { item: "any" } });
+      this.connectInput(id, this.compileExpression(target, id), "list", "value");
+      this.connectInput(id, this.compilePlusOne(stableIndex ? rawIndex : index, id), "list_index", "value");
+      this.connectInput(id, get(value.text, id), "list_item_value", "value");
+      this.connectInput(parent, id, "DO0", "statement");
+    };
     const outer = this.addBlock({ type: "controls_if", parent_id: parentId });
-    this.connectInput(outer, and(outer, p => compare(p, "GTE", idx, num("0")), p => compare(p, "EQ", idx, floor)), "IF0", "value");
-    const inner = this.addBlock({ type: "controls_if", parent_id: outer,
-      mutation: '<mutation xmlns="http://www.w3.org/1999/xhtml" else="1"></mutation>' });
-    this.connectInput(inner, compare(inner, "LT", idx, length), "IF0", "value");
-    const replace = this.addBlock({ type: "replace_list_item", parent_id: inner, fields: { item: "any" } });
-    this.connectInput(replace, this.compileExpression(target, replace), "list", "value");
-    this.connectInput(replace, this.compilePlusOne(stableIndex ? rawIndex : index, replace), "list_index", "value");
-    this.connectInput(replace, get(value.text, replace), "list_item_value", "value");
-    this.connectInput(inner, replace, "DO0", "statement");
-    const tail = this.addBlock({ type: "controls_if", parent_id: inner });
-    this.connectInput(tail, compare(tail, "EQ", idx, length), "IF0", "value");
-    const append = this.addBlock({ type: "list_append", parent_id: tail });
-    this.connectInput(append, this.compileExpression(target, append), "list", "value");
-    this.connectInput(append, get(value.text, append), "list_item_value", "value");
-    this.connectInput(tail, append, "DO0", "statement");
-    this.connectInput(inner, tail, "ELSE", "statement");
-    this.connectInput(outer, inner, "DO0", "statement");
+    if (this.target.name === "kitten-n") {
+      // KN replace_list_item appends for *any* past-end position. Permit
+      // exactly the next one. Check length after the RHS, which can resize it.
+      const inBounds = p => compare(p, "LTE", idx, length);
+      const nonnegativeInteger = constantNumber(rawIndex) !== null
+        || ts.isPropertyAccessExpression(rawIndex) && rawIndex.name.text === "length" && this.isArrayExpression(rawIndex.expression);
+      this.connectInput(outer, nonnegativeInteger ? inBounds(outer) : and(outer, valid, inBounds), "IF0", "value");
+      replace(outer);
+    } else {
+      this.connectInput(outer, valid(outer), "IF0", "value");
+      const inner = this.addBlock({ type: "controls_if", parent_id: outer,
+        mutation: '<mutation xmlns="http://www.w3.org/1999/xhtml" else="1"></mutation>' });
+      this.connectInput(inner, compare(inner, "LT", idx, length), "IF0", "value");
+      replace(inner);
+      const tail = this.addBlock({ type: "controls_if", parent_id: inner });
+      this.connectInput(tail, compare(tail, "EQ", idx, length), "IF0", "value");
+      const append = this.addBlock({ type: "list_append", parent_id: tail });
+      this.connectInput(append, this.compileExpression(target, append), "list", "value");
+      this.connectInput(append, get(value.text, append), "list_item_value", "value");
+      this.connectInput(tail, append, "DO0", "statement");
+      this.connectInput(inner, tail, "ELSE", "statement");
+      this.connectInput(outer, inner, "DO0", "statement");
+    }
     this.connectNext(second, outer);
     return first;
   }
@@ -4142,9 +4191,10 @@ class WorkspaceCompiler {
   compileArrayCompoundAssignment(expression, parentId) {
     const f = ts.factory;
     const n = this.nextId;
-    const target = f.createIdentifier(`__arrTarget${n}`);
-    const index = f.createIdentifier(`__arrayIndex${n}`);
-    const old = f.createIdentifier(`__arrayOld${n}`);
+    const target = this.arrayWriteTemp("Target", n);
+    this.arrayVariables.add(target.text);
+    const index = this.arrayWriteTemp("Index", n);
+    const old = this.arrayWriteTemp("Old", n);
     const assign = (left, right) => this.compileAssignmentExpression(f.createBinaryExpression(left, ts.SyntaxKind.EqualsToken, right), parentId);
     const first = assign(target, expression.left.expression);
     const second = assign(index, expression.left.argumentExpression);

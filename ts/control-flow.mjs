@@ -430,7 +430,7 @@ function allProgramAsts(c, extraNode = null) {
   return [...roots];
 }
 
-function analyzeProgramConcurrency(c) {
+export function analyzeProgramConcurrency(c) {
   if (c._forOfConcurrency) return c._forOfConcurrency;
   let eventCount = 0;
   let reentrant = false;

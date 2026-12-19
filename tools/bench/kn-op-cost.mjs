@@ -57,6 +57,14 @@ export const CASES = {
   // 列表读写（列表只建一次，循环里只做被测操作）。
   listItem: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a[1] < 0) { total = 1; }")} total = a[1];`, total: 2 },
   listReplace: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("a[1] = i;")} total = a[1];`, total: N - 1 },
+  arrayFill: { globals: ["xs: number[] = []"], body: `${loop("xs[i] = i * 2 + 3;")} total = xs.length + xs[xs.length - 2] + xs[xs.length - 1];`, total: 5 * N },
+  arrayRing: { globals: ["xs: number[] = []"], body: `warp(() => {
+    for (let k = 0; k < 127; k++) xs.push(k);
+    for (let i = 0; i < ${N}; i++) { const j = i % 127; xs[j] = xs[j] + i; }
+    let s = 0; for (const x of xs) s += x; total = s;
+  });`, total: 127 * 63 + N * (N - 1) / 2 },
+  arrayCompound: { globals: ["xs = [1, 2, 3, 4]"], body: `${loop("xs[1] -= i; xs[3] -= i % 11;")} total = xs[1] + xs[3];`,
+    total: 6 - N * (N - 1) / 2 - Math.floor(N / 11) * 55 - (N % 11) * (N % 11 - 1) / 2 },
   listLength: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a.length < 0) { total = 1; }")} total = a.length;`, total: 4 },
   listInsert: { body: `const a: number[] = []; ${loop("a.unshift(i);")} total = a.length;`, total: N },
   // 每轮重新声明一次脚本变量（声明会把值重置为 0），再写一次。
