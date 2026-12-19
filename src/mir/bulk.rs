@@ -226,7 +226,15 @@ fn waits_for_setup(g: &Graph, root: &str) -> bool {
                 })
                 && g.input(cond, "B").and_then(|b| number(g, b)) == Some(1);
         }
-        if g.kind(id) != "script_variables" {
+        // The preceding sink pass can load private accumulators before the
+        // startup barrier. A plain copy into a fresh shadow cannot skip it or
+        // change the ready flag. Don't step over arbitrary user statements.
+        let shadow_load = g.kind(id) == "variables_set"
+            && id.starts_with("kn-sink-set-")
+            && g.field(id, "variable").starts_with("__nekoc_ts_sink_")
+            && g.input(id, "value")
+                .is_some_and(|v| g.kind(v) == "variables_get" && g.edges(v).is_empty());
+        if g.kind(id) != "script_variables" && !shadow_load {
             return false;
         }
         next = g.next(id);

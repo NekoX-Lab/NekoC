@@ -12,8 +12,9 @@ const blocksOf = ws => Object.values(ws.blocks);
 const typesOf = ws => blocksOf(ws).map(b => b.type);
 
 function runVm(source) {
-  mkdirSync(path.resolve("target"), { recursive: true });
-  const dir = mkdtempSync(path.resolve("target/ts-inline-policy-"));
+  const parent = path.resolve(process.env.NEKOC_SEMANTIC_ARTIFACT_DIR ?? "target");
+  mkdirSync(parent, { recursive: true });
+  const dir = mkdtempSync(path.join(parent, "ts-inline-policy-"));
   try {
     const input = path.join(dir, "main.ts");
     const output = path.join(dir, "main.bcmkn");
@@ -25,9 +26,74 @@ function runVm(source) {
     assert.equal(run.status, 0, run.stderr);
     return JSON.parse(run.stdout).variables;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    if (!process.env.NEKOC_SEMANTIC_ARTIFACT_DIR) rmSync(dir, { recursive: true, force: true });
   }
 }
+
+const choiceCount = report => report.procedures.filter(p => p.id.startsWith("kn-proc-choice-")).length;
+
+test("KN condition sockets combine comparisons of plain reads without a reporter", () => {
+  const source = `let i = 0; let limit = 7; let total = 0;
+    function read(name: string): number { return getVar(name) as number; }
+    sprite("stage actor", {}, () => {});
+    onStart(() => {
+      while (i < read("limit") && read("total") !== 99) {
+        if ((i >= 2 && i < 5) || i === 6) total += i;
+        i++;
+      }
+    });`;
+  const p = compile(source);
+  assert.equal(choiceCount(p), 0);
+  assert.deepEqual(blocksOf(p.workspaceData).filter(b => b.type === "logic_operation")
+    .map(b => b.fields.type).sort(), ["and", "and", "or"]);
+  if (existsSync(bin)) {
+    const vars = runVm(source);
+    assert.equal(vars["kn-var-i"], 7);
+    assert.equal(vars["kn-var-total"], 15);
+  }
+});
+
+test("template-bound names remain short circuited, including reads through wrappers", () => {
+  const id = "30000000-0000-4000-8000-000000000002";
+  for (const right of [`getVar("${id}")`, `read("${id}")`, "privateValue"]) {
+    const p = compile(`let done = 0; let privateValue = 1;
+      function read(name: string): number { return getVar(name) as number; }
+      onStart(() => { if (done > 0 && ${right} === 0) done = 2; else done = 1; });`);
+    assert.ok(choiceCount(p) > 0, right);
+    assert.ok(!typesOf(p.workspaceData).includes("logic_operation"), right);
+  }
+  const counted = compile(`let hits = 0; onStart(() => {
+    for (let i = 0; i < 10; i++) if (i > 3 && i < 7) hits++;
+  });`);
+  assert.equal(choiceCount(counted), 0);
+});
+
+test("KN keeps short circuiting for calls, updates, guarded reads and value sockets", () => {
+  const prelude = `let i = 0; let hits = 0; const a = [1];
+    sprite("stage actor", {}, () => {});
+    function hit(): number { hits++; return hits; }`;
+  for (const body of [
+    `if (i > 0 && hit() > 0) i++;`,
+    `if (i === 0 || hits++ > 0) i++;`,
+    `if (i > 0 && a[i] > 0) i++;`,
+    `if (i > 0 && Math.random() > 0.5) i++;`,
+    `if (i > 0 && 1 / i > 0) i++;`,
+    `if (i || 2) i++;`,
+    `console.log(i > 1 && hits < 5);`,
+  ]) {
+    const source = `${prelude} onStart(() => { ${body} });`;
+    assert.ok(choiceCount(compile(source)) > 0, body);
+  }
+  if (existsSync(bin)) {
+    const v = runVm(`${prelude} onStart(() => {
+      if (i > 0 && hit() > 0) i++;
+      if (i === 0 || hits++ > 0) i++;
+      if (i > 0 && hit() > 0) i++;
+    });`);
+    assert.equal(v["kn-var-hits"], 1);
+    assert.equal(v["kn-var-i"], 2);
+  }
+});
 
 const vmTest = (name, source, expected) => test(name, { skip: !existsSync(bin) }, () => {
   const vars = runVm(source);
@@ -178,11 +244,40 @@ onStart(() => {
 
 test("共享辅助过程按实际调用传递保留，用户同名函数始终保留", () => {
   const report = compile(`function __arr_includes(n: number): number { let v = n; return v + 1; }
-    let result = ""; onStart(() => { result = "abc".toUpperCase(); });`);
+    let text = "abc"; let result = ""; onStart(() => { result = text.toUpperCase(); });
+    onStart(() => { text = "def"; });`);
   const names = new Set(report.procedures.map(p => p.name));
   assert.ok(names.has("__str_toUpperCase") && names.has("__str_indexOf") && names.has("__str_range"));
   assert.ok(names.has("__arr_includes"));
 });
+
+test("KN 单脚本大小写转换只拆分固定字母表，按原生下标逐字查找", () => {
+  const report = compile(`let text = "aZ0中"; onStart(() => {
+    console.log(text.toUpperCase(), text.toLowerCase());
+  });`);
+  assert.ok(!report.procedures.some(p => p.name === "__str_indexOf"));
+  for (const [name, letters] of [
+    ["__str_toUpperCase", "abcdefghijklmnopqrstuvwxyz"],
+    ["__str_toLowerCase", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"],
+  ]) {
+    const ws = report.procedures.find(p => p.name === name).workspaceData;
+    const types = typesOf(ws);
+    assert.equal(types.filter(type => type === "text_split").length, 1);
+    assert.equal(types.filter(type => type === "list_index_of").length, 1);
+    assert.ok(!types.some(type => type.startsWith("String.")));
+    assert.ok(blocksOf(ws).some(b => b.type === "text" && b.fields.TEXT === letters));
+  }
+});
+
+vmTest("大小写转换保留前导零、非 ASCII 字符和空串，输入只求值一次", `
+let calls = 0; let upper = ""; let lower = ""; let empty = "x";
+function source(): string { calls++; return "00aZ1!中ßé"; }
+onStart(() => {
+  upper = source().toUpperCase();
+  lower = source().toLowerCase();
+  let s = "";
+  empty = s.toUpperCase();
+});`, { calls: 2, upper: "00AZ1!中ßé", lower: "00az1!中ßé", empty: "" });
 
 test("递归经回调重入与嵌套回调捕获外层局部时仍保留帧列表", () => {
   const rec = compile(`let total = 0;
