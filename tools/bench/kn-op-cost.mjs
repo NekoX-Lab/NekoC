@@ -125,6 +125,14 @@ export const CASES = {
   // 计数 for 循环（变量边界 limit）：旧编法（并发事件迫使全局 limit 回退到 repeat_forever_until，循环体内无额外语句）与新编法（traverse_number）对照。
   forCountedOld: { globals: [`limit = ${N}`], functions: 'onMessage("__for_unused", () => {});', body: forCountedBody, total: forCountedSum },
   forCountedNew: { globals: [`limit = ${N}`], body: forCountedBody, total: forCountedSum },
+  listInitPair: { body: `warp(() => {
+    for (let i = 0; i < 4096; i++) {
+      appendList("left", 0);
+      appendList("right", i % 7);
+    }
+    total = (listLength("left") as number) + (listLength("right") as number)
+      + (listItem("right", "any", 4096) as number);
+  });`, total: 8192 },
   classMethod: {
     functions: `class Vec { x = 0; y = 0;
       step(v: number): number {
