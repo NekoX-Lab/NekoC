@@ -150,6 +150,17 @@ export const CASES = {
     for (let i = 0; i < 8000; i++) appendList("values", i / 2 + start);
     total = (listLength("values") as number) + (listItem("values", "any", 8000) as number);
   });`, total: 12012.5 },
+  listBufferBranch: { globals: ["acc", "bias = 37"], functions: `
+    defineProc("rows", [], () => { warp(() => {
+      deleteListItem("values", "all", 1);
+      for (let i = 0; i < 128; i++) {
+        acc = i - bias;
+        if (acc < 0) acc = 0;
+        appendList("values", acc);
+      }
+    }); });`, body: `warp(() => {
+      for (let j = 0; j < 100; j++) { callProc("rows"); total += listItem("values", "any", 128) as number; }
+    });`, total: 9000 },
   classMethod: {
     functions: `class Vec { x = 0; y = 0;
       step(v: number): number {
