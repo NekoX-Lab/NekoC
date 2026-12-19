@@ -101,6 +101,58 @@ test("tsarray: in-bounds array reads use share-player list blocks", () => {
   assert.ok(!generated.some(block => block.type.startsWith("_object_")));
 });
 
+test("KN joins with the default separator by converting the list once", () => {
+  const program = sep => `const a = ["007", "中", "", "x,y"];
+    onStart(() => { console.log(a.join(${sep})); });`;
+  for (const sep of ["", `","`, "`,`"]) {
+    const p = compile(program(sep));
+    assert.ok(!p.procedures.some(proc => proc.name === "__arr_join"));
+    assert.ok(blocks(p).some(b => b.type === "convert_type" && b.fields.type === "string"));
+    assertJsLogs(program(sep));
+  }
+  const multiple = compile(program("") + ` onKey("49", () => { a.push("later"); });`);
+  assert.ok(multiple.procedures.some(proc => proc.name === "__arr_join"));
+  const literal = compile(`onStart(() => { console.log([1, 2].join()); });`);
+  assert.ok(literal.procedures.some(proc => proc.name === "__arr_join"));
+  assertJsLogs(`let calls = 0; const a = [1, 2];
+    function recv(): number[] { calls++; return a; }
+    function sep(): string { a.push(3); return ","; }
+    onStart(() => {
+      const empty: number[] = [];
+      console.log(recv().join(), calls, a.join(sep()), empty.join(), [true, false].join(","));
+    });`);
+});
+
+test("KN array join combines the separator and item only for an isolated builtin join", () => {
+  const source = `onStart(() => { console.log([1, 2, 3].join("-")); });`;
+  const helper = extra => Object.values(compile(source + extra).procedures
+    .find(p => p.name === "__arr_join").workspaceData.blocks);
+  const combined = b => b.type === "text_join" && b.mutation.includes('items="3"');
+  const fast = helper("");
+  assert.equal(fast.filter(combined).length, 1);
+  assert.equal(fast.filter(b => b.type === "list_length").length, 1);
+  assert.ok(fast.some(b => b.type === "traverse_number"));
+  assert.ok(!fast.some(b => b.type.startsWith("Array.")));
+  assert.ok(!helper(`onStart(() => { console.log(1); });`).some(combined));
+  assert.ok(!helper(`function join(a: string, b: string): string { return b; }`).some(combined));
+});
+
+test("KN array join preserves evaluation order, aliases, Unicode and callback effects", () => {
+  assertJsLogs(`let trace = "";
+    let words = ["", "🐱", ""];
+    function receiver(): string[] { trace += "r"; return words; }
+    function separator(): string { trace += "s"; words.push("007"); words = ["new"]; return "🌟"; }
+    onStart(() => {
+      const alias = words;
+      const result = receiver().join(separator());
+      console.log(result, trace, alias.join(""), words.join());
+      const empty: number[] = [];
+      console.log(empty.join(separator()), trace, [42].join() === "42");
+      const labels = [1, 2, 3].map(n => { trace += n; return [n, n + 1].join(""); });
+      console.log(labels.join(), trace);
+    });`);
+});
+
 test("KN uses the last-item socket only for a matching receiver and a unit offset", () => {
   const source = `onStart(() => { const a = [10,20,30], b = [1,2];
     console.log(a[a.length - 1], a[a.length - 2], a[b.length - 1]);

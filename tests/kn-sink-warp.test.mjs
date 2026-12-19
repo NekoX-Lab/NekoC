@@ -99,3 +99,78 @@ test("a continue on the final iteration still delivers dirty globals", () => {
       }
     }); });`, { x: 4 });
 });
+
+const listener = `onMessage("sum", () => {
+  warp(() => { repeatTimes(6, () => { x += 1; }); });
+});`;
+
+function receiverStores(project, name) {
+  const hats = Object.values(project.actors.actorsDict).flatMap(actor => actor.nekoBlockJsonList);
+  const receivers = hats.filter(b => b.type === "self_listen");
+  assert.ok(receivers.length);
+  return writes([{ nekoBlockJsonList: receivers }], name);
+}
+
+test("synchronous receivers load their own globals again on each broadcast", () => {
+  const p = check(`let x = 4; let y = 0; let sum = 0;
+    onStart(() => { repeatTimes(2, () => { broadcastAndWait("sum"); });
+      broadcastAndWait("sum"); });
+    sprite("left", {}, () => { ${listener} });
+    sprite("right", {}, () => {
+      onMessage("sum", () => {
+        warp(() => { repeatTimes(5, () => { y += 2; }); });
+        wait(0.01); sum += y;
+      });
+    });`, { x: 22, y: 30, sum: 60 });
+  for (const name of ["x", "y"]) {
+    const [store] = receiverStores(p, name);
+    assert.equal(store.inputs.value.type, "script_variables_value");
+  }
+});
+
+test("other messages do not disqualify an independent synchronous receiver", () => {
+  const p = check(`let x = 0; onStart(() => { broadcastAndWait("sum"); });
+    onKey("49", () => { broadcast("other"); }); ${listener}`, { x: 6 });
+  assert.equal(receiverStores(p, "x")[0].inputs.value.type, "script_variables_value");
+});
+
+test("a comparison helper using only its parameters leaves the writeback outside the loop", () => {
+  const p = check(`let x = 0; let total = 0;
+    onStart(() => { appendList("vals", 9); repeatTimes(3, () => { broadcastAndWait("sum"); }); });
+    onMessage("sum", () => { warp(() => { repeatTimes(6, () => {
+      if (x !== (listItem("vals", "any", 1) as number)) total += 1;
+      x += 1;
+    }); }); });`, { x: 18, total: 17 });
+  assert.ok(Object.keys(p.procedures.proceduresDict).some(id => id.startsWith("kn-proc-choice-")));
+  const receiver = Object.values(p.actors.actorsDict).flatMap(a => a.nekoBlockJsonList)
+    .find(b => b.type === "self_listen");
+  let warp = receiver.statements.DO;
+  while (warp && warp.type !== "warp") warp = warp.next;
+  const loop = warp.statements.DO;
+  assert.equal(loop.type, "repeat_n_times");
+  for (const name of ["x", "total"]) {
+    const stores = receiverStores(p, name);
+    assert.equal(stores.length, 1, name);
+    assert.equal(stores[0].inputs.value.type, "script_variables_value");
+    assert.deepEqual(writes([{ nekoBlockJsonList: [loop.next] }], name), stores);
+  }
+});
+
+test("a second sender, async send, clone or outside observer keeps global updates live", () => {
+  for (const extra of [
+    `onKey("49", () => { broadcast("sum"); });`,
+    `onKey("49", () => { broadcast("sum", 42); });`,
+    `onKey("49", () => { broadcastAndWait("sum"); });`,
+    `onStart(() => { broadcastAndWait("sum"); });`,
+    `onKey("49", () => { createClone(); });`,
+    `onKey("49", () => { console.log(x); });`,
+    `onMessage("sum", () => { console.log(x); });`,
+    `onKey("49", () => { showVariable("x"); });`,
+    `defineProc("send", [], () => { broadcastAndWait("sum"); }); onKey("49", () => { callProc("send"); });`,
+  ]) {
+    const p = check(`let x = 0; onStart(() => { broadcastAndWait("sum"); });
+      ${listener} ${extra}`, { x: extra.startsWith("onStart") ? 12 : 6 });
+    const [store] = receiverStores(p, "x");
+    assert.equal(store.inputs.value.type, "math_arithmetic", extra);
+  }
+});
