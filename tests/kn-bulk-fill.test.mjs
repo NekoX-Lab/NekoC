@@ -22,11 +22,13 @@ function check(source, expectedCopies, expectedLogs, optimize = true, expectedBu
       .flatMap(owner => owner.nekoBlockJsonList);
     const copies = [];
     const buffers = [];
+    const bufferParams = [];
     const slots = [];
     const replaces = [];
     while (pending.length) {
       const block = pending.pop();
       if (block.type === "script_variables_param" && block.fields.TEXT.startsWith("__nekoc_ts_slot_")) slots.push(block);
+      if (block.type === "script_variables_param" && block.fields.TEXT.startsWith("__nekoc_ts_buffer_")) bufferParams.push(block.fields.TEXT);
       if (block.type === "replace_list_item") replaces.push(block);
       if (block.type === "list_copy" && block.inputs.list.type === "text_split") copies.push(block);
       if (block.type === "list_copy" && block.inputs.list.type === "script_variables_value"
@@ -36,7 +38,15 @@ function check(source, expectedCopies, expectedLogs, optimize = true, expectedBu
     }
     assert.equal(copies.length, expectedCopies, source);
     if (expectedBuffers !== undefined) {
-      assert.equal(buffers.length, expectedBuffers, source);
+      const names = buffers.map(b => b.inputs.list.fields.TEXT);
+      assert.equal(new Set(names).size, buffers.length, source);
+      assert.deepEqual(bufferParams.sort(), names.sort(), source);
+      if (Array.isArray(expectedBuffers)) {
+        const targets = buffers.map(b => project.variables.variablesDict[b.inputs.target_list.fields.list].name);
+        assert.deepEqual(targets.sort(), [...expectedBuffers].sort(), source);
+      } else {
+        assert.equal(buffers.length, expectedBuffers, source);
+      }
       assert.ok(!Object.keys(project.variables.variablesDict).some(id => id.includes("__nekoc_ts_buffer_")));
     }
     if (expectedLogs) {
@@ -179,10 +189,106 @@ test("KN bulk fill computes a dense numeric sequence and keeps following stateme
   check(source, 0, logs, false);
 });
 
-function checkBuffer(source, count, logs) {
-  check(source, 0, logs, true, count);
+function checkBuffer(source, expected, logs) {
+  check(source, 0, logs, true, expected);
   if (logs) check(source, 0, logs, false, 0);
 }
+
+function branchPair(count) {
+  return `onStart(() => { warp(() => {
+    deleteListItem("left", "all", 1);
+    deleteListItem("right", "all", 1);
+    for (let i = 0; i < ${count}; i++) {
+      if ((listLength("right") as number) % 2 === 0) {
+        appendList("left", (listLength("right") as number) + 1);
+        appendList("right", (listItem("left", "last", 1) as number) * 2);
+      } else {
+        appendList("right", (listItem("left", "last", 1) as number) + 3);
+        appendList("left", (listItem("right", "last", 1) as number) + 1);
+      }
+    }
+    console.log(listLength("left"), listLength("right"),
+      listItem("left", "any", 1), listItem("right", "any", 1),
+      listItem("left", "last", 1), listItem("right", "last", 1));
+  }); });`;
+}
+
+function mixedColumns(count) {
+  return `defineProc("rows", [], () => { warp(() => {
+    deleteListItem("x", "all", 1);
+    deleteListItem("y", "all", 1);
+    for (let i = 0; i < ${count}; i++) {
+      appendList("x", i / 2 + (listLength("z") as number));
+      replaceListItem("y", "any", listLength("x"), (listItem("x", "last", 1) as number) * 2);
+      appendList("z", (listItem("y", "last", 1) as number) + (listItem("bias", "any", 1) as number));
+    }
+  }); });
+  onStart(() => {
+    appendList("bias", 7);
+    appendList("z", 99);
+    repeatTimes(2, () => {
+      callProc("rows");
+      console.log(listLength("x"), listLength("y"), listLength("z"),
+        listItem("x", "last", 1), listItem("y", "last", 1),
+        listItem("z", "any", 1), listItem("z", "last", 1));
+    });
+  });`;
+}
+
+function fourColumns(count) {
+  return `onStart(() => { warp(() => {
+    for (let i = 0; i < ${count}; i++) {
+      appendList("a", i / 2);
+      appendList("b", (listItem("a", "last", 1) as number) * 2);
+      if (i % 2 === 0) replaceListItem("c", "any", i + 1, i - 4);
+      else appendList("c", i + 4);
+      replaceListItem("d", "any", i + 1, (listItem("c", "last", 1) as number) * 2);
+      replaceListItem("a", "last", 1, (listItem("d", "last", 1) as number) + 1);
+    }
+    console.log(listLength("a"), listLength("b"), listLength("c"), listLength("d"),
+      listItem("a", "last", 1), listItem("b", "last", 1),
+      listItem("c", "last", 1), listItem("d", "last", 1));
+  }); });`;
+}
+
+test("KN buffers both destinations when branches write in opposite orders", () => {
+  checkBuffer(branchPair(32), ["left", "right"], ["32 32 1 2 35 34"]);
+});
+
+test("KN buffers cleared and persisted columns independently across procedure calls", () => {
+  checkBuffer(mixedColumns(24), ["x", "y", "z"], [
+    "24 24 25 35.5 71 99 78", "24 24 49 59.5 119 99 126",
+  ]);
+});
+
+test("KN redirects repeated writes, indices and intermediate reads across four columns", () => {
+  checkBuffer(fourColumns(16), ["a", "b", "c", "d"], ["16 16 16 16 39 15 19 38"]);
+});
+
+test("KN buffers a group only if each list is private, scalar and written on every path", () => {
+  const loop = (body, count = 32) => `warp(() => {
+    for (let i = 0; i < ${count}; i++) { appendList("a", i + offset); ${body} }
+  });`;
+  const pair = loop(`appendList("b", i - offset);`);
+  for (const body of [
+    `onStart(() => { ${pair} }); onKey("49", () => { console.log(listLength("b")); });`,
+    `onStart(() => { const alias = getList("b"); ${pair} console.log(alias.length); });`,
+    `onStart(() => { ${loop('if (i > 2) appendList("b", i);')} });`,
+    `onStart(() => { ${loop('appendList("b", getList("nested"));')} });`,
+    `onStart(() => { ${loop('appendList("b", i); appendList("c", i); appendList("d", i); appendList("e", i);')} });`,
+    `onStart(() => { ${loop('appendList("b", i); appendList("b", i + 1);', 8193)} });`,
+  ]) checkBuffer(`let offset = 7; ${body}`, 0);
+});
+
+test("KN bounds growth by the largest branch rather than the sum of both branches", () => {
+  checkBuffer(`let offset = 1; onStart(() => { warp(() => {
+    for (let i = 0; i < 9000; i++) {
+      appendList("a", i + offset);
+      if (i === 1) appendList("b", 9);
+      else replaceListItem("b", "any", i + 1, 7);
+    }
+  }); });`, ["a", "b"]);
+});
 
 test("dynamic KN writes read back from the buffer and publish before the next statement", () => {
   checkBuffer(`let sum = 0;

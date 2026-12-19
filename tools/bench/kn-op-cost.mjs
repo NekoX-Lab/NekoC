@@ -191,6 +191,13 @@ export const CASES = {
     for (let i = 0; i < 8000; i++) appendList("values", i / 2 + start);
     total = (listLength("values") as number) + (listItem("values", "any", 8000) as number);
   });`, total: 12012.5 },
+  listBufferPair: { globals: ["offset = 7"], body: `warp(() => {
+    for (let i = 0; i < 4096; i++) {
+      appendList("left", i + offset);
+      appendList("right", i * offset);
+    }
+    total = (listItem("left", "last", 1) as number) + (listItem("right", "last", 1) as number);
+  });`, total: 32767 },
   listBufferBranch: { globals: ["acc", "bias = 37"], functions: `
     defineProc("rows", [], () => { warp(() => {
       deleteListItem("values", "all", 1);
