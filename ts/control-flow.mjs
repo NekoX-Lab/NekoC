@@ -54,7 +54,90 @@ function guard(c, parent, compile, continuing = null) {
 }
 
 export function statementList(c, statements, parent) {
-  return chain(c, Array.from(statements, statement => guard(c, parent, p => c.compileStatement(statement, p))));
+  const ids = Array.from(statements, statement => guard(c, parent, p => c.compileStatement(statement, p)));
+  for (let i = 1; i < ids.length; i++) {
+    if (ts.isVariableStatement(statements[i - 1]) && (ts.isForStatement(statements[i]) || c.blocks[ids[i]]?.type === "warp")
+      && c.target.name === "kitten-n" && !c.runtimeInitializers.size && !c.objectHeap) {
+      const { hasConcurrentScripts, hasTell } = analyzeProgramConcurrency(c);
+      if (!hasConcurrentScripts && !hasTell) lowerIntegerUpdates(c, statements, ids, i);
+    }
+  }
+  return chain(c, ids);
+}
+
+// Match the emitted numeric path before procedure locals are rebound to KN
+// script variables. This keeps JS string +=, diagnostics and frame lowering
+// intact. Require an uninterrupted run of literal local initializers.
+function lowerIntegerUpdates(c, statements, ids, index) {
+  const child = (id, slot) => c.blocks[Object.entries(c.connections[id] ?? {})
+    .find(([, edge]) => (edge.input_name ?? edge.type) === slot)?.[0]];
+  const integer = block => {
+    const text = block?.type === "math_number" ? block.fields.NUM : null;
+    const n = Number(text);
+    // Require a canonical numeric field. In particular String(-0) is "0".
+    return Number.isSafeInteger(n) && String(n) === text ? n : NaN;
+  };
+  // A warp executes its body once. Cross only its entry and a pure range
+  // guard, never a preceding call or an enclosing loop back edge.
+  const head = c.blocks[ids[index]];
+  const guard = head?.type === "warp" ? child(head.id, "DO") : head;
+  if (guard?.type !== "controls_if") return;
+  const check = child(guard.id, "IF0"), loop = child(guard.id, "DO0");
+  if (loop?.type !== "traverse_number" || check?.type !== "logic_compare"
+    || !Number.isFinite(integer(child(check.id, "A"))) || !Number.isFinite(integer(child(check.id, "B")))) return;
+  const from = integer(child(loop.id, "from")), to = integer(child(loop.id, "to"));
+  const step = integer(child(loop.id, "by"));
+  const peak = Math.max(Math.abs(from), Math.abs(to));
+  // Keep counter rounding, the final step and the inclusive span exact.
+  if (!(step > 0 && peak + step <= 0xffff_ffff)) return;
+  const count = Math.floor(Math.abs(to - from) / step) + 1;
+  const counter = child(loop.id, "value");
+  if (counter?.type !== "traverse_number_param" || !counter.fields.TEXT.startsWith("__nekoc_ts_")) return;
+
+  // No calls, branches, other writes or RHS reads of mutable values. By the
+  // triangle inequality |initial| + count * sum(max |delta|) bounds every
+  // prefix, including intermediate values when updates cancel within a turn.
+  const changes = [], growth = new Map();
+  for (let set = child(loop.id, "DO"); set; set = child(set.id, "next")) {
+    if (set.type !== "variables_set" || c.namedVariableBlocks.has(set)) return;
+    const name = set.fields.variable;
+    const op = child(set.id, "value");
+    if (op?.type !== "math_arithmetic" || !["add", "minus"].includes(op.fields.type)) return;
+    const old = child(op.id, "A"), rhs = child(op.id, "B");
+    if (old?.type !== "variables_get" || old.fields.variable !== name || c.namedVariableBlocks.has(old)) return;
+    const delta = rhs?.type === "traverse_number_value" && rhs.fields.TEXT === counter.fields.TEXT
+      ? peak : Math.abs(integer(rhs));
+    if (!Number.isFinite(delta)) return;
+    growth.set(name, (growth.get(name) ?? 0) + count * delta);
+    changes.push({ set, op, old, rhs });
+  }
+  for (let i = index - 1; growth.size && i >= 0 && ts.isVariableStatement(statements[i]); i--) {
+    const list = statements[i].declarationList;
+    if (!(list.flags & ts.NodeFlags.Let)) return;
+    let init = c.blocks[ids[i]];
+    for (const d of list.declarations) {
+      if (!d.initializer || !ts.isIdentifier(d.name) || init?.type !== "variables_set"
+        || init.fields.variable !== d.name.text || !d.name.text.startsWith("__nekoc_ts_")) return;
+      const value = integer(child(init.id, "value"));
+      if (!Number.isSafeInteger(Math.abs(value) + (growth.get(d.name.text) ?? 0))) return;
+      growth.delete(d.name.text);
+      init = child(init.id, "next");
+    }
+    if (init) return;
+  }
+  if (growth.size) return;
+  for (const { set, op, old, rhs } of changes) {
+    set.type = "change_variables";
+    set.fields.method = op.fields.type === "add" ? "increase" : "decrease";
+    delete c.connections[set.id][op.id];
+    rhs.parent_id = set.id;
+    c.connectInput(set.id, rhs.id, "value", "value");
+    for (const { id } of [op, old]) {
+      delete c.blocks[id];
+      delete c.connections[id];
+      delete c.sourceMap[id];
+    }
+  }
 }
 
 export function loopBody(c, statements, parent, epilogue = null) {
@@ -393,6 +476,7 @@ export function analyzeProgramConcurrency(c) {
   let eventCount = 0;
   let reentrant = false;
   let hasClones = false;
+  let hasTell = false;
   let spriteCount = 0;
   const seen = new Set();
   const visit = node => {
@@ -403,6 +487,7 @@ export function analyzeProgramConcurrency(c) {
       const leaf = path ? path.split(".").at(-1) : null;
       if (path === "sprite") spriteCount++;
       if (leaf === "clone" || leaf === "createClone") hasClones = true;
+      if (leaf === "tell" || leaf === "tellAndWait" || leaf === "syncTell") hasTell = true;
       if (leaf && REENTRANT_HATS.has(leaf)) reentrant = true;
       if (leaf && EVENT_HATS.has(leaf)) eventCount++;
     }
@@ -429,6 +514,7 @@ export function analyzeProgramConcurrency(c) {
   }
   const result = {
     hasClones,
+    hasTell,
     hasConcurrentScripts: reentrant || hasClones || spriteCount > 0 || eventCount > 1,
   };
   c._forOfConcurrency = result;
