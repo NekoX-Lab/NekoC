@@ -21,6 +21,8 @@ const MIN_ITEMS: u32 = 64;
 const MAX_ITEMS: u32 = 16_384;
 const TEXT_BUDGET: usize = 96 * 1024;
 
+// Shared with fixed slots, buffer loops and setup checks. Keep their
+// unsigned integer syntax independent of the fill evaluator.
 fn number(g: &Graph, id: &str) -> Option<u32> {
     if g.kind(id) != "math_number" {
         return None;
@@ -32,12 +34,56 @@ fn number(g: &Graph, id: &str) -> Option<u32> {
         .or_else(|| field.as_u64()?.try_into().ok())
 }
 
-// Nonnegative integers keep every intermediate exact in JS, the KN decimal
-// arithmetic helpers and the local VM. Never fold arbitrary user expressions.
+fn fill_literal(g: &Graph, id: &str) -> Option<(f64, String)> {
+    const MAX_TOKEN_LEN: usize = 16;
+    if g.kind(id) != "math_number" {
+        return None;
+    }
+    let field = g.block(id)?.get("fields")?.get("NUM")?;
+    let n = match field {
+        Value::String(text) if text.len() <= MAX_TOKEN_LEN => text.parse::<f64>().ok()?,
+        Value::Number(value) => value.as_f64()?,
+        _ => return None,
+    };
+    if !n.is_finite() || n.abs() > f64::from(u32::MAX) || (n == 0.0 && n.is_sign_negative()) {
+        return None;
+    }
+    // KN text_split applies Number to nonblank numeric tokens. Only emit
+    // short, ordinary decimal spellings that round-trip unchanged.
+    let token = n.to_string();
+    if token.len() > MAX_TOKEN_LEN
+        || token.split_once('.').is_some_and(|(_, f)| f.len() > 6)
+        || field.as_str().is_some_and(|text| text != token)
+    {
+        return None;
+    }
+    Some((n, token))
+}
+
+fn signed_bound(g: &Graph, id: &str) -> Option<i64> {
+    // Keep every nonnegative bound on the original path for count_and_index.
+    if let Some(n) = number(g, id) {
+        return Some(i64::from(n));
+    }
+    let (n, _) = fill_literal(g, id)?;
+    (n < 0.0 && n.fract() == 0.0).then_some(n as i64)
+}
+
+// In sixteenths, |value| <= u32::MAX takes at most 36 binary digits
+// and 10 + 4 decimal digits, below KN Decimal's 16 significant digits.
+// Check every node: a later operation cannot undo intermediate rounding.
+// A standalone decimal literal needs no arithmetic (see encode).
+const SCALE: i64 = 16;
+
+fn exact_div(a: i64, b: i64) -> Option<i64> {
+    // A negative divisor could turn zero into -0.
+    (b > 0 && a % b == 0).then(|| a / b)
+}
+
 enum Expr {
-    Literal(u32),
+    Literal(i64),
     Index,
-    Binary(fn(u32, u32) -> Option<u32>, Box<Expr>, Box<Expr>),
+    Binary(fn(i64, i64) -> Option<i64>, Box<Expr>, Box<Expr>),
 }
 
 impl Expr {
@@ -46,16 +92,29 @@ impl Expr {
             return None;
         }
         match g.kind(id) {
-            "math_number" => Some(Self::Literal(number(g, id)?)),
+            "math_number" => {
+                let (n, _) = fill_literal(g, id)?;
+                let units = n * SCALE as f64;
+                (units.fract() == 0.0).then_some(Self::Literal(units as i64))
+            }
             "traverse_number_value" if !index.is_empty() && g.field(id, "TEXT") == index => {
                 Some(Self::Index)
             }
             kind @ ("math_arithmetic" | "math_modulo") => {
-                let op = match (kind, g.field(id, "type")) {
-                    ("math_modulo", _) => u32::checked_rem,
-                    (_, "add") => u32::checked_add,
-                    (_, "multiply") => u32::checked_mul,
-                    (_, "minus") => u32::checked_sub,
+                let op: fn(i64, i64) -> Option<i64> = match (kind, g.field(id, "type")) {
+                    ("math_modulo", _) => {
+                        |a, b| (a >= 0 && b > 0 && a % SCALE == 0 && b % SCALE == 0).then(|| a % b)
+                    }
+                    (_, "add") => i64::checked_add,
+                    (_, "minus") => i64::checked_sub,
+                    (_, "multiply") => |a, b| {
+                        // Integer zero would lose the sign of 0 * -x.
+                        if (a == 0 && b < 0) || (b == 0 && a < 0) {
+                            return None;
+                        }
+                        exact_div(a.checked_mul(b)?, SCALE)
+                    },
+                    (_, "divide") => |a, b| exact_div(a.checked_mul(SCALE)?, b),
                     _ => return None,
                 };
                 let input =
@@ -66,37 +125,60 @@ impl Expr {
         }
     }
 
-    fn at(&self, i: u32) -> Option<u32> {
-        match self {
-            Self::Literal(n) => Some(*n),
-            Self::Index => Some(i),
-            Self::Binary(op, a, b) => op(a.at(i)?, b.at(i)?),
-        }
+    fn at(&self, i: i64) -> Option<i64> {
+        let units = match self {
+            Self::Literal(n) => *n,
+            Self::Index => i.checked_mul(SCALE)?,
+            Self::Binary(op, a, b) => op(a.at(i)?, b.at(i)?)?,
+        };
+        (units.unsigned_abs() <= u64::from(u32::MAX) * SCALE as u64).then_some(units)
     }
+}
 
-    fn encode(&self, count: u32, budget: usize) -> Option<(String, &'static str)> {
-        if let Self::Literal(digit @ 0..=9) = self {
-            return Some((digit.to_string().repeat(count as usize), ""));
+fn encode(
+    g: &Graph,
+    id: &str,
+    range: &Iterations<'_>,
+    budget: usize,
+) -> Option<(String, &'static str)> {
+    let count = range.count as usize;
+    if g.kind(id) == "math_number" {
+        let (_, token) = fill_literal(g, id)?;
+        if token.len() == 1 {
+            return Some((token.repeat(count), ""));
         }
-        let mut text = String::new();
-        let mut digits = true;
-        for i in 0..count {
-            let value = self.at(i)?;
-            digits &= value < 10;
-            if i > 0 {
-                text.push(',');
-            }
-            write!(text, "{value}").ok()?;
-            if !digits && text.len() > budget {
-                return None;
-            }
+        // The loop count is in MIN_ITEMS..=MAX_ITEMS. Charge every comma
+        // between tokens before allocating a repeated constant.
+        if token.len() * count + (count - 1) > budget {
+            return None;
         }
-        if digits {
-            text.retain(|c| c != ',');
-            return Some((text, ""));
-        }
-        Some((text, ","))
+        let mut text = format!("{token},").repeat(count);
+        text.pop();
+        return Some((text, ","));
     }
+    let expr = Expr::parse(g, id, range.index, 0)?;
+    let mut text = String::with_capacity(count);
+    let mut digits = true;
+    for i in range.values() {
+        let units = expr.at(i)?;
+        digits &= (0..10 * SCALE).contains(&units) && units % SCALE == 0;
+        if !text.is_empty() {
+            text.push(',');
+        }
+        if units % SCALE == 0 {
+            write!(text, "{}", units / SCALE).ok()?;
+        } else {
+            write!(text, "{}", units as f64 / SCALE as f64).ok()?;
+        }
+        if !digits && text.len() > budget {
+            return None;
+        }
+    }
+    if digits {
+        text.retain(|c| c != ',');
+        return Some((text, ""));
+    }
+    Some((text, ","))
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -112,36 +194,68 @@ struct Fill {
     separator: &'static str,
 }
 
-fn count_and_index<'a>(g: &'a Graph, id: &str) -> Option<(u32, &'a str)> {
+struct Iterations<'a> {
+    count: u32,
+    index: &'a str,
+    first: i64,
+    step: i64,
+}
+
+impl Iterations<'_> {
+    fn values(&self) -> impl Iterator<Item = i64> {
+        // k * |step| is at most the distance between the two bounds.
+        (0..self.count).map(move |k| self.first + i64::from(k) * self.step)
+    }
+}
+
+fn iterations<'a>(g: &'a Graph, id: &str) -> Option<Iterations<'a>> {
     match g.kind(id) {
-        "repeat_n_times" => Some((number(g, g.input(id, "times")?)?, "")),
+        "repeat_n_times" => Some(Iterations {
+            count: number(g, g.input(id, "times")?)?,
+            index: "",
+            first: 0,
+            step: 1,
+        }),
         "traverse_number" => {
             let param = g.input(id, "value")?;
-            let name = g.field(param, "TEXT");
-            if g.kind(param) != "traverse_number_param"
-                || name.is_empty()
-                || number(g, g.input(id, "from")?)? != 0
-                || number(g, g.input(id, "by")?)? != 1
-            {
+            let index = g.field(param, "TEXT");
+            if g.kind(param) != "traverse_number_param" || index.is_empty() {
                 return None;
             }
-            let count = number(g, g.input(id, "to")?)?.checked_add(1)?;
-            Some((count, name))
+            // KN uses inclusive endpoints and derives direction from them.
+            // Never round a fractional step or turn a zero step into a fill.
+            let first = signed_bound(g, g.input(id, "from")?)?;
+            let last = signed_bound(g, g.input(id, "to")?)?;
+            let by = number(g, g.input(id, "by")?)?;
+            let intervals = first.abs_diff(last).checked_div(u64::from(by))?;
+            let step = i64::from(by);
+            Some(Iterations {
+                count: (intervals + 1).try_into().ok()?,
+                index,
+                first,
+                step: if first <= last { step } else { -step },
+            })
         }
         _ => None,
     }
 }
 
+// Dynamic buffers and fixed slots retain their original loop restrictions.
+fn count_and_index<'a>(g: &'a Graph, id: &str) -> Option<(u32, &'a str)> {
+    let range = iterations(g, id)?;
+    (range.first == 0 && range.step == 1).then_some((range.count, range.index))
+}
+
 fn plan(g: &Graph, id: &str, mut budget: usize) -> Option<Vec<Fill>> {
-    let (count, index) = count_and_index(g, id)?;
-    if !(MIN_ITEMS..=MAX_ITEMS).contains(&count) {
+    let range = iterations(g, id)?;
+    if !(MIN_ITEMS..=MAX_ITEMS).contains(&range.count) {
         return None;
     }
     let mut targets = BTreeSet::new();
     let mut fills = Vec::new();
     let mut next = g.statement(id, "DO");
     while let Some(stmt) = next {
-        if fills.len() >= 4 || (count as usize) > budget {
+        if fills.len() >= 4 || (range.count as usize) > budget {
             return None;
         }
         let source = g.input(stmt, "list")?;
@@ -158,16 +272,19 @@ fn plan(g: &Graph, id: &str, mut budget: usize) -> Option<Vec<Fill>> {
         match g.kind(stmt) {
             "list_append" => {}
             "replace_list_item" if g.field(stmt, "item") == "any" => {
-                let pos = Expr::parse(g, g.input(stmt, "list_index")?, index, 0)?;
-                if !(0..count).all(|i| pos.at(i) == Some(i + 1)) {
+                let pos = Expr::parse(g, g.input(stmt, "list_index")?, range.index, 0)?;
+                if !range
+                    .values()
+                    .zip(1..)
+                    .all(|(i, slot)| pos.at(i) == Some(slot * SCALE))
+                {
                     return None;
                 }
             }
             _ => return None,
         }
-        let value = Expr::parse(g, g.input(stmt, "list_item_value")?, index, 0)?;
-        let (text, separator) = value.encode(count, budget)?;
-        budget -= text.len();
+        let (text, separator) = encode(g, g.input(stmt, "list_item_value")?, &range, budget)?;
+        budget = budget.checked_sub(text.len())?;
         fills.push(Fill {
             target,
             source: source.to_owned(),

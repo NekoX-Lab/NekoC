@@ -184,6 +184,17 @@ export const CASES = {
   // 计数 for 循环（变量边界 limit）：旧编法（并发事件迫使全局 limit 回退到 repeat_forever_until，循环体内无额外语句）与新编法（traverse_number）对照。
   forCountedOld: { globals: [`limit = ${N}`], functions: 'onMessage("__for_unused", () => {});', body: forCountedBody, total: forCountedSum },
   forCountedNew: { globals: [`limit = ${N}`], body: forCountedBody, total: forCountedSum },
+  listInitFraction: { body: `warp(() => {
+    for (let i = 0; i < 4096; i++) {
+      appendList("halves", i / 2 - 1024);
+      appendList("quarters", i * 0.25 - 1);
+    }
+    total = (listItem("halves", "last", 1) as number) + (listItem("quarters", "any", 2) as number);
+  });`, total: 1022.75 },
+  listInitReverse: { body: `warp(() => {
+    for (let i = 8192; i > 0; i -= 2) appendList("reverse", i / 16);
+    total = (listLength("reverse") as number) + (listItem("reverse", "any", 17) as number);
+  });`, total: 4606 },
   listInitPair: { body: `warp(() => {
     for (let i = 0; i < 4096; i++) {
       appendList("left", 0);
