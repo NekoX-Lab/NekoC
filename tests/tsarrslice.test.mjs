@@ -12,7 +12,51 @@ const run = (command, args) => {
   assert.equal(result.status, 0, result.stderr || result.stdout);
   return result.stdout;
 };
-for (const name of ["probe", "receiver", "ranges", "eval", "identity", "shadow-infinity"]) {
+const compile = source => compileFile("slice.ts", { readFile: name => name.endsWith("slice.ts") ? source : undefined });
+
+test("tsarrslice: KN copies directly from a guarded one-based cursor into a fresh list", () => {
+  const report = compile(`const a = [[1], [2], [3]]; let lo = -2;
+    const all = a.slice(), tail = a.slice(1), part = a.slice(0.9, 2.9), dynamic = a.slice(lo);`);
+  const slices = report.procedures.filter(p => p.name.startsWith("__arr_slice"));
+  assert.deepEqual(slices.map(p => p.name).sort(), ["__arr_slice", "__arr_sliceFrom", "__arr_sliceRange"]);
+  for (const { name, workspaceData: { blocks, connections } } of slices) {
+    const body = Object.values(blocks);
+    const input = (block, socket) => blocks[Object.keys(connections[block.id])
+      .find(id => connections[block.id][id].input_name === socket)];
+    assert.equal(body.filter(b => b.type === "list_length").length, 1);
+    assert.equal(body.filter(b => b.type === "temporary_list").length, 1);
+    assert.ok(!body.some(b => b.type === "list_copy" || b.type.startsWith("procedures_2_call")));
+    if (name !== "__arr_slice") assert.ok(!body.some(b => b.type === "math_round"));
+    const loop = body.find(b => b.type === "traverse_number");
+    assert.equal(blocks[loop.parent_id].type, "controls_if");
+    assert.equal(input(blocks[loop.parent_id], "IF0").fields.OP, "LTE");
+    const append = input(loop, "DO");
+    assert.equal(append.type, "list_append");
+    assert.equal(input(append, "list").type, "script_variables_value");
+    const read = input(append, "list_item_value");
+    assert.equal(read.type, "list_item");
+    assert.equal(input(read, "list").type, "procedures_2_parameter");
+    const index = input(read, "list_index");
+    assert.equal(index.type, "traverse_number_value");
+    assert.equal(index.fields.TEXT, input(loop, "value").fields.TEXT);
+  }
+});
+
+test("tsarrslice: parallel scripts, reentrant events and helper name collisions keep the local loop", () => {
+  for (const extra of [
+    `onStart(() => { console.log(a.slice(1).length); });`,
+    `onKey("49", () => { console.log(a.slice(-1).length); });`,
+    `function __arr_sliceFrom(x: number): number { return x; }`,
+  ]) {
+    const report = compile(`const a = [1, 2]; onStart(() => { console.log(a.slice().length); }); ${extra}`);
+    const slice = report.procedures.find(p => p.name === "__arr_slice");
+    const body = Object.values(slice.workspaceData.blocks);
+    assert.ok(body.some(b => b.type === "repeat_forever_until"), extra);
+    assert.ok(!body.some(b => b.type === "traverse_number" || b.type === "list_copy"), extra);
+  }
+});
+
+for (const name of ["probe", "receiver", "ranges", "eval", "identity", "shadow-infinity", "counted"]) {
   test(`tsarrslice: ${name} matches Node and passes structure/share checks with both optimizations`, async () => {
     const input = `tests/fixtures/tsarrslice-${name}.ts`;
     const expected = JSON.parse(run(process.execPath, ["tests/tsarrayfix-oracle.mjs", input]));
@@ -35,9 +79,10 @@ for (const name of ["probe", "receiver", "ranges", "eval", "identity", "shadow-i
     const sourceCheck = checkFile(input);
     assert.equal(sourceCheck.ok, true, JSON.stringify(sourceCheck.diagnostics));
     const manifest = await readManifest();
-    mkdirSync("dist/tsarrslice", { recursive: true });
+    const dir = process.env.NEKOC_SEMANTIC_ARTIFACT_DIR ?? "dist/tsarrslice";
+    mkdirSync(dir, { recursive: true });
     for (const optimize of [false, true]) {
-      const output = `dist/tsarrslice/${name}${optimize ? "-opt" : ""}.bcmkn`;
+      const output = path.join(dir, `${name}${optimize ? "-opt" : ""}.bcmkn`);
       run(bin, ["build", input, "-o", output, ...(optimize ? ["--optimize"] : [])]);
       assert.deepEqual(JSON.parse(run(bin, ["run", output, "--ticks", "600"])).logs, expected);
       const check = JSON.parse(run(bin, ["check", output, "--json"]));

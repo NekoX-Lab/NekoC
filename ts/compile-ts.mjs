@@ -540,7 +540,11 @@ class WorkspaceCompiler {
       ts.forEachChild(node, validateAddition);
     };
     for (const file of this.typeSourceFiles.values()) validateAddition(file);
+    let sliceNameTaken = false;
     const collectArrays = (node) => {
+      if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && Object.hasOwn(KN_SLICE_HELPERS, node.text)) {
+        sliceNameTaken = true;
+      }
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
         this.arrayDeclarations.set(node.name.text, node);
       }
@@ -551,11 +555,14 @@ class WorkspaceCompiler {
     for (const file of this.objectSourceFiles) collectArrays(file);
     // Scan the original sources here. Do not cache the loop analysis before
     // callbacks and their generated events have been registered.
-    const fastText = this.target.name === "kitten-n"
-      && !["splitText", "join", "contains", "length", "selectText", "__str_replaceIndex"].some(name => userFunctions.has(name))
+    const singleScriptKN = this.target.name === "kitten-n"
       && !controlFlow.analyzeProgramConcurrency({ sourceFile, objectSourceFiles: this.objectSourceFiles }).hasConcurrentScripts;
+    const fastText = singleScriptKN
+      && !["splitText", "join", "contains", "length", "selectText", "__str_replaceIndex"].some(name => userFunctions.has(name));
     this.nativeCommaJoin = fastText;
-    for (const file of this.objectSourceFiles) this.synthesizeHelpers(file, fastText ? KN_TEXT_HELPERS : SHARED_HELPERS);
+    const helpers = fastText ? KN_TEXT_HELPERS : SHARED_HELPERS;
+    const shared = singleScriptKN && !sliceNameTaken ? { ...helpers, ...KN_SLICE_HELPERS } : helpers;
+    for (const file of this.objectSourceFiles) this.synthesizeHelpers(file, shared);
     for (const name of this.callbackCaptures.keys()) this.globalVariables.add(name);
     // Helpers are compiled before event bodies: preserve captured string types
     // (including aliases) before lowering their + expressions.
@@ -7058,6 +7065,18 @@ class WorkspaceCompiler {
       return ids[0] ?? null;
     };
     switch (name) {
+      case "self.__appendListItem": {
+        if (!this.currentFunction?.sharedHelper) break;
+        // The slice helper owns the destination and already has a 1-based
+        // cursor. Append the reference itself, without a per-item procedure.
+        const [out, source, index] = call.arguments;
+        return listBlock("list_append", out, null, [["list_item_value", parent => {
+          const item = this.addBlock({ type: "list_item", parent_id: parent, fields: { item: "any" }, is_output: true });
+          this.connectInput(item, this.compileExpression(source, item), "list", "value");
+          this.connectInput(item, this.compileExpression(index, item), "list_index", "value");
+          return item;
+        }]]);
+      }
       case "__listDelete":
         return listBlock("delete_list_item", call.arguments[0], { item: "any" }, [["list_index", (id) => this.compileExpression(call.arguments[1], id)]]);
       case "__listDeleteLast":
@@ -7415,12 +7434,22 @@ class WorkspaceCompiler {
           return helper("__arr_join", args[0] ?? literal(","));
         }
         case "concat": this.unsupported(call, "Array.concat requires statically known argument types; annotate arrays and pass each argument explicitly");
-        case "slice":
+        case "slice": {
+          if (this.functionProcedures.get("__arr_sliceFrom")?.fn.sharedHelper
+            && args.every(arg => ts.isNumericLiteral(stripParens(arg)))) {
+            // Only literals can be replaced without dropping effects or
+            // capturing a shadowed NaN/Infinity. Clamp against live length inside.
+            const start = args.length ? Math.trunc(Number(stripParens(args[0]).text)) : 0;
+            const end = args[1] && Math.trunc(Number(stripParens(args[1]).text));
+            if (Number.isSafeInteger(start + 1) && end === undefined) return helper("__arr_sliceFrom", literal(start + 1));
+            if (Number.isSafeInteger(start + 1) && Number.isSafeInteger(end)) return helper("__arr_sliceRange", literal(start + 1), literal(end));
+          }
           // The helper receives saved inputs before it reads length. Numeric
           // 1 / 0 supplies the omitted end without a second receiver evaluation
           // or a generated identifier that a user's Infinity binding can capture.
           return helper("__arr_slice", args[0] ?? literal(0), args[1] ?? ts.factory.createBinaryExpression(
             literal(1), ts.SyntaxKind.SlashToken, literal(0)));
+        }
         case "reverse": return helper("__arr_reverse");
         case "at":
           if (args.length !== 1) this.unsupported(call, "Array.at expects one index");
@@ -8448,6 +8477,49 @@ function stringSplitHelper(reuseParts) {
     return __out;
   }` };
 }
+
+// KN traverse_number counts backwards for a reversed range and shares its
+// cursor across invocations. Guard empty slices and use it only in single-script
+// programs. The loop makes no calls back into user code. list_copy would also
+// duplicate nested lists, breaking the shallow copy.
+const KN_SLICE_COPY = `
+    const __sO = [];
+    if (__sFirst <= __sEnd) {
+      self.forRange("__sK", __sFirst, __sEnd, 1, () => {
+        self.__appendListItem(__sO, __arrL, self.rangeValue("__sK"));
+      });
+    }
+    return __sO;`;
+
+const KN_SLICE_HELPERS = {
+  __arr_sliceFrom: { source: `function __arr_sliceFrom(__arrL, __sFirst) {
+    const __sEnd = __arrL.length;
+    ${KN_SLICE_COPY}
+  }` },
+  __arr_sliceRange: { source: `function __arr_sliceRange(__arrL, __sFirst, __sTo) {
+    let __sEnd = __arrL.length;
+    if (__sTo < __sEnd) __sEnd = __sTo;
+    ${KN_SLICE_COPY}
+  }` },
+  // Convert the start directly to a 1-based position. The exclusive JS end
+  // already equals the inclusive KN end. NaN and fractions in (-1, 1) mean
+  // zero. The loop guard also skips starts past length and ends below zero.
+  __arr_slice: { needs: ["__arr_sliceFrom", "__arr_sliceRange"], source: `function __arr_slice(__arrL, __sFrom, __sTo) {
+    let __sEnd = __arrL.length;
+    let __sFirst = 1;
+    if (__sFrom >= 1) __sFirst = Math.floor(__sFrom) + 1;
+    else if (__sFrom <= -1) {
+      __sFirst = __sEnd + Math.ceil(__sFrom) + 1;
+      if (__sFirst < 1) __sFirst = 1;
+    }
+    if (!(__sTo >= __sEnd)) {
+      if (__sTo >= 1) __sEnd = Math.floor(__sTo);
+      else if (__sTo <= -1) __sEnd = __sEnd + Math.ceil(__sTo);
+      else __sEnd = 0;
+    }
+    ${KN_SLICE_COPY}
+  }` },
+};
 
 const SHARED_HELPERS = {
   __arr_join: { source: `function __arr_join(__arrL, __sep) { let __jS = ""; let __jK = 0; for (const __jX of __arrL) { if (__jK > 0) { __jS = join(__jS, __sep); } __jS = join(__jS, __jX); __jK++; } return __jS; }` },

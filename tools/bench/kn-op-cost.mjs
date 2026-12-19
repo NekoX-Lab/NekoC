@@ -120,6 +120,12 @@ export const CASES = {
     for (let j = 0; j < 500; j++) { s += xs.indexOf(j % 257); if (xs.includes(j)) s++; }
     total = s;
   });`, total: 15387 },
+  arraySlice: { globals: ["a: number[] = []"], body: `warp(() => {
+    for (let i = 0; i < 80; i++) a.push(i % 11);
+    let s = 0;
+    for (let k = 0; k < 160; k++) { const b = a.slice(10, 70); s += b.length + b[2]; }
+    total = s;
+  });`, total: 9760 },
   arrayWords: { globals: ['words = ["alpha", "beta", "gamma", "delta", "zeta", "mu", "eta", "theta", "iota", "kappa"]'],
     body: `warp(() => { let s = 0; for (let i = 0; i < 4500; i++) {
       if (words.includes("iota")) s += words.indexOf("theta");
