@@ -62,6 +62,19 @@ const cases = [
   ["caller string nested callee local", "function id(n) { const s = 5; return n; } function outer(v) { return id(v); } onStart(() => { const s = 'abc'; console.log(outer(s+1)); console.log(outer(s.length)); console.log(outer(s[0])); });"],
   ["wrapped stable array write", "onStart(() => { const a = [10,20]; (((a as number[])! satisfies number[]))[1] = 7; console.log(a.join(',')); });"],
   ["string actual restores caller after expansion", "function id(s) { return s; } onStart(() => { const s = 'abc'; console.log(id(s.length)); console.log(s+1); });"],
+  ["tail reads follow mutations and different receivers", `onStart(() => {
+    const a = [2, 4]; const b = [1];
+    console.log(a[a.length - 1], a[b.length - 1]);
+    a.push(8); console.log(a[(a.length) - (1)], a[a.length - 2]);
+  });`],
+  ["named tail calls still evaluate the unused index before the value", `
+    let trace = 0;
+    function mark(n: number): number { trace = 10 * trace + n; return n; }
+    onStart(() => {
+      appendList("a", 8); appendList("a", 9);
+      replaceListItem("a", "last", mark(1), mark(2));
+      console.log(listItem("a", "last", mark(3)), trace, listItem("a", "any", 1));
+    });`],
 ];
 
 // Defaults reading formals still require constant expansion. tsfeat unique
@@ -86,6 +99,31 @@ test("tsarray: in-bounds array reads use share-player list blocks", () => {
   const generated = blocks(compile("onStart(() => { const a = [1]; console.log(a[0]); });"));
   assert.ok(generated.some(block => block.type === "list_item"));
   assert.ok(!generated.some(block => block.type.startsWith("_object_")));
+});
+
+test("KN uses the last-item socket only for a matching receiver and a unit offset", () => {
+  const source = `onStart(() => { const a = [10,20,30], b = [1,2];
+    console.log(a[a.length - 1], a[a.length - 2], a[b.length - 1]);
+    replaceListItem("items","last",1,7);
+    console.log(listItem("items","last",1));
+  });`;
+  const report = compile(source);
+  const all = [report.workspaceData, ...report.procedures.map(p => p.workspaceData)];
+  const modes = [];
+  for (const ws of all) for (const b of Object.values(ws.blocks)) {
+    if (!["list_item", "replace_list_item"].includes(b.type)) continue;
+    const indexed = Object.values(ws.connections[b.id] ?? {}).some(edge => edge.input_name === "list_index");
+    assert.equal(indexed, b.fields.item !== "last");
+    modes.push(b.fields.item);
+  }
+  assert.deepEqual(modes.sort(), ["any", "any", "last", "last", "last"]);
+  assert.equal(blocks(report).filter(b => b.type === "list_length").length, 2);
+});
+
+test("a call in the receiver and length expression still runs twice", () => {
+  assertJsLogs(`let hits = 0; const a = [1,2,3];
+    function get(): number[] { hits++; return a; }
+    onStart(() => { console.log(get()[get().length - 1], hits); });`);
 });
 
 test("tsarray: length zero emits list clear, not property assignment", () => {
@@ -177,6 +215,7 @@ test("tsarray: task cases execute with JS results", () => {
   expected.push(["1", "12"], ["p1", "3"], ["p1", "5"], ["3"], ["3"], ["1,2,3"], ["6"], ["item:1,item:2"]);
   expected.push(["a1"], ["3"], ["a"], ["a1", "1", "a"], ["abc1", "3", "a"], ["1"], ["1"], ["b!"], ["ab!"]);
   expected.push(["abc1", "3", "a"], ["10,7"], ["3", "abc1"]);
+  expected.push(["4 2", "8 4"], ["2 123 8"]);
   assert.equal(expected.length, cases.length);
   for (const [i, [name, source]] of cases.entries()) {
     if (rejected.has(name)) continue;
