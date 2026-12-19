@@ -713,7 +713,7 @@ insertList("items", 1, "first");
 
 ### `replaceListItem(name, mode, index, value)`
 
-Replaces an item. Mode: `"any"`, `"last"`, or `"first"`.
+Replaces an item. Use `"any"` for a one-based index. In KN, `"last"` selects the final item. Its index argument is evaluated before the value and ignored for position.
 
 ```ts
 replaceListItem("items", "any", 1, "updated");
@@ -746,7 +746,7 @@ Gets the entire list as an array expression.
 
 ### `listItem<T>(name, mode, index)`
 
-Gets a specific item from the list.
+Gets a specific item from the list. In KN, `"last"` evaluates the index argument but reads the last item. Use `1` as a placeholder. For a plain array binding, `a[a.length - 1]` can use the same block without a length calculation.
 
 ### `listLength(name)`
 

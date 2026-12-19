@@ -5118,14 +5118,29 @@ class WorkspaceCompiler {
   }
 
   compileListReplaceByArgs(parentId, listNameArg, itemArg, indexArg, valueArg) {
+    const mode = stringLiteralValue(itemArg, this);
+    const name = stringLiteralValue(listNameArg, this);
+    // KN removes the index socket in "last" mode. Keep evaluation of a
+    // nonliteral index ahead of the value even though the position is unused.
+    if (mode === "last" && this.target.name === "kitten-n") {
+      const replace = (parent, value) => {
+        const id = this.addBlock({ type: "replace_list_item", parent_id: parent, fields: { item: mode } });
+        this.connectListInput(id, "list", name);
+        this.connectInput(id, this.compileExpression(value, id), "list_item_value", "value");
+        return id;
+      };
+      if (indexArg && ts.isNumericLiteral(stripParens(indexArg))) return replace(parentId, valueArg);
+      return evaluatedStatement(this, [indexArg, valueArg], parentId,
+        ([, value], definition) => replace(definition, value));
+    }
     const id = this.addBlock({
       type: "replace_list_item",
       parent_id: parentId,
-      fields: { item: stringLiteralValue(itemArg, this) },
+      fields: { item: mode },
     });
     const indexId = this.compileExpression(indexArg, id);
     const valueId = this.compileExpression(valueArg, id);
-    this.connectListInput(id, "list", stringLiteralValue(listNameArg, this));
+    this.connectListInput(id, "list", name);
     this.connectInput(id, indexId, "list_index", "value");
     this.connectInput(id, valueId, "list_item_value", "value");
     return id;
@@ -6918,11 +6933,24 @@ class WorkspaceCompiler {
         this.unsupported(expression, "Array index is statically out of bounds or not a nonnegative integer; JS undefined reads are not supported here, so use a valid index or an explicit bounds check with a concrete fallback");
       }
     }
-    // list_item works in the share player; private _object_get does not.
-    const id = this.addBlock({ type: "list_item", parent_id: parentId, fields: { item: "any" }, is_output: true });
+    const tail = this.isLastArrayIndex(stripParens(target), key);
+    const id = this.addBlock({ type: "list_item", parent_id: parentId, fields: { item: tail ? "last" : "any" }, is_output: true });
     this.connectInput(id, this.compileExpression(target, id), "list", "value");
-    this.connectInput(id, this.compilePlusOne(arrayIndex, id), "list_index", "value");
+    if (!tail) this.connectInput(id, this.compilePlusOne(arrayIndex, id), "list_index", "value");
     return id;
+  }
+
+  // a[a.length - 1] can read the KN tail directly. A substituted receiver
+  // might be a call, so only collapse two reads of the same plain binding.
+  isLastArrayIndex(target, key) {
+    if (this.target.name !== "kitten-n" || !ts.isIdentifier(target)
+      || !ts.isBinaryExpression(key) || key.operatorToken.kind !== ts.SyntaxKind.MinusToken) return false;
+    const left = stripParens(key.left), right = stripParens(key.right);
+    if (!ts.isNumericLiteral(right) || Number(right.text) !== 1
+      || !ts.isPropertyAccessExpression(left) || left.name.text !== "length" || left.questionDotToken) return false;
+    const receiver = stripParens(left.expression);
+    return ts.isIdentifier(receiver) && receiver.text === target.text
+      && !this.lookupExpressionBinding(receiver.text) && this.isArrayExpression(target);
   }
 
   // JS index (0-based) -> block position (1-based).
@@ -7704,14 +7732,25 @@ class WorkspaceCompiler {
   }
 
   compileListItemByArgs(parentId, listNameArg, itemArg, indexArg) {
+    const mode = stringLiteralValue(itemArg, this);
+    const name = stringLiteralValue(listNameArg, this);
+    if (mode === "last" && this.target.name === "kitten-n") {
+      const read = parent => {
+        const id = this.addBlock({ type: "list_item", parent_id: parent, fields: { item: mode }, is_output: true });
+        this.connectListInput(id, "list", name);
+        return id;
+      };
+      if (indexArg && ts.isNumericLiteral(stripParens(indexArg))) return read(parentId);
+      return evaluatedValue(this, indexArg, parentId, (_, ret) => read(ret));
+    }
     const id = this.addBlock({
       type: "list_item",
       parent_id: parentId,
-      fields: { item: stringLiteralValue(itemArg, this) },
+      fields: { item: mode },
       is_output: true,
     });
     const indexId = this.compileExpression(indexArg, id);
-    this.connectListInput(id, "list", stringLiteralValue(listNameArg, this));
+    this.connectListInput(id, "list", name);
     this.connectInput(id, indexId, "list_index", "value");
     return id;
   }

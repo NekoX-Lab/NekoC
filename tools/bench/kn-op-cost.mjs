@@ -63,6 +63,11 @@ export const CASES = {
     body: `warp(() => { let s = 0; for (let i = 0; i < 600; i++) { const items = content.split("-"); s += items.length; } total = s; });`, total: 22800 },
   // 列表读写（列表只建一次，循环里只做被测操作）。
   listItem: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a[1] < 0) { total = 1; }")} total = a[1];`, total: 2 },
+  arrayTail: { globals: ["a: number[] = []"], body: `warp(() => {
+    let sum = 0;
+    for (let i = 0; i < ${N}; i++) { a.push(i); sum += a[a.length - 1]; }
+    total = sum;
+  });`, total: N * (N - 1) / 2 },
   listReplace: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("a[1] = i;")} total = a[1];`, total: N - 1 },
   arrayFill: { globals: ["xs: number[] = []"], body: `${loop("xs[i] = i * 2 + 3;")} total = xs.length + xs[xs.length - 2] + xs[xs.length - 1];`, total: 5 * N },
   arrayRing: { globals: ["xs: number[] = []"], body: `warp(() => {
