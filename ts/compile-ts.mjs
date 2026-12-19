@@ -543,7 +543,12 @@ class WorkspaceCompiler {
     // Loading imports only registers user functions. All type sources must be
     // available before any module helper performs argument/type validation.
     for (const file of this.objectSourceFiles) collectArrays(file);
-    for (const file of this.objectSourceFiles) this.synthesizeHelpers(file);
+    // Scan the original sources here. Do not cache the loop analysis before
+    // callbacks and their generated events have been registered.
+    const fastText = this.target.name === "kitten-n"
+      && !["splitText", "join", "contains", "length", "selectText", "__str_replaceIndex"].some(name => userFunctions.has(name))
+      && !controlFlow.analyzeProgramConcurrency({ sourceFile, objectSourceFiles: this.objectSourceFiles }).hasConcurrentScripts;
+    for (const file of this.objectSourceFiles) this.synthesizeHelpers(file, fastText ? KN_TEXT_HELPERS : SHARED_HELPERS);
     for (const name of this.callbackCaptures.keys()) this.globalVariables.add(name);
     // Helpers are compiled before event bodies: preserve captured string types
     // (including aliases) before lowering their + expressions.
@@ -1994,7 +1999,7 @@ class WorkspaceCompiler {
   // synthesized TypeScript helpers, compiled like user functions (custom
   // blocks). Callback methods get one helper per call site, with the
   // callback as its own function; shared helpers are added only when used.
-  synthesizeHelpers(sourceFile) {
+  synthesizeHelpers(sourceFile, helpers) {
     const parts = [];
     const callbackBodies = new Map();
     const globals = {
@@ -2195,7 +2200,7 @@ class WorkspaceCompiler {
     const need = (name) => {
       if (needed.has(name)) return;
       needed.add(name);
-      for (const dependency of SHARED_HELPERS[name].needs ?? []) need(dependency);
+      for (const dependency of helpers[name].needs ?? []) need(dependency);
     };
     for (const method of used) {
       if (Object.hasOwn(METHOD_HELPERS, method)) {
@@ -2203,7 +2208,7 @@ class WorkspaceCompiler {
       }
     }
     for (const name of needed) {
-      if (!this.inlineFunctions.has(name)) parts.push(SHARED_HELPERS[name].source);
+      if (!this.inlineFunctions.has(name)) parts.push(helpers[name].source);
     }
     if (!parts.length) return;
     // A shared filename makes the multi-file checker overwrite an imported
@@ -8240,6 +8245,23 @@ function sortHelper(name, greater, n) {
   return `function ${name}(__arrL) { for (let __a${n} = 1; __a${n} < __arrL.length; __a${n}++) { const __v${n} = __arrL[__a${n}]; let __b${n} = __a${n} - 1; while (__b${n} >= 0 && ${greater}) { __arrL[__b${n} + 1] = __arrL[__b${n}]; __b${n} = __b${n} - 1; } __arrL[__b${n} + 1] = __v${n}; } return __arrL; }`;
 }
 
+function stringSplitHelper(reuseParts) {
+  return { source: `function __str_split(__s, __separator, __inputLimit, __given) {
+    ${reuseParts ? "if (__given) { if (__inputLimit === 4294967295) return splitText(__s, __separator); }" : ""}
+    const __out = []; let __limit = __inputLimit;
+    if (String(__limit) === "NaN" || String(__limit) === "Infinity" || String(__limit) === "-Infinity") __limit = 0;
+    __limit = Math.trunc(__limit) % 4294967296;
+    if (__limit < 0) __limit += 4294967296;
+    if (__limit === 0) return __out;
+    if (!__given) { __out.push(__s); return __out; }
+    const __parts = splitText(__s, __separator);
+    ${reuseParts ? "if (__parts.length <= __limit) return __parts;" : ""}
+    let __cursor = 0;
+    while (__cursor < __parts.length && __out.length < __limit) { __out.push(__parts[__cursor]); __cursor++; }
+    return __out;
+  }` };
+}
+
 const SHARED_HELPERS = {
   __arr_join: { source: `function __arr_join(__arrL, __sep) { let __jS = ""; let __jK = 0; for (const __jX of __arrL) { if (__jK > 0) { __jS = join(__jS, __sep); } __jS = join(__jS, __jX); __jK++; } return __jS; }` },
   __arr_slice: { source: `function __arr_slice(__arrL, __sFrom, __sTo) {
@@ -8280,7 +8302,7 @@ const SHARED_HELPERS = {
   __str_lastIndexOf: { needs: ["__str_position", "__str_range"], source: `function __str_lastIndexOf(__s, __t, __from, __given) { let __start = length(__s); if (__given && String(__from) !== "NaN") __start = __str_position(__from, length(__s)); if (length(__t) === 0) return __start; for (let __lK = Math.min(__start, length(__s) - length(__t)); __lK >= 0; __lK--) { if (__str_range(__s, __lK, __lK + length(__t)) === __t) return __lK; } return -1; }` },
   __str_startsWith: { needs: ["__str_position", "__str_range"], source: `function __str_startsWith(__s, __t, __from) { const __start = __str_position(__from, length(__s)); if (length(__t) === 0) return true; if (__start + length(__t) > length(__s)) return false; return __str_range(__s, __start, __start + length(__t)) === __t; }` },
   __str_endsWith: { needs: ["__str_position", "__str_range"], source: `function __str_endsWith(__s, __t, __from, __given) { let __end = length(__s); if (__given) __end = __str_position(__from, length(__s)); if (length(__t) === 0) return true; if (length(__t) > __end) return false; return __str_range(__s, __end - length(__t), __end) === __t; }` },
-  __str_split: { source: `function __str_split(__s, __separator, __inputLimit, __given) { const __out = []; let __limit = __inputLimit; if (String(__limit) === "NaN" || String(__limit) === "Infinity" || String(__limit) === "-Infinity") __limit = 0; __limit = Math.trunc(__limit) % 4294967296; if (__limit < 0) __limit += 4294967296; if (__limit === 0) return __out; if (!__given) { __out.push(__s); return __out; } const __parts = splitText(__s, __separator); let __cursor = 0; while (__cursor < __parts.length && __out.length < __limit) { __out.push(__parts[__cursor]); __cursor++; } return __out; }` },
+  __str_split: stringSplitHelper(false),
   // KN selection reverses an empty interval. Guard it before using zero-based,
   // half-open JS ranges. Keep all replacement helpers invocation-local.
   __str_replaceSlice: { source: `function __str_replaceSlice(__s, __start, __end) { if (__start >= __end) return ""; return selectText(__s, __start + 1, __end); }` },
@@ -8339,6 +8361,48 @@ const SHARED_HELPERS = {
   __str_trim: { needs: ["__str_trimStart", "__str_trimEnd"], source: `function __str_trim(__s) { return __str_trimEnd(__str_trimStart(__s)); }` },
   __str_toUpperCase: { needs: ["__str_indexOf"], source: `function __str_toUpperCase(__s) { let __uO = ""; for (let __uK = 1; __uK <= length(__s); __uK++) { const __uC = selectText(__s, __uK, __uK); const __uI = __str_indexOf("abcdefghijklmnopqrstuvwxyz", __uC, 0); if (__uI >= 0) { __uO = join(__uO, selectText("ABCDEFGHIJKLMNOPQRSTUVWXYZ", __uI + 1, __uI + 1)); } else { __uO = join(__uO, __uC); } } return __uO; }` },
   __str_toLowerCase: { needs: ["__str_indexOf"], source: `function __str_toLowerCase(__s) { let __wO = ""; for (let __wK = 1; __wK <= length(__s); __wK++) { const __wC = selectText(__s, __wK, __wK); const __wI = __str_indexOf("ABCDEFGHIJKLMNOPQRSTUVWXYZ", __wC, 0); if (__wI >= 0) { __wO = join(__wO, selectText("abcdefghijklmnopqrstuvwxyz", __wI + 1, __wI + 1)); } else { __wO = join(__wO, __wC); } } return __wO; }` },
+};
+
+// KN splitText creates a fresh list. Its numeric conversion makes the raw
+// length of the prefix unreliable, so share replace's guarded search. Keep the
+// original loops when another script can observe an iteration boundary.
+const KN_TEXT_HELPERS = {
+  ...SHARED_HELPERS,
+  __str_split: stringSplitHelper(true),
+  __str_indexOf: { needs: ["__str_position", "__str_range", "__str_replaceIndex"], source: `function __str_indexOf(__s, __t, __from) {
+    if (__from === 0) {
+      const __width = length(__t);
+      if (__width === 0) return 0;
+      if (selectText(__s, 1, __width) === __t) return 0;
+      if (!contains(__s, __t)) return -1;
+      return __str_replaceIndex(__s, __t);
+    }
+    const __size = length(__s);
+    const __start = __str_position(__from, __size);
+    const __offset = __str_replaceIndex(__str_range(__s, __start, __size), __t);
+    if (__offset < 0) return -1;
+    return __start + __offset;
+  }` },
+  __str_includes: { needs: ["__str_position", "__str_range"], source: `function __str_includes(__s, __t, __from) {
+    const __size = length(__s);
+    return contains(__str_range(__s, __str_position(__from, __size), __size), __t);
+  }` },
+  // Search the reversed prefix to find the rightmost *overlapping* match.
+  // The existing receiver guard guarantees BMP. Check containment before
+  // reversing the needle, which may itself contain a surrogate pair.
+  __str_lastIndexOf: { needs: ["__str_position", "__str_replaceIndex"], source: `function __str_lastIndexOf(__s, __t, __from, __given) {
+    const __size = length(__s); const __width = length(__t);
+    let __start = __size;
+    if (__given && String(__from) !== "NaN") __start = __str_position(__from, __size);
+    if (__width === 0) return __start;
+    if (!contains(__s, __t)) return -1;
+    let __end = __start + __width;
+    if (__end > __size) __end = __size;
+    if (selectText(__s, __end - __width + 1, __end) === __t) return __end - __width;
+    const __offset = __str_replaceIndex(selectText(__s, __end, 1), selectText(__t, __width, 1));
+    if (__offset < 0) return -1;
+    return __end - __offset - __width;
+  }` },
 };
 
 // Method name -> shared helpers it may need (array or string form).
