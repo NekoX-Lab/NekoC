@@ -97,6 +97,14 @@ export const CASES = {
     body: `warp(() => { let s = 0; for (let i = 0; i < 4500; i++) {
       if (words.includes("iota")) s += words.indexOf("theta");
     } total = s; });`, total: 31500 },
+  arrayJoin: { globals: ["data: number[] = []", 'out = ""'], body: `warp(() => {
+    for (let i = 0; i < 96; i++) data.push(i);
+    for (let j = 0; j < 200; j++) { out = data.join(","); total += out.length; }
+  });`, total: 55400 },
+  arrayJoinCustom: { globals: ["data: number[] = []", 'out = ""'], body: `warp(() => {
+    for (let i = 0; i < 96; i++) data.push(i);
+    for (let j = 0; j < 100; j++) { out = data.join("::"); total += out.length; }
+  });`, total: 37200 },
   mapGet: { body: `warp(() => {
     const m = new Map<number, number>();
     for (let i = 0; i < 60; i++) m.set(i, i * 7);
