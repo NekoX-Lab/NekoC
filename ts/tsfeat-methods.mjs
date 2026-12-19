@@ -15,7 +15,9 @@ const f = ts.factory;
  * Throws an Error with CompileError-compatible name/code/location properties.
  * The integration layer can wrap it in its own CompileError if required.
  */
-export function lowerTsMethods(sourceFile, sourceIdentity = sourceFile.fileName, { declarations = "", validateRegexOnly = false } = {}) {
+export function lowerTsMethods(sourceFile, sourceIdentity = sourceFile.fileName, {
+  declarations = "", validateRegexOnly = false, bmpWrappers,
+} = {}) {
   const originalFile = sourceFile;
   // Binding a SourceFile caches checker symbols on it. Do not hand those caches
   // to the independent checker in the following lexical-lowering pass.
@@ -597,7 +599,9 @@ export function lowerTsMethods(sourceFile, sourceIdentity = sourceFile.fileName,
               }
             }
             const name = fresh(), textArg = fresh();
-            helpers.push(`function ${name}(${textArg}: string): string { if (!${runtimeBmpGuard()}(${textArg})) return ""; return ${textArg}; }`);
+            const guard = runtimeBmpGuard();
+            bmpWrappers?.set(name, guard);
+            helpers.push(`function ${name}(${textArg}: string): string { if (!${guard}(${textArg})) return ""; return ${textArg}; }`);
             return replace(node, f.updateCallExpression(node,
               f.updatePropertyAccessExpression(callee, f.createCallExpression(f.createIdentifier(name), undefined, [ts.visitNode(receiver, visit)]), callee.name),
               node.typeArguments, args.map(arg => ts.visitNode(arg, visit))));
