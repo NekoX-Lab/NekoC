@@ -7,12 +7,76 @@ import { spawnSync } from "node:child_process";
 import { compileFile, checkFile } from "../ts/compile-ts.mjs";
 import { readManifest } from "../tools/compat/kn-share-player-check.mjs";
 import { prepare } from "./tsstrfix-cases.mjs";
+import { assertJsLogs } from "./ts-runtime.mjs";
 import ts from "typescript";
 import { lowerTsMethods } from "../ts/tsfeat-methods.mjs";
 
 const compile = source => compileFile("strings.ts", { readFile: () => source });
 const blocks = report => [report.workspaceData, ...report.procedures.map(p => p.workspaceData)]
   .flatMap(w => Object.values(w.blocks));
+
+test("KN constant affixes use native blocks only in a single script", async () => {
+  const source = `let s = "😀007"; const tail = "007"; let hit = false;
+    onStart(() => { for (let i = 0; i < 4; i++) {
+      hit = s.startsWith("😀"); hit = s.endsWith(tail); hit = s.includes("0");
+    } });`;
+  const report = compile(source);
+  assert.equal(report.procedures.length, 0);
+  const manifest = await readManifest();
+  for (const block of blocks(report)) assert.ok(manifest.blocks.includes(block.type), block.type);
+  assert.ok(blocks(report).some(b => b.type === "text_contain"));
+  assert.ok(!blocks(report).some(b => b.type === "text_select" || b.type.startsWith("procedures_2_")));
+  for (const extra of ['onStart(() => { s = "changed"; });', 'function contains(s: string, t: string) { return true; }']) {
+    const fallback = compile(source + extra);
+    assert.ok(fallback.procedures.some(p => p.name === "__str_starts"), extra);
+    assert.ok(fallback.procedures.some(p => p.name === "__str_endsWith"), extra);
+  }
+});
+
+test("KN keeps the current value of a named search variable after a DSL write", () => {
+  const report = compile(`let s = "hello"; const suffix = "llo";
+    onStart(() => { setVar("suffix", "other"); console.log(s.endsWith(suffix)); });`);
+  assert.ok(report.procedures.some(p => p.name === "__str_endsWith"));
+});
+
+test("KN retains a dynamic receiver read in an imported suffix check", () => {
+  const files = {
+    "reader.ts": `export function checkValue(s: string): boolean { return s.endsWith("007"); }`,
+    "main.ts": `import { checkValue } from "./reader";
+      let ok = false;
+      onStart(() => { setVar("text", "蓝😀007"); ok = checkValue(getVar<string>("text")); });`,
+  };
+  const report = compileFile("main.ts", { readFile: name => files[path.basename(name)] });
+  const body = blocks(report);
+  assert.equal(body.filter(b => b.type === "variables_get" && b.fields.variable === "text").length, 1);
+  assert.equal(body.filter(b => b.type === "text_split").length, 1);
+  assert.ok(!report.procedures.some(p => p.name === "__str_endsWith"));
+});
+
+test("KN constant affixes match Node for empty, short, numeric, overlapping and Unicode text", () => {
+  const needles = ["", "0", "007", "7", "1e2", "aa", "a~a", "~!~", "a~~a", "中", "😀", "\uFFFD"];
+  const values = ["", "0", "00", "007", "0007", "7", "100", "1e2", "aaa", "a~a~a", "~!~!~",
+    "a~~a~~a", "😀", "😀中", "中😀", "\uFFFD", "x😀007", "007😀x", "~", "!", " 0 "];
+  assertJsLogs(`for (const s of ${JSON.stringify(values)}) {
+    console.log(${needles.map(n => `s.startsWith(${JSON.stringify(n)}), s.endsWith(${JSON.stringify(n)})`).join(",")});
+    console.log(s.startsWith("😀", 0), s.includes("😀"), s.endsWith(\`007\`));
+  }`);
+});
+
+test("KN constant affixes evaluate receivers once and preserve argument order on fallback", () => {
+  assertJsLogs(`let trace = ""; let text = "ababa";
+    function read(): string { trace += "r"; return text; }
+    function needle(): string { trace += "n"; text = "x"; return "ab"; }
+    function position(): number { trace += "p"; return 2; }
+    function allow(s: string): boolean { trace += "g"; return false; }
+    function __tsfeatMethods123_1(s: string): string { if (!allow(s)) return ""; return s; }
+    console.log(__tsfeatMethods123_1(text).endsWith("a"), trace);
+    console.log(read().startsWith(""), read().endsWith(""), read().endsWith("aba"), trace);
+    console.log(read().startsWith("ab", position()), read().endsWith("ab", position()), trace);
+    console.log(read().startsWith(needle(), position()), trace);
+    text = "ababa"; console.log(read().endsWith(needle(), position()), trace);
+    text = "😀007"; console.log(read().startsWith("😀"), read().endsWith("007"), trace);`);
+});
 
 test("KN string search reuses guarded splitting only when the scan cannot yield to another script", () => {
   const source = `let text = "0001~!aaaba"; let result = 0;

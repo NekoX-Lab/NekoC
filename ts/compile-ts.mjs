@@ -48,6 +48,7 @@ function fail(message, location = null, code = "NEKOC") {
 
 const helperOrigins = new WeakMap();
 const frontendOriginals = new WeakMap();
+const methodBmpGuards = new WeakMap();
 const blockSourceNodes = new WeakMap();
 
 function nodeLocation(node) {
@@ -260,7 +261,11 @@ function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations, entryTa
     const names = new Set(classes === sourceFile ? [] : classes.statements
       .filter(node => ts.isFunctionDeclaration(node) && node.name?.text.startsWith("__nekocClass_"))
       .map(node => node.name.text));
-    const lowered = lowerTsFeatures(lowerTsSequences(lowerTsValues(lowerTsMethods(classes, sourceIdentity, { declarations }))), sourceIdentity);
+    const bmpWrappers = new Map();
+    const methods = lowerTsMethods(classes, sourceIdentity, { declarations, bmpWrappers });
+    const lowered = lowerTsFeatures(lowerTsSequences(lowerTsValues(methods)), sourceIdentity);
+    // Keep provenance across the lowering passes that reparse generated code.
+    if (bmpWrappers.size) methodBmpGuards.set(lowered, bmpWrappers);
     if (names.size) {
       const file = ts.getOriginalNode(lowered);
       markClassHelpers(file, names);
@@ -545,6 +550,11 @@ class WorkspaceCompiler {
       if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text.startsWith("__")) {
         arrayNames.add(node.text);
       }
+      if (ts.isCallExpression(node)) {
+        const name = calleeName(node.expression);
+        if (["setVar", "changeVar"].includes(memberCallName(name) ?? name)
+          || ["set", "change"].includes(selfVariableHandleCall(node)?.methodName)) this.writesNamedVariable = true;
+      }
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
         this.arrayDeclarations.set(node.name.text, node);
       }
@@ -631,6 +641,19 @@ class WorkspaceCompiler {
       }
     });
     this.planEventFunctions();
+    this.fastText = fastText && !this.generatedEvents.length;
+    if (this.fastText) {
+      // Emit the guard and its shared checker only if a remaining call uses them.
+      for (const file of this.objectSourceFiles) {
+        for (const [name, check] of methodBmpGuards.get(file) ?? []) {
+          const wrapper = this.inlineFunctions.get(name);
+          const checker = this.inlineFunctions.get(check);
+          if (!wrapper || !checker) continue;
+          wrapper.bmpGuard = true;
+          wrapper.sharedHelper = checker.sharedHelper = true;
+        }
+      }
+    }
     this.planFunctionProcedures();
     const validateWrites = node => {
       if (ts.isBinaryExpression(node) && ts.isElementAccessExpression(node.left)
@@ -7422,6 +7445,50 @@ class WorkspaceCompiler {
     return result;
   }
 
+  tryNativeStringSearch(call, parentId) {
+    const method = call.expression.name.text;
+    if (!this.fastText || !["startsWith", "endsWith", "includes"].includes(method)) return null;
+    const [search, from] = call.arguments;
+    const suffix = method === "endsWith";
+    if (from && (method !== "startsWith" || !ts.isNumericLiteral(stripParens(from))
+      || Number(stripParens(from).text) !== 0)) return null;
+    const needle = this.expressionType.stringConstant(search);
+    if (needle === null) return null;
+    // A top-level const is also a named KN variable. A DSL write can update
+    // that variable without a TypeScript assignment to the identifier.
+    if (this.writesNamedVariable && !ts.isStringLiteralLike(stripParens(search))) return null;
+    // Whole-string splitting/containment never selects an isolated surrogate.
+    // Bypass only the generated BMP guard for this call, retaining its operand.
+    let target = call.expression.expression;
+    if (ts.isCallExpression(target) && ts.isIdentifier(target.expression) && this.inlineFunctions.get(target.expression.text)?.bmpGuard) {
+      target = target.arguments[0];
+    }
+    // Every string contains the empty string. Still evaluate the receiver.
+    if (method === "includes" || !needle) {
+      return this.compileBinaryExpressionCall({ arguments: [target, search] }, parentId,
+        { type: "text_contain", leftInput: "A", rightInput: "B" });
+    }
+    // Split marker+s on marker+prefix (or s+marker on suffix+marker).
+    // Only a match at the requested edge leaves that part empty, even for
+    // empty inputs and numeric text. A suffix delimiter must not overlap
+    // itself, or an earlier match could consume the final one. End with a
+    // run absent from the needle and different from its first character.
+    let marker = needle.startsWith("~") ? "!" : "~";
+    while (suffix && needle.includes(marker)) marker += marker;
+    const parts = [{ text: marker }, { expression: target }];
+    const eq = this.addBlock({ type: "logic_compare", fields: { OP: "EQ" }, parent_id: parentId, is_output: true });
+    const item = this.addBlock({ type: "list_item", fields: { item: suffix ? "last" : "any" }, parent_id: eq, is_output: true });
+    const split = this.addBlock({ type: "text_split", parent_id: item, is_output: true });
+    this.connectInput(split, this.compileTextJoin(suffix ? parts.reverse() : parts, split), "TEXT_TO_SPLIT", "value");
+    const delimiter = ts.factory.createStringLiteral(suffix ? needle + marker : marker + needle);
+    this.connectInput(split, this.compileExpression(delimiter, split), "SPLIT_TEXT", "value");
+    this.connectInput(item, split, "list", "value");
+    if (!suffix) this.connectInput(item, this.compileExpression(ts.factory.createNumericLiteral(1), item), "list_index", "value");
+    this.connectInput(eq, item, "A", "value");
+    this.connectInput(eq, this.compileExpression(ts.factory.createStringLiteral(""), eq), "B", "value");
+    return eq;
+  }
+
   compileMethodCall(call, parentId) {
     if (!ts.isPropertyAccessExpression(call.expression)) return null;
     const target = call.expression.expression;
@@ -7497,6 +7564,8 @@ class WorkspaceCompiler {
       }
       return null;
     }
+    const native = this.tryNativeStringSearch(call, parentId);
+    if (native) return native;
     switch (method) {
       case "includes": return helper(args.length > 1 ? "__str_includes" : "__str_contains", args[0], ...(args.length > 1 ? [args[1]] : []));
       case "charAt": return helper("__str_charAt", args[0] ?? literal(0));
