@@ -146,6 +146,10 @@ export const CASES = {
     total = (listLength("left") as number) + (listLength("right") as number)
       + (listItem("right", "any", 4096) as number);
   });`, total: 8192 },
+  listBuffer: { globals: ["start = 13"], body: `warp(() => {
+    for (let i = 0; i < 8000; i++) appendList("values", i / 2 + start);
+    total = (listLength("values") as number) + (listItem("values", "any", 8000) as number);
+  });`, total: 12012.5 },
   classMethod: {
     functions: `class Vec { x = 0; y = 0;
       step(v: number): number {
