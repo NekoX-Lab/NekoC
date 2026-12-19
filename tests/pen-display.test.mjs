@@ -5,6 +5,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { compileFile } from "../ts/compile-ts.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -21,6 +22,13 @@ function displayHarness() {
       return lists[name][index - 1];
     },
     listLength: name => lists[name]?.length ?? 0,
+    join: (...parts) => parts.join(""),
+    splitText: (text, delimiter) => text.split(delimiter).map(token =>
+      token.trim() !== "" && !Number.isNaN(Number(token)) ? Number(token) : token),
+    copyList: (source, name) => {
+      const dest = lists[name] ??= [];
+      dest.splice(0, dest.length, ...source);
+    },
     appendList: (name, value) => (lists[name] ??= []).push(value),
     replaceListItem: (name, mode, index, value) => { assert.ok(index >= 1 && index <= lists[name].length); lists[name][index - 1] = value; },
     deleteListItem: (name, mode) => { if (mode === "all") lists[name] = []; else lists[name].pop(); },
@@ -56,6 +64,61 @@ function displayHarness() {
     vars, lists, strokes, waits, advance: seconds => { time += seconds; },
   };
 }
+
+test("the real frontend can inline repeated initialization and clear in a single event", () => {
+  const entry = path.join(root, "samples", "repeat-display.ts");
+  const source = `import { displayInit } from "../modules/pen-display/display";
+    import { displayClear } from "../modules/pen-display/framebuffer";
+    onStart(() => {
+      displayInit(4, 5, 2, 0, 0, 60);
+      displayClear(5581);
+      displayInit(7, 3, 1, 0, 0, 30);
+      displayClear(16777215);
+    });`;
+  const report = compileFile(entry, { readFile(name) {
+    if (name === entry) return source;
+    if (fs.existsSync(name) && fs.statSync(name).isFile()) return fs.readFileSync(name, "utf8");
+  } });
+  const workspaces = [report.workspaceData, ...report.procedures.map(p => p.workspaceData)];
+  const types = new Set(workspaces.flatMap(ws => Object.values(ws.blocks).map(b => b.type)));
+  for (const type of ["text_split", "list_copy", "replace_list_item"]) assert.ok(types.has(type), type);
+});
+
+test("whole-frame updates preserve list identity, exact size, RGB values and the previous frame", () => {
+  const d = displayHarness();
+  d.displayInit(1, 1, 1, 0, 0, 30);
+  const { __pd_back: back, __pd_front: front } = d.lists;
+  for (const [width, height] of [[1, 1], [3, 5], [4, 4], [7, 3], [32, 20], [128, 64], [8193, 1], [5, 5]]) {
+    const count = width * height;
+    d.displayInit(width, height, 1, 0, 0, 30);
+    assert.equal(d.lists.__pd_front, front);
+    assert.equal(d.lists.__pd_back, back);
+    assert.deepEqual(front, Array(count).fill(-1));
+    assert.deepEqual(back, Array(count).fill(0));
+    for (const color of [0, 1, 7, 10, 255, 0xffffff, -1, 1.5]) {
+      d.displayClear(color);
+      assert.equal(d.lists.__pd_back, back);
+      assert.deepEqual(back, Array(count).fill(color));
+      assert.deepEqual(front, Array(count).fill(-1));
+    }
+  }
+});
+
+test("bulk clear leaves the front intact until present and emits no strokes on an unchanged frame", () => {
+  const d = displayHarness();
+  d.displayInit(7, 3, 2, -7, 3, 30);
+  d.displayClear(0xff0000);
+  d.displayPresent();
+  assert.equal(d.strokes.length, 6);
+  d.displayClear(0xff0000);
+  d.displayPresent();
+  assert.equal(d.strokes.length, 6);
+  d.displayClear(0);
+  assert.deepEqual(d.lists.__pd_front, Array(21).fill(0xff0000));
+  d.displayPresent();
+  assert.equal(d.strokes.length, 12);
+  assert.deepEqual(d.lists.__pd_front, Array(21).fill(0));
+});
 
 test("RGB888, clipping, double buffers, dirty runs and black erasure", () => {
   const d = displayHarness();

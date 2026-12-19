@@ -1,4 +1,4 @@
-import { pdState, pdItem, pdFloor, pdNow, pdMin, pdMax } from "./state";
+import { pdState, pdItem, pdFloor, pdNow, pdMin, pdMax, pdCellCount, pdRepeatedColor } from "./state";
 import { pdPenRGB } from "./color";
 import { displayConfigure } from "./config";
 import { pdFrameFinished } from "./stats";
@@ -7,12 +7,17 @@ import { pdFrameFinished } from "./stats";
 export function displayInit(width: number, height: number, pixelSize: number, left: number, top: number, fps: number): void {
   displayConfigure(width, height, pixelSize, left, top, fps);
   warp(() => {
-    // Explicit indices preserve connections when loaded into the official editor.
-    while ((listLength("__pd_back") as number) > 0) deleteListItem("__pd_back", "any", listLength("__pd_back"));
-    while ((listLength("__pd_front") as number) > 0) deleteListItem("__pd_front", "any", listLength("__pd_front"));
-    for (let pdInitIndex = 0; pdInitIndex < pdState("__pd_width") * pdState("__pd_height"); pdInitIndex++) {
-      appendList("__pd_back", 0);
-      appendList("__pd_front", -1);
+    if (pdCellCount() > 0 && pdCellCount() <= 8192) {
+      copyList(splitText(pdRepeatedColor(0, pdCellCount()), ","), "__pd_back");
+      copyList(splitText(pdRepeatedColor(-1, pdCellCount()), ","), "__pd_front");
+    } else {
+      // Bound the temporary strings even for exceptionally large displays.
+      while ((listLength("__pd_back") as number) > 0) deleteListItem("__pd_back", "any", listLength("__pd_back"));
+      while ((listLength("__pd_front") as number) > 0) deleteListItem("__pd_front", "any", listLength("__pd_front"));
+      for (let pdInitIndex = 0; pdInitIndex < pdCellCount(); pdInitIndex++) {
+        appendList("__pd_back", 0);
+        appendList("__pd_front", -1);
+      }
     }
   });
 }
