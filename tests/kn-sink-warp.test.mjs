@@ -135,10 +135,12 @@ test("other messages do not disqualify an independent synchronous receiver", () 
 });
 
 test("a comparison helper using only its parameters leaves the writeback outside the loop", () => {
+  // Keep a computed operand here: a plain scalar versus a list item no
+  // longer requires a comparison helper.
   const p = check(`let x = 0; let total = 0;
-    onStart(() => { appendList("vals", 9); repeatTimes(3, () => { broadcastAndWait("sum"); }); });
+    onStart(() => { appendList("vals", 10); repeatTimes(3, () => { broadcastAndWait("sum"); }); });
     onMessage("sum", () => { warp(() => { repeatTimes(6, () => {
-      if (x !== (listItem("vals", "any", 1) as number)) total += 1;
+      if (x + 1 !== (listItem("vals", "any", 1) as number)) total += 1;
       x += 1;
     }); }); });`, { x: 18, total: 17 });
   assert.ok(Object.keys(p.procedures.proceduresDict).some(id => id.startsWith("kn-proc-choice-")));

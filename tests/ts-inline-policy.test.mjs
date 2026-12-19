@@ -32,6 +32,48 @@ function runVm(source) {
 
 const choiceCount = report => report.procedures.filter(p => p.id.startsWith("kn-proc-choice-")).length;
 
+test("KN strict numeric comparisons read each list element once and distinguish NaNs", () => {
+  const source = `let x = 0; let matches = 0; let different = 0;
+    function item(n: string, i: number): number { return listItem(n, "any", i) as number; }
+    function scalar(n: string): number { return getVar(n) as number; }
+    onStart(() => { warp(() => {
+      appendList("xs", 0 / 0); appendList("xs", 1 / 0); appendList("xs", -1 / 0);
+      appendList("xs", 0); appendList("xs", -0); appendList("xs", 3.5);
+      for (let i = 1; i <= 6; i++) {
+        x = item("xs", i);
+        for (let j = 1; j <= 6; j++) {
+          if (scalar("x") === item("xs", j)) matches++;
+          if ((listItem("xs", "any", j) as number) !== x) different++;
+        }
+      }
+    }); });`;
+  const p = compile(source);
+  assert.equal(choiceCount(p), 0);
+  assert.equal(typesOf(p.workspaceData).filter(k => k === "list_item").length, 3);
+  if (existsSync(bin)) {
+    const vars = runVm(source);
+    assert.equal(vars["kn-var-matches"], 7);
+    assert.equal(vars["kn-var-different"], 29);
+  }
+});
+
+test("KN numeric equality captures operands if evaluating an index may change the scalar", () => {
+  const source = `let x = 0; let calls = 0; let total = 0;
+    function change(): number { x = 0 / 0; calls++; return 1; }
+    onStart(() => {
+      appendList("xs", 0);
+      if (x === (listItem("xs", "any", change()) as number)) total++;
+      x = 0;
+      if ((listItem("xs", "any", change()) as number) !== x) total += 10;
+    });`;
+  assert.equal(choiceCount(compile(source)), 2);
+  if (existsSync(bin)) {
+    const vars = runVm(source);
+    assert.equal(vars["kn-var-total"], 11);
+    assert.equal(vars["kn-var-calls"], 2);
+  }
+});
+
 test("KN condition sockets combine comparisons of plain reads without a reporter", () => {
   const source = `let i = 0; let limit = 7; let total = 0;
     function read(name: string): number { return getVar(name) as number; }
@@ -452,12 +494,19 @@ onStart(() => { out = sq(obj.v); });`);
   assert.equal(call.fields.NAME, square.id);
   assert.equal(typesOf(square.workspaceData).filter(t => t === "procedures_2_parameter").length, 2);
 
-  // 反例 2：含 list_item 的数值 === 不可复制 list_item，必须保留 evaluatedChoice
+  // 反例 2：与普通变量比较时只执行一次列表读取。两侧都是列表读取时仍捕获。
   const listEq = compile(`
 const arr: number[] = [1, 2];
 let x = 2; let out = 0;
 onStart(() => { if (arr[0] === x) out = 1; });`);
-  assert.ok(listEq.procedures.some(p => p.id.startsWith("kn-proc-choice-")));
+  assert.equal(choiceCount(listEq), 0);
+  assert.equal(typesOf(listEq.workspaceData).filter(t => t === "list_item").length, 1);
+  const twoReads = compile(`
+const arr: number[] = [1, 2];
+let out = 0;
+onStart(() => { if (arr[0] === arr[1]) out = 1; });`);
+  assert.equal(choiceCount(twoReads), 1);
+  assert.equal(typesOf(twoReads.workspaceData).filter(t => t === "list_item").length, 2);
 
   // 反例 3：非已知非 NaN 的数值 x === y 不可降成 logic_compare(EQ)（否则 NaN === NaN 为 true）
   const nanEq = compile(`
@@ -486,7 +535,7 @@ onStart(() => { out = jitter(k); });`);
   assert.ok(randBody.procedures.some(p => p.id.startsWith("kn-proc-choice-")));
 
   // 反例 5：所有生成的 choice 过程都遵守 CLAUDE.md 参数积木 id 与 mutation id 约定
-  for (const proc of [...objProp.procedures, ...listEq.procedures, ...sideEffect.procedures, ...randBody.procedures]) {
+  for (const proc of [...objProp.procedures, ...twoReads.procedures, ...sideEffect.procedures, ...randBody.procedures]) {
     for (const param of proc.params.filter(p => p.type === "String")) {
       assert.equal(proc.workspaceData.blocks[param.id]?.type, "procedures_2_stable_parameter");
     }

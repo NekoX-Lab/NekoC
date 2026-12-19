@@ -7897,21 +7897,38 @@ class WorkspaceCompiler {
       // not: ordered comparisons reject NaN while preserving infinities/zeros.
       // Invocation-local parameters keep both original operands single-evaluated
       // left to right when either side has side effects or expensive reads.
-      const buildOrdered = (a, b, parent) => {
+      const buildOrdered = (a, b, parent, probe) => {
         const unequal = operator === ts.SyntaxKind.ExclamationEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsEqualsToken;
         const result = unequal ? this.addBlock({ type: "logic_negate", parent_id: parent, is_output: true }) : null;
         const ordered = this.addBlock({ type: "logic_operation", parent_id: result ?? parent, fields: { type: "and" }, is_output: true });
-        for (const [input, OP] of [["A", "LTE"], ["B", "GTE"]]) {
+        // A native EQ can only disagree with strict numeric equality on a
+        // pair of NaNs. Once it succeeds, either operand detects that case.
+        // Keep the original left-to-right comparison first and only repeat
+        // a plain read, so a list lookup needs neither a second read nor a
+        // procedure to capture its result.
+        const comparisons = probe
+          ? [["A", "EQ", a, b], ["B", "LTE", probe, probe]]
+          : [["A", "LTE", a, b], ["B", "GTE", a, b]];
+        for (const [input, OP, left, right] of comparisons) {
           const cmp = this.addBlock({ type: "logic_compare", parent_id: ordered, fields: { OP }, is_output: true });
-          this.connectInput(cmp, this.compileExpression(a, cmp), "A", "value");
-          this.connectInput(cmp, this.compileExpression(b, cmp), "B", "value");
+          this.connectInput(cmp, this.compileExpression(left, cmp), "A", "value");
+          this.connectInput(cmp, this.compileExpression(right, cmp), "B", "value");
           this.connectInput(ordered, cmp, input, "value");
         }
         if (result) this.connectInput(result, ordered, "logic", "value");
         return result ?? ordered;
       };
-      if (this.isCheapPureExpression(expression.left) && this.isCheapPureExpression(expression.right)) {
+      const cheapLeft = this.isCheapPureExpression(expression.left);
+      const cheapRight = this.isCheapPureExpression(expression.right);
+      if (cheapLeft && cheapRight) {
         return buildOrdered(expression.left, expression.right, parentId);
+      }
+      if (strict && (cheapLeft || cheapRight)) {
+        const probe = cheapLeft ? expression.left : expression.right;
+        const other = cheapLeft ? expression.right : expression.left;
+        if (this.directPredicateRead(probe, false) && !this.expressionHasEvaluation(other)) {
+          return buildOrdered(expression.left, expression.right, parentId, probe);
+        }
       }
       return evaluatedChoice(this, [expression.left, expression.right], parentId, ([a, b], definition) => {
         const ret = this.addReturnValueBlock(definition);
