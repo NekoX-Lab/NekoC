@@ -106,6 +106,109 @@ test("heap offsets preserve receiver evaluation, aliases and ordinary array inde
     });`);
 });
 
+test("KN object allocation freezes dynamic values in source order and appends in heap order", () => {
+  const source = `let trace = "";
+    function mark(s: string) { trace += s; return trace; }
+    const seed = { a: "", b: 0, c: "", label: "", d: 0 };
+    const d = 5;
+    const mixed = { c: mark("c"), label: mark("x"), b: -((0)), label: "a\\n\\"b", a: mark("a"), d };
+    console.log(trace, mixed.a, 1 / mixed.b, mixed.c, mixed.label, mixed.d, seed.b);`;
+  const report = compileSource(source);
+  assertOfficialObjectLowering(report);
+  const allocators = report.procedures.filter(p => p.name.startsWith("__nekocObjectNew"));
+  assert.deepEqual(allocators.map(p => p.params.filter(q => q.type === "String").length), [0, 4]);
+  for (const allocator of allocators) {
+    const ops = Object.values(allocator.workspaceData.blocks);
+    assert.equal(ops.filter(b => b.type === "list_append").length, 5);
+    assert.ok(!ops.some(b => b.type.startsWith("procedures_2_call")));
+  }
+  assertJsLogs(source);
+});
+
+test("object updates reuse stable procedure arguments and keep each write atomic", () => {
+  const source = `type Point = { x: number, y: number };
+    const a = { x: 3, y: 4 }; const b = { x: 11, y: 13 };
+    let current = a;
+    function next(): number { current = b; return 10; }
+    function change(p: Point) { p.x += next(); p.y++; p.x -= 2; }
+    onStart(() => {
+      change(current);
+      console.log(a.x, a.y, b.x, b.y, current === b);
+    });`;
+  const proc = compileSource(source).procedures.find(p => p.name === "change");
+  const { blocks, connections } = proc.workspaceData;
+  const body = Object.values(blocks);
+  assert.equal(body.filter(b => b.type === "procedures_2_parameter").length, 6);
+  assert.ok(!body.some(b => b.fields?.variable?.includes("__objectTarget")));
+  const writes = body.filter(b => b.type === "replace_list_item");
+  assert.equal(writes.length, 3);
+  for (const write of writes) {
+    assert.equal(blocks[write.parent_id].type, "warp");
+    assert.equal(connections[write.parent_id][write.id].input_name, "DO");
+  }
+  assertJsLogs(source);
+});
+
+test("KN allocator and user reporter IDs stay distinct even with matching parameter names", () => {
+  const report = compileSource(`const n = 6; const mixed = { x: 1, y: n };
+    class C { x = 2; }
+    defineReporter("fn-__nekocObjectNew0", ["__nekocObjectValue0_1"], () => { return param("__nekocObjectValue0_1"); });
+    defineReporter("fn-__nekocObjectNew1", ["x"], () => { return param("x"); });
+    console.log(mixed.y, new C().x, callReporter("fn-__nekocObjectNew0", 7), callReporter("fn-__nekocObjectNew1", 8));`);
+  assertOfficialObjectLowering(report);
+  const ids = report.procedures.flatMap(p => [p.id, ...p.params.map(q => q.id)]);
+  assert.equal(new Set(ids).size, ids.length);
+  const { blocks, connections } = report.workspaceData;
+  const calls = Object.values(blocks).filter(b => b.type === "procedures_2_callreturn");
+  for (const name of ["__nekocObjectNew0", "__nekocObjectNew1", "fn-__nekocObjectNew0", "fn-__nekocObjectNew1"]) {
+    const proc = report.procedures.find(p => p.name === name);
+    const call = calls.find(b => b.fields.NAME === proc.id);
+    assert.ok(call?.mutation.includes(`def_id="${proc.id}"`), `direct call to ${name}`);
+    const inputs = Object.values(connections[call.id] ?? {}).filter(c => c.type === "input").map(c => c.input_name);
+    assert.deepEqual(inputs, proc.params.filter(q => q.type === "String").map(q => q.id));
+  }
+  assertRejected(`const o = { x: 1 }; defineProc("__nekocObjectNew0", [], () => {});`, /clashes with a procedure/);
+});
+
+test("KN callback copies reuse the source allocator while each invocation creates a fresh object", () => {
+  const source = `class C { x = 1; }
+    const items = [new C(), new C()].map((v: C) => ({ ref: v, n: -(0) }));
+    const alias = items[0].ref; alias.x += 3;
+    console.log(items[0].ref.x, items[1].ref.x, items[0] === items[1], 1 / items[0].n);`;
+  const report = compileSource(source);
+  assertOfficialObjectLowering(report);
+  assert.equal(report.procedures.filter(p => p.name.startsWith("__nekocObjectNew")).length, 2);
+  assertJsLogs(source);
+});
+
+test("KN construction preserves special scalars, list values and nested aliases", () => {
+  const source = `class Fields { zero = -((0)); label = ""; readonly code = \`001\`; flag = false; large = 1e999; }
+    const fields = new Fields();
+    const box = { child: fields, items: [2, 3], flag: true, nan: NaN, infinity: -Infinity, zero: -0 };
+    const alias = box.child; alias.label = "ok";
+    console.log(1 / fields.zero, fields.flag, fields.large, fields.label, fields.code + 2, box.child === fields);
+    console.log(box.flag, box.items[1], box.nan !== box.nan, box.infinity, 1 / box.zero);`;
+  const report = compileSource(source);
+  const factory = report.procedures.find(p => p.name.endsWith("_Fields_new_0"));
+  const call = Object.values(factory.workspaceData.blocks).find(b => b.fields?.NAME?.startsWith("kn-proc-fn-__nekocObjectNew"));
+  const allocator = report.procedures.find(p => p.id === call.fields.NAME);
+  assert.equal(allocator.params.filter(p => p.type === "String").length, 2, "boxed boolean and overflow only");
+  const values = Object.values(allocator.workspaceData.blocks);
+  assert.ok(values.some(b => b.type === "math_number" && b.fields.NUM === "-0"));
+  assert.ok(values.some(b => b.type === "text" && b.fields.TEXT === "001"));
+  assertJsLogs(source);
+});
+
+test("updates through two procedure parameters preserve aliasing and evaluation order", () => {
+  assertJsLogs(`type Cell = { x: number };
+    const a = { x: 10 }; const b = { x: 5 };
+    function move(p: Cell, q: Cell) { p.x += 1; q.x += p.x; p.x++; }
+    onStart(() => {
+      move(a, a); console.log(a.x, b.x);
+      move(a, b); console.log(a.x, b.x);
+    });`);
+});
+
 function assertRejected(source, message) {
   assert.throws(() => compileSource(source), error => {
     assert.ok(error instanceof CompileError, "unsupported objects must produce a frontend CompileError");
