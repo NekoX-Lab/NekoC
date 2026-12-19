@@ -444,8 +444,70 @@ struct AnalyzedWorkspaces {
     procs_by_script: BTreeMap<(usize, String), BTreeSet<String>>,
 }
 
+fn message<'a>(g: &'a Graph, id: &str) -> Option<&'a str> {
+    let input = g.input(id, "message")?;
+    let name = g.field(input, "message");
+    (g.kind(input) == "broadcast_input" && g.edges(input).is_empty() && !matches!(name, "" | "?"))
+        .then_some(name)
+}
+
+// A single start script can run several rounds of broadcast-and-wait. Its
+// receivers run in parallel with one another, but no receiver can overlap
+// *itself*. Check every sender, including procedures and unreachable blocks.
+// Clones do not participate in the player's wait count.
+fn serial_broadcasts(workspaces: &[Workspace]) -> HashSet<&str> {
+    let mut owners = HashMap::new();
+    let mut blocked = HashSet::new();
+    for (idx, ws) in workspaces.iter().enumerate() {
+        let g = &ws.graph;
+        let mut pending = HashMap::new();
+        for id in g.blocks.keys() {
+            match g.kind(id) {
+                "self_broadcast" | "self_broadcast_with_param" | "self_broadcast_and_wait" => {
+                    let Some(name) = message(g, id) else {
+                        return HashSet::new();
+                    };
+                    if !ws.procedure && g.kind(id) == "self_broadcast_and_wait" {
+                        pending.insert(id.as_str(), name);
+                    } else {
+                        blocked.insert(name);
+                    }
+                }
+                "tell" | "sync_tell" | "stop" | "restart" | "switch_to_screen" => {
+                    return HashSet::new();
+                }
+                kind if kind.starts_with("nekoc_extension_") => return HashSet::new(),
+                _ => {}
+            }
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        for root in g.roots() {
+            if !is_non_concurrent_hat(g.kind(&root)) {
+                continue;
+            }
+            for id in subtree(g, &root) {
+                if let Some(name) = pending.remove(id.as_str()) {
+                    let sender = (idx, root.clone());
+                    if owners.get(name).is_some_and(|prior| prior != &sender) {
+                        blocked.insert(name);
+                    }
+                    owners.insert(name, sender);
+                }
+            }
+        }
+        blocked.extend(pending.into_values());
+    }
+    owners
+        .into_keys()
+        .filter(|name| !blocked.contains(name))
+        .collect()
+}
+
 fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
     let has_mirror = has_mirror_block(workspaces);
+    let mut serial = None;
     let exclusive = ExclusiveProcs::build(workspaces);
     let mut procs_by_script: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();
     let mut proc_to_owner: HashMap<(usize, String), (usize, String)> = HashMap::new();
@@ -455,7 +517,10 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
             continue;
         }
         for root in ws.graph.roots() {
-            if body_of(&ws.graph, &root).is_some() && is_non_concurrent_hat(ws.graph.kind(&root)) {
+            if body_of(&ws.graph, &root).is_none() {
+                continue;
+            }
+            if is_non_concurrent_hat(ws.graph.kind(&root)) {
                 let script = (ws_idx, root);
                 let mut p_set = exclusive.exclusive_procs_for(&script);
                 p_set.retain(|p| {
@@ -468,6 +533,16 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
                     proc_to_owner.insert(exclusive.valid_procs[p].clone(), script.clone());
                 }
                 procs_by_script.insert(script, p_set);
+            } else if !has_mirror
+                && ws.graph.kind(&root) == "self_listen"
+                && let Some(name) = message(&ws.graph, &root)
+                && serial
+                    .get_or_insert_with(|| serial_broadcasts(workspaces))
+                    .contains(name)
+            {
+                // Only the receiver's own globals. A variable also used by a
+                // called procedure or a different receiver remains shared.
+                procs_by_script.insert((ws_idx, root), BTreeSet::new());
             }
         }
     }
