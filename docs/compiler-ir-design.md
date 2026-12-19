@@ -82,6 +82,20 @@ TS 语法树
 - 每个 pass 必须满足：官方基准变快，NekoC 基准不退化，`editor-compat` 通过，语义测试交给 CI。
 - 每个 pass 可以单独开关（类似 `-C` 选项），方便二分定位回归。
 
+### KN 字符串查找与拆分
+
+只有一个执行脚本且内置函数没有被遮蔽时，可以把逐字符循环移到原版字符串积木里。`indexOf` 先比较开头，再复用 `replace` 的前缀保护。原版拆分会把 `"007"` 变成数字 `7`，因此在待查文本前加一个不会匹配查询词开头的非数字字符，取首段长度后减一。`lastIndexOf` 反转允许查找的前缀和查询词再做首次查找，保留重叠匹配。反转前先确认词在已通过 BMP 检查的文本中出现，避免拆开代理对。`split` 在没有截断结果时直接返回原生积木新建的列表。
+
+基线 `44d6b655` 和候选版用同一份源码、`--optimize` 和本地存档的原版分享播放器 `main.0f3db563.js`。默认调度，交替三轮，从首次执行到末次执行的中位数如下。编辑器预览探针 `tools/bench/kn-op-cost.mjs` 也提供对应样例。
+
+| 样例 | 基线 | 优化后 |
+| --- | ---: | ---: |
+| `textSearch`，靠近末尾命中 | 220.6 ms | 63.6 ms |
+| `textLastSearch`，带起点的反向查找 | 255.4 ms | 89.4 ms |
+| `textSplit`，不截断结果 | 325.1 ms | 26.2 ms |
+
+原生拆分需要临时列表，额外空间随匹配次数增加。短文本在开头命中时直接返回，避免生成整份拆分结果。
+
 ## 迁移顺序
 
 1. 搭 MIR 骨架，先让现有后端从 MIR 生成同样的积木（输出逐字节不变，用现有测试兜底）。
@@ -140,6 +154,11 @@ TS 语法树
     - 相比 `mir-flush` 基线，113 个可编译样例全部结果一致（`same=113 diff=0 optfail=0`）：`cse` 由 **32 个文件 / 542 处**提升至 **45 个文件 / 815 处**（`pen_display_columns` 290 → 296、`pen_polyhedron` 63 → 97、`pen_display_fast` 37 → 69、`ts-share-objects` 21 → 52、`tsmap` 16 → 37、`ts-nullable` 8 → 34、`r2-tsobject` 11 → 27、`pen_display` 12 → 18），`hoisted` 由 **7 个文件 / 27 处**提升至 **17 个文件 / 83 处**（`tsargorder-splice` 0 → 24、`tsargorder-generic` 0 → 15、`pen_display` 13 → 14、`tsmap` 5 → 6、`tsarrayfix-eval` 0 → 5、`tiny_lm` 0 → 3）；`samples/pen_display_columns`、`samples/pen_display`、`tests/fixtures/tsargorder-splice` 优化产物均通过 `editor-compat.mjs`（`ok: true`）。官方运行时实测：循环里调用只读过程、复合算术表达式重复出现、另有一个被别的脚本改写的全局，新旧结果一致；该例耗时以过程调用为主，新旧都在 745–942 ms 之间波动，测不出差别。后续在 `mir-licm2` 中调整 pass 顺序为 `sink -> hoist -> cse -> hoist`，在 `hoist.rs` 中同步刷新 `promotable` 并对循环/安全 `warp` 外提迭代至不动点（将未被循环及所调过程修改的 `hoist`/`sink` 影子、前端脚本变量与外层 `traverse_number` 值作为不变叶子，将复合纯子树外提到已外提叶子的赋值之后），同时 `cse` 不再为先被外提成脚本变量的读建冗余拷贝；113 个可编译样例 `same=113 diff=0 optfail=0`，相比 `mir-expr` 基线，`hoisted` 由 **17 个文件 / 83 处**提升至 **23 个文件 / 146 处**（`tsmap` 6 → 27、`js_compat` 1 → 13、`ts-nullable` 3 → 10、`pen_polyhedron` 1 → 5、`ts-share-object-lifetime` 0 → 4、`ts-share-object-timer` 0 → 4、`r2-determinism` 0 → 3、`pen_display` 14 → 16、`pen_display_columns` 4 → 6），`sunk` 由 **61 个文件 / 595 处**升至 **63 个文件 / 658 处**，`cse` 由 **45 个文件 / 815 处**降为 **26 个文件 / 517 处**（消除了原先在循环内对后来会下沉/外提的变量建立的冗余缓存），`tests/fixtures/tsmap` 与 `samples/pen_display_columns` 优化产物均通过 `editor-compat.mjs`（`ok: true`）。
 
 14. **按槽位判断列表读的 LICM 与 CSE**（MIR，`src/mir/effects.rs`、`src/mir/hoist.rs`、`src/mir/cse.rs`）：列表读写按目标与槽位建模。对 `replace_list_item(L, 常量j, v)` 按 Kitten N 官方正整数语义规范化常量下标（`"1"`、`"1.0"` 与 `1` 归一为同一 1-based 槽位；`0`、负数、小数、`"last"` 等保守视为非常量），仅作废目标及其可能别名列表的槽位 `j` 读与所有非常量下标读（含 `list_length` / `list_index_of` / `list_is_exist`），不作废其他常量槽位 `k ≠ j` 的 `list_item(L, k)`；动态下标替换、`append`/`insert`/`delete`/`copy`/清空、别名逃逸写及写该列表/槽位的过程调用仍作废对应列表全部读，全局列表并发写检查保持不变。同时结合调用点实参与逃逸分析识别单脚本独占过程 `P(S)` 中由 `temporary_list` 新建且未逃逸的帧参数（如 `__nekocFrame`），使循环与安全区间内不被写槽位的常量读得以按现有代价模型外提或合并。对比 `main` 基线，113 个可编译样例 `same=113 diff=0 optfail=0`：`hoisted` 由 **23 个文件 / 146 处**增至 **28 个文件 / 183 处**，`cse` 由 **26 个文件 / 517 处**增至 **31 个文件 / 581 处**；受影响最大的 `tests/fixtures/tsmap.ts`（`+15`）与 `tests/fixtures/ts-classes.ts`（`+14`）优化产物均通过 `editor-compat.mjs`（`ok: true`）。
+
+15. **数组写入**（TS 前端）。KN 的 `replace_list_item` 遇到超出末尾的位置会追加一项。普通动态写入先保存下标和右值，等右值求完再读一次长度，只在下标是非负整数且不大于当前长度时执行替换。这样保留右值的副作用，也能防止把空洞写成追加。Kitten 4 保留单独的追加分支。
+    - 写入 `xs[xs.length]` 且右值无副作用时可直接追加。从零开始、步长为一、每轮只执行 `xs[i] = 纯表达式` 的单脚本原生计数循环可直接替换。初始长度至少为零，每次写入后长度至少为 `i + 1`，因此下一轮不会跳过一项。条件写入、非连续步长与可能并发的循环保留检查。
+    - 下标、右值和复合赋值中保存的列表引用与旧值沿用 TS 局部变量的存储分配。非递归过程使用脚本变量，递归或捕获时沿用调用帧分析。不同事件脚本无须通过全局变量交换这些值。
+    - 本地对比可用 `tools/bench/kn-op-cost.mjs` 的 `arrayFill`、`arrayRing`、`arrayCompound`，例如指定 `--iterations 12000`。以 `44d6b655` 为基线，本地存档的原版分享播放器 `main.0f3db563.js` 在确定性调度下累计 `OptiRunner.step`，连续填表五轮中位数约 389 → 92 ms，环形更新和复合赋值三轮中位数约 389 → 197 ms、805 → 216 ms。计时不含加载与渲染，逐轮核对最终数组与用户变量。收益取决于循环中写入所占的比例。
 
 实测结论：
 

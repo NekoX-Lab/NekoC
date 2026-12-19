@@ -14,6 +14,23 @@ const compile = source => compileFile("strings.ts", { readFile: () => source });
 const blocks = report => [report.workspaceData, ...report.procedures.map(p => p.workspaceData)]
   .flatMap(w => Object.values(w.blocks));
 
+test("KN string search reuses guarded splitting only when the scan cannot yield to another script", () => {
+  const source = `let text = "0001~!aaaba"; let result = 0;
+    onStart(() => { result = text.indexOf("~!") + text.lastIndexOf("aa"); });`;
+  const search = compile(source);
+  assert.ok(search.procedures.some(p => p.name === "__str_replaceIndex"));
+  for (const name of ["__str_indexOf", "__str_lastIndexOf"]) {
+    const body = search.procedures.find(p => p.name === name).workspaceData;
+    assert.ok(!Object.values(body.blocks).some(b => ["repeat_until", "traverse_number", "repeat_n_times"].includes(b.type)));
+  }
+  for (const extra of [
+    `onStart(() => { text = "changed"; });`,
+    `function join(a: string, b: string): string { return b; }`,
+  ]) {
+    assert.ok(!compile(source + extra).procedures.some(p => p.name === "__str_replaceIndex"), extra);
+  }
+});
+
 test("tsstrfix runtime paths use share-compatible blocks and valid procedure parameters/returns", async () => {
   const { expected, report } = prepare();
   assert.ok(expected.length > 400);

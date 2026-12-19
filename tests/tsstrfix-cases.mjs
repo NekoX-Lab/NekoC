@@ -65,6 +65,26 @@ let first = base.split(",", 2); let alias = first;
 let second = base.split(",", 2); first.push("d");
 console.log(alias.join("|")); console.log(second.join("|")); console.log(base);
 console.log(base.split().join("|")); console.log(base.lastIndexOf("a"));
+// Numeric prefixes, both possible guard characters, overlapping and empty
+// matches, and a non-BMP needle in a BMP receiver. Keep the inputs dynamic.
+function searchText(haystack: string, query: string, from: number) {
+  console.log(haystack.indexOf(query), haystack.indexOf(query, from),
+    haystack.lastIndexOf(query), haystack.lastIndexOf(query, from), haystack.includes(query, from));
+}
+searchText("0001~!22~!", "~!", 5);
+searchText("0042!~3!~", "!~", 1);
+searchText("12e3xx", "xx", 2);
+searchText("aaaaa", "aaa", 1.9);
+searchText("aaaaa", "aaa", NaN);
+searchText("汉字", "😀", 0);
+searchText("abc", "", Infinity);
+searchText("", "xyz", -2);
+let entire = base.split(",");
+let independent = base.split(",", 20);
+entire.push("d");
+console.log(entire.join("|"), independent.join("|"), base);
+order = ""; original = "ababa";
+console.log(receiver().lastIndexOf(needle(), offset()), order);
 console.log(base.substring()); console.log(base.charAt());
 // Preserve the existing slice pass, especially negative and empty bounds.
 let sliced = "abcd";

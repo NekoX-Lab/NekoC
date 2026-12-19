@@ -54,9 +54,24 @@ export const CASES = {
   call: { functions: "function f(x: number): number { if (x < 0) { return 0; } return x * 2; }", body: loop("total += f(i);"), total: sum },
   inlineTemp: { body: loop("const x = i; if (x < 0) { total += 0; } else { total += x * 2; }"), total: sum },
   listPush: { body: `const a: number[] = []; ${loop("a.push(i * 2);")} total = a.length;`, total: N },
+  // 字符串查找和拆分，输入在循环外创建。
+  textSearch: { globals: [`content = "127.001.008-${"abca".repeat(12)}--KN-世界"`],
+    body: `warp(() => { let s = 0; for (let i = 0; i < 700; i++) s += content.indexOf("KN"); total = s; });`, total: 43400 },
+  textLastSearch: { globals: [`content = "0007aaabaaaa--${"abc".repeat(21)}--世界"`],
+    body: `warp(() => { let s = 0; for (let i = 0; i < 700; i++) s += content.lastIndexOf("aaa", 76 - i % 5); total = s; });`, total: 6300 },
+  textSplit: { globals: [`content = "${"x-y-z-q-".repeat(9)}-a"`],
+    body: `warp(() => { let s = 0; for (let i = 0; i < 600; i++) { const items = content.split("-"); s += items.length; } total = s; });`, total: 22800 },
   // 列表读写（列表只建一次，循环里只做被测操作）。
   listItem: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a[1] < 0) { total = 1; }")} total = a[1];`, total: 2 },
   listReplace: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("a[1] = i;")} total = a[1];`, total: N - 1 },
+  arrayFill: { globals: ["xs: number[] = []"], body: `${loop("xs[i] = i * 2 + 3;")} total = xs.length + xs[xs.length - 2] + xs[xs.length - 1];`, total: 5 * N },
+  arrayRing: { globals: ["xs: number[] = []"], body: `warp(() => {
+    for (let k = 0; k < 127; k++) xs.push(k);
+    for (let i = 0; i < ${N}; i++) { const j = i % 127; xs[j] = xs[j] + i; }
+    let s = 0; for (const x of xs) s += x; total = s;
+  });`, total: 127 * 63 + N * (N - 1) / 2 },
+  arrayCompound: { globals: ["xs = [1, 2, 3, 4]"], body: `${loop("xs[1] -= i; xs[3] -= i % 11;")} total = xs[1] + xs[3];`,
+    total: 6 - N * (N - 1) / 2 - Math.floor(N / 11) * 55 - (N % 11) * (N % 11 - 1) / 2 },
   listLength: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a.length < 0) { total = 1; }")} total = a.length;`, total: 4 },
   listInsert: { body: `const a: number[] = []; ${loop("a.unshift(i);")} total = a.length;`, total: N },
   // 每轮重新声明一次脚本变量（声明会把值重置为 0），再写一次。

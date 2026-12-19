@@ -543,7 +543,12 @@ class WorkspaceCompiler {
     // Loading imports only registers user functions. All type sources must be
     // available before any module helper performs argument/type validation.
     for (const file of this.objectSourceFiles) collectArrays(file);
-    for (const file of this.objectSourceFiles) this.synthesizeHelpers(file);
+    // Scan the original sources here. Do not cache the loop analysis before
+    // callbacks and their generated events have been registered.
+    const fastText = this.target.name === "kitten-n"
+      && !["splitText", "join", "contains", "length", "selectText", "__str_replaceIndex"].some(name => userFunctions.has(name))
+      && !controlFlow.analyzeProgramConcurrency({ sourceFile, objectSourceFiles: this.objectSourceFiles }).hasConcurrentScripts;
+    for (const file of this.objectSourceFiles) this.synthesizeHelpers(file, fastText ? KN_TEXT_HELPERS : SHARED_HELPERS);
     for (const name of this.callbackCaptures.keys()) this.globalVariables.add(name);
     // Helpers are compiled before event bodies: preserve captured string types
     // (including aliases) before lowering their + expressions.
@@ -1757,6 +1762,7 @@ class WorkspaceCompiler {
       }
       const generatedLocal = name => /^__(?:flow_|for_|thrown|error|arrDestructure)/.test(name)
         || fn.event && name.startsWith("__nekoc_ts_")
+        || /^__nekoc_ts_array(?:Target|Index|Value|Old)\d+$/.test(name)
         || /^__objectTarget\d+$/.test(name);
       const locals = new Set([...this.globalVariables].filter((name) => declared.has(name) || this.invocationLocals?.has(name)
         || (!outerVariables.has(name) && generatedLocal(name))));
@@ -1996,7 +2002,7 @@ class WorkspaceCompiler {
   // synthesized TypeScript helpers, compiled like user functions (custom
   // blocks). Callback methods get one helper per call site, with the
   // callback as its own function; shared helpers are added only when used.
-  synthesizeHelpers(sourceFile) {
+  synthesizeHelpers(sourceFile, helpers) {
     const parts = [];
     const callbackBodies = new Map();
     const globals = {
@@ -2197,7 +2203,7 @@ class WorkspaceCompiler {
     const need = (name) => {
       if (needed.has(name)) return;
       needed.add(name);
-      for (const dependency of SHARED_HELPERS[name].needs ?? []) need(dependency);
+      for (const dependency of helpers[name].needs ?? []) need(dependency);
     };
     for (const method of used) {
       if (Object.hasOwn(METHOD_HELPERS, method)) {
@@ -2205,7 +2211,7 @@ class WorkspaceCompiler {
       }
     }
     for (const name of needed) {
-      if (!this.inlineFunctions.has(name)) parts.push(SHARED_HELPERS[name].source);
+      if (!this.inlineFunctions.has(name)) parts.push(helpers[name].source);
     }
     if (!parts.length) return;
     // A shared filename makes the multi-file checker overwrite an imported
@@ -3765,9 +3771,9 @@ class WorkspaceCompiler {
       this.unsupported(expression.left.name, `Unsupported self property assignment: ${propertyName}`);
     }
     if (ts.isElementAccessExpression(expression.left) && this.isArrayExpression(expression.left.expression)) {
-      this.checkArrayWrite(expression);
+      const needsGuard = this.checkArrayWrite(expression);
       if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return this.compileArrayCompoundAssignment(expression, parentId);
-      if (this.guardedArrayWrites?.has(expression)) return this.compileGuardedArrayWrite(expression, parentId);
+      if (needsGuard) return this.compileGuardedArrayWrite(expression, parentId);
       // a[i] = v -> replace item i + 1
       const id = this.addBlock({ type: "replace_list_item", parent_id: parentId, fields: { item: "any" } });
       this.connectInput(id, this.compileExpression(expression.left.expression, id), "list", "value");
@@ -3923,10 +3929,10 @@ class WorkspaceCompiler {
   }
 
   checkArrayWrite(expression) {
-    // Synthesized helpers implement their own bounded loops. User writes must
-    // prove a dense, existing index; KN replace_list_item otherwise truncates
-    // fractional indices or appends instead of making JS sparse properties.
-    if (expression.pos < 0 || expression.getSourceFile?.() !== this.sourceFile) return;
+    // Return whether emission needs a dynamic guard. Do not cache the answer
+    // from preflight, where loop bindings and inlined arguments are absent.
+    // Synthesized helpers implement their own bounded loops.
+    if (expression.pos < 0 || expression.getSourceFile?.() !== this.sourceFile) return false;
     const target = expression.left.expression;
     const literal = this.arrayLiteralFor(target);
     const size = literal?.elements.length;
@@ -4045,11 +4051,15 @@ class WorkspaceCompiler {
       const provablyBad = constant !== null && (constant < 0 || !Number.isInteger(constant)
         || size !== undefined && !resized && !grown && constant > size);
       if (!provablyBad && expression.operatorToken?.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(stripParens(target))) {
-        (this.guardedArrayWrites ??= new Set()).add(expression);
-        return;
+        // A KN replacement also appends at length. Slot zero is always safe;
+        // a dense fill establishes length >= i + 1 after each iteration.
+        if (this.target.name === "kitten-n" && !this.expressionBindings.length && sideEffectFree(expression.right)
+          && (constant === 0 || this.isDenseArrayFill(expression))) return false;
+        return true;
       }
       this.unsupported(expression.left, "Array writes require a provably nonnegative integer index within existing elements of a stable dense literal array");
     }
+    return false;
   }
 
   // 表达式沿调用链（含内联函数和自制积木函数的函数体）能否调用到名为 target 的函数。
@@ -4072,19 +4082,50 @@ class WorkspaceCompiler {
     return found;
   }
 
+  isDenseArrayFill(expression) {
+    const index = stripParens(expression.left.argumentExpression);
+    if (!ts.isIdentifier(index) || !this.lookupRangeBinding(index.text)
+      || !ts.isExpressionStatement(expression.parent)) return false;
+    const statement = expression.parent;
+    const body = ts.isBlock(statement.parent) && statement.parent.statements.length === 1 ? statement.parent : statement;
+    const loop = body.parent;
+    if (!ts.isForStatement(loop) || loop.statement !== body || !loop.initializer
+      || !ts.isVariableDeclarationList(loop.initializer) || loop.initializer.declarations[0]?.name.text !== index.text
+      || controlFlow.analyzeProgramConcurrency(this).hasConcurrentScripts) return false;
+    // lookupRangeBinding ensures this for was lowered to traverse_number:
+    // bounds are evaluated only on entry and the counter cannot be mutated.
+    const { from, step, down } = this.nativeForLoopSpec(loop);
+    return !down && step === 1 && constantNumber(from) === 0;
+  }
+
+  // These values belong to one execution of the assignment. Give them the
+  // same storage as other TS locals, including invocation frames on re-entry.
+  arrayWriteTemp(part, n) {
+    const prefix = this.target.name === "kitten4" ? (part === "Target" ? "__arr" : "__array") : "__nekoc_ts_array";
+    return ts.factory.createIdentifier(`${prefix}${part}${n}`);
+  }
+
   compileGuardedArrayWrite(expression, parentId) {
+    const target = stripParens(expression.left.expression);
+    const rawIndex = stripParens(expression.left.argumentExpression);
+    if (this.target.name === "kitten-n" && ts.isPropertyAccessExpression(rawIndex)
+      && rawIndex.name.text === "length" && ts.isIdentifier(stripParens(rawIndex.expression))
+      && stripParens(rawIndex.expression).text === target.text
+      && !this.expressionBindings.length && sideEffectFree(expression.right)) {
+      // No intervening call or mutation can change the length or the receiver.
+      const append = this.addBlock({ type: "list_append", parent_id: parentId });
+      this.connectInput(append, this.compileExpression(target, append), "list", "value");
+      this.connectInput(append, this.compileExpression(expression.right, append), "list_item_value", "value");
+      return append;
+    }
     // JS 求值顺序：先下标再右值，各存一次临时变量，避免重复求值。
     const f = ts.factory;
     const n = this.nextId;
-    const target = stripParens(expression.left.expression);
-    const index = f.createIdentifier(`__arrayIndex${n}`);
-    const value = f.createIdentifier(`__arrayValue${n}`);
+    const index = this.arrayWriteTemp("Index", n);
+    const value = this.arrayWriteTemp("Value", n);
     const assign = (left, right) => this.compileAssignmentExpression(f.createBinaryExpression(left, ts.SyntaxKind.EqualsToken, right), parentId);
-    const kind = this.expressionType?.(expression.right);
-    if (kind === "string") this.stringVariables.add(value.text);
-    // 临时变量是全局的：右值若递归回到这处写入，会覆盖外层存好的下标。
+    if (this.expressionType?.(expression.right) === "string") this.stringVariables.add(value.text);
     // 常量或函数参数下标在右值求值期间不会变，直接用原表达式，不存临时变量。
-    const rawIndex = stripParens(expression.left.argumentExpression);
     const stableIndex = constantNumber(rawIndex) !== null
       || (ts.isIdentifier(rawIndex) && this.functionParams?.has(rawIndex.text) && !this.lookupExpressionBinding(rawIndex.text));
     // 只有写在自制积木函数体里才可能被递归重入；顶层脚本里的写入不受影响。
@@ -4119,25 +4160,38 @@ class WorkspaceCompiler {
       this.connectInput(id, idx(id), "num", "value");
       return id;
     };
-    // 0 <= i 且 i == floor(i)：此时 i < length 替换，i == length 追加。
+    const valid = p => and(p, q => compare(q, "GTE", idx, num("0")), q => compare(q, "EQ", idx, floor));
+    const replace = parent => {
+      const id = this.addBlock({ type: "replace_list_item", parent_id: parent, fields: { item: "any" } });
+      this.connectInput(id, this.compileExpression(target, id), "list", "value");
+      this.connectInput(id, this.compilePlusOne(stableIndex ? rawIndex : index, id), "list_index", "value");
+      this.connectInput(id, get(value.text, id), "list_item_value", "value");
+      this.connectInput(parent, id, "DO0", "statement");
+    };
     const outer = this.addBlock({ type: "controls_if", parent_id: parentId });
-    this.connectInput(outer, and(outer, p => compare(p, "GTE", idx, num("0")), p => compare(p, "EQ", idx, floor)), "IF0", "value");
-    const inner = this.addBlock({ type: "controls_if", parent_id: outer,
-      mutation: '<mutation xmlns="http://www.w3.org/1999/xhtml" else="1"></mutation>' });
-    this.connectInput(inner, compare(inner, "LT", idx, length), "IF0", "value");
-    const replace = this.addBlock({ type: "replace_list_item", parent_id: inner, fields: { item: "any" } });
-    this.connectInput(replace, this.compileExpression(target, replace), "list", "value");
-    this.connectInput(replace, this.compilePlusOne(stableIndex ? rawIndex : index, replace), "list_index", "value");
-    this.connectInput(replace, get(value.text, replace), "list_item_value", "value");
-    this.connectInput(inner, replace, "DO0", "statement");
-    const tail = this.addBlock({ type: "controls_if", parent_id: inner });
-    this.connectInput(tail, compare(tail, "EQ", idx, length), "IF0", "value");
-    const append = this.addBlock({ type: "list_append", parent_id: tail });
-    this.connectInput(append, this.compileExpression(target, append), "list", "value");
-    this.connectInput(append, get(value.text, append), "list_item_value", "value");
-    this.connectInput(tail, append, "DO0", "statement");
-    this.connectInput(inner, tail, "ELSE", "statement");
-    this.connectInput(outer, inner, "DO0", "statement");
+    if (this.target.name === "kitten-n") {
+      // KN replace_list_item appends for *any* past-end position. Permit
+      // exactly the next one. Check length after the RHS, which can resize it.
+      const inBounds = p => compare(p, "LTE", idx, length);
+      const nonnegativeInteger = constantNumber(rawIndex) !== null
+        || ts.isPropertyAccessExpression(rawIndex) && rawIndex.name.text === "length" && this.isArrayExpression(rawIndex.expression);
+      this.connectInput(outer, nonnegativeInteger ? inBounds(outer) : and(outer, valid, inBounds), "IF0", "value");
+      replace(outer);
+    } else {
+      this.connectInput(outer, valid(outer), "IF0", "value");
+      const inner = this.addBlock({ type: "controls_if", parent_id: outer,
+        mutation: '<mutation xmlns="http://www.w3.org/1999/xhtml" else="1"></mutation>' });
+      this.connectInput(inner, compare(inner, "LT", idx, length), "IF0", "value");
+      replace(inner);
+      const tail = this.addBlock({ type: "controls_if", parent_id: inner });
+      this.connectInput(tail, compare(tail, "EQ", idx, length), "IF0", "value");
+      const append = this.addBlock({ type: "list_append", parent_id: tail });
+      this.connectInput(append, this.compileExpression(target, append), "list", "value");
+      this.connectInput(append, get(value.text, append), "list_item_value", "value");
+      this.connectInput(tail, append, "DO0", "statement");
+      this.connectInput(inner, tail, "ELSE", "statement");
+      this.connectInput(outer, inner, "DO0", "statement");
+    }
     this.connectNext(second, outer);
     return first;
   }
@@ -4145,9 +4199,10 @@ class WorkspaceCompiler {
   compileArrayCompoundAssignment(expression, parentId) {
     const f = ts.factory;
     const n = this.nextId;
-    const target = f.createIdentifier(`__arrTarget${n}`);
-    const index = f.createIdentifier(`__arrayIndex${n}`);
-    const old = f.createIdentifier(`__arrayOld${n}`);
+    const target = this.arrayWriteTemp("Target", n);
+    this.arrayVariables.add(target.text);
+    const index = this.arrayWriteTemp("Index", n);
+    const old = this.arrayWriteTemp("Old", n);
     const assign = (left, right) => this.compileAssignmentExpression(f.createBinaryExpression(left, ts.SyntaxKind.EqualsToken, right), parentId);
     const first = assign(target, expression.left.expression);
     const second = assign(index, expression.left.argumentExpression);
@@ -8193,6 +8248,23 @@ function sortHelper(name, greater, n) {
   return `function ${name}(__arrL) { for (let __a${n} = 1; __a${n} < __arrL.length; __a${n}++) { const __v${n} = __arrL[__a${n}]; let __b${n} = __a${n} - 1; while (__b${n} >= 0 && ${greater}) { __arrL[__b${n} + 1] = __arrL[__b${n}]; __b${n} = __b${n} - 1; } __arrL[__b${n} + 1] = __v${n}; } return __arrL; }`;
 }
 
+function stringSplitHelper(reuseParts) {
+  return { source: `function __str_split(__s, __separator, __inputLimit, __given) {
+    ${reuseParts ? "if (__given) { if (__inputLimit === 4294967295) return splitText(__s, __separator); }" : ""}
+    const __out = []; let __limit = __inputLimit;
+    if (String(__limit) === "NaN" || String(__limit) === "Infinity" || String(__limit) === "-Infinity") __limit = 0;
+    __limit = Math.trunc(__limit) % 4294967296;
+    if (__limit < 0) __limit += 4294967296;
+    if (__limit === 0) return __out;
+    if (!__given) { __out.push(__s); return __out; }
+    const __parts = splitText(__s, __separator);
+    ${reuseParts ? "if (__parts.length <= __limit) return __parts;" : ""}
+    let __cursor = 0;
+    while (__cursor < __parts.length && __out.length < __limit) { __out.push(__parts[__cursor]); __cursor++; }
+    return __out;
+  }` };
+}
+
 const SHARED_HELPERS = {
   __arr_join: { source: `function __arr_join(__arrL, __sep) { let __jS = ""; let __jK = 0; for (const __jX of __arrL) { if (__jK > 0) { __jS = join(__jS, __sep); } __jS = join(__jS, __jX); __jK++; } return __jS; }` },
   __arr_slice: { source: `function __arr_slice(__arrL, __sFrom, __sTo) {
@@ -8233,7 +8305,7 @@ const SHARED_HELPERS = {
   __str_lastIndexOf: { needs: ["__str_position", "__str_range"], source: `function __str_lastIndexOf(__s, __t, __from, __given) { let __start = length(__s); if (__given && String(__from) !== "NaN") __start = __str_position(__from, length(__s)); if (length(__t) === 0) return __start; for (let __lK = Math.min(__start, length(__s) - length(__t)); __lK >= 0; __lK--) { if (__str_range(__s, __lK, __lK + length(__t)) === __t) return __lK; } return -1; }` },
   __str_startsWith: { needs: ["__str_position", "__str_range"], source: `function __str_startsWith(__s, __t, __from) { const __start = __str_position(__from, length(__s)); if (length(__t) === 0) return true; if (__start + length(__t) > length(__s)) return false; return __str_range(__s, __start, __start + length(__t)) === __t; }` },
   __str_endsWith: { needs: ["__str_position", "__str_range"], source: `function __str_endsWith(__s, __t, __from, __given) { let __end = length(__s); if (__given) __end = __str_position(__from, length(__s)); if (length(__t) === 0) return true; if (length(__t) > __end) return false; return __str_range(__s, __end - length(__t), __end) === __t; }` },
-  __str_split: { source: `function __str_split(__s, __separator, __inputLimit, __given) { const __out = []; let __limit = __inputLimit; if (String(__limit) === "NaN" || String(__limit) === "Infinity" || String(__limit) === "-Infinity") __limit = 0; __limit = Math.trunc(__limit) % 4294967296; if (__limit < 0) __limit += 4294967296; if (__limit === 0) return __out; if (!__given) { __out.push(__s); return __out; } const __parts = splitText(__s, __separator); let __cursor = 0; while (__cursor < __parts.length && __out.length < __limit) { __out.push(__parts[__cursor]); __cursor++; } return __out; }` },
+  __str_split: stringSplitHelper(false),
   // KN selection reverses an empty interval. Guard it before using zero-based,
   // half-open JS ranges. Keep all replacement helpers invocation-local.
   __str_replaceSlice: { source: `function __str_replaceSlice(__s, __start, __end) { if (__start >= __end) return ""; return selectText(__s, __start + 1, __end); }` },
@@ -8292,6 +8364,48 @@ const SHARED_HELPERS = {
   __str_trim: { needs: ["__str_trimStart", "__str_trimEnd"], source: `function __str_trim(__s) { return __str_trimEnd(__str_trimStart(__s)); }` },
   __str_toUpperCase: { needs: ["__str_indexOf"], source: `function __str_toUpperCase(__s) { let __uO = ""; for (let __uK = 1; __uK <= length(__s); __uK++) { const __uC = selectText(__s, __uK, __uK); const __uI = __str_indexOf("abcdefghijklmnopqrstuvwxyz", __uC, 0); if (__uI >= 0) { __uO = join(__uO, selectText("ABCDEFGHIJKLMNOPQRSTUVWXYZ", __uI + 1, __uI + 1)); } else { __uO = join(__uO, __uC); } } return __uO; }` },
   __str_toLowerCase: { needs: ["__str_indexOf"], source: `function __str_toLowerCase(__s) { let __wO = ""; for (let __wK = 1; __wK <= length(__s); __wK++) { const __wC = selectText(__s, __wK, __wK); const __wI = __str_indexOf("ABCDEFGHIJKLMNOPQRSTUVWXYZ", __wC, 0); if (__wI >= 0) { __wO = join(__wO, selectText("abcdefghijklmnopqrstuvwxyz", __wI + 1, __wI + 1)); } else { __wO = join(__wO, __wC); } } return __wO; }` },
+};
+
+// KN splitText creates a fresh list. Its numeric conversion makes the raw
+// length of the prefix unreliable, so share replace's guarded search. Keep the
+// original loops when another script can observe an iteration boundary.
+const KN_TEXT_HELPERS = {
+  ...SHARED_HELPERS,
+  __str_split: stringSplitHelper(true),
+  __str_indexOf: { needs: ["__str_position", "__str_range", "__str_replaceIndex"], source: `function __str_indexOf(__s, __t, __from) {
+    if (__from === 0) {
+      const __width = length(__t);
+      if (__width === 0) return 0;
+      if (selectText(__s, 1, __width) === __t) return 0;
+      if (!contains(__s, __t)) return -1;
+      return __str_replaceIndex(__s, __t);
+    }
+    const __size = length(__s);
+    const __start = __str_position(__from, __size);
+    const __offset = __str_replaceIndex(__str_range(__s, __start, __size), __t);
+    if (__offset < 0) return -1;
+    return __start + __offset;
+  }` },
+  __str_includes: { needs: ["__str_position", "__str_range"], source: `function __str_includes(__s, __t, __from) {
+    const __size = length(__s);
+    return contains(__str_range(__s, __str_position(__from, __size), __size), __t);
+  }` },
+  // Search the reversed prefix to find the rightmost *overlapping* match.
+  // The existing receiver guard guarantees BMP. Check containment before
+  // reversing the needle, which may itself contain a surrogate pair.
+  __str_lastIndexOf: { needs: ["__str_position", "__str_replaceIndex"], source: `function __str_lastIndexOf(__s, __t, __from, __given) {
+    const __size = length(__s); const __width = length(__t);
+    let __start = __size;
+    if (__given && String(__from) !== "NaN") __start = __str_position(__from, __size);
+    if (__width === 0) return __start;
+    if (!contains(__s, __t)) return -1;
+    let __end = __start + __width;
+    if (__end > __size) __end = __size;
+    if (selectText(__s, __end - __width + 1, __end) === __t) return __end - __width;
+    const __offset = __str_replaceIndex(selectText(__s, __end, 1), selectText(__t, __width, 1));
+    if (__offset < 0) return -1;
+    return __end - __offset - __width;
+  }` },
 };
 
 // Method name -> shared helpers it may need (array or string form).
