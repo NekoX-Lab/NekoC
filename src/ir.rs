@@ -173,15 +173,16 @@ fn scripts_from_workspace(workspace_data: Option<&Value>) -> Vec<Value> {
     let mut roots = blocks
         .iter()
         .filter(|(_, block)| is_root_block(block))
-        .map(|(id, block)| (id.clone(), block.clone()))
+        .map(|(id, _)| id.as_str())
         .collect::<Vec<_>>();
-    roots.sort_by(|left, right| left.0.cmp(&right.0));
+    crate::bcmkn_compiler::sort_workspace_roots(&mut roots);
 
     roots
         .into_iter()
-        .map(|(id, block)| {
-            let entry_type = block_type(&block).unwrap_or("unknown");
-            let body = next_block_id(&id, &connections)
+        .map(|id| {
+            let block = &blocks[id];
+            let entry_type = block_type(block).unwrap_or("unknown");
+            let body = next_block_id(id, &connections)
                 .map(|next_id| statements_from_chain(next_id, &blocks, &connections))
                 .unwrap_or_default();
             let data_flow = data_flow_for_statements(&body);
@@ -189,7 +190,7 @@ fn scripts_from_workspace(workspace_data: Option<&Value>) -> Vec<Value> {
                 "id": id,
                 "event": event_name(entry_type),
                 "entry_block_type": entry_type,
-                "block_types": sequence_types(&block, &blocks, &connections),
+                "block_types": sequence_types(block, &blocks, &connections),
                 "data_flow": data_flow,
                 "body": body,
             })

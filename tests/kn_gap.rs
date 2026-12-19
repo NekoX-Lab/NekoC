@@ -246,6 +246,26 @@ fn number_predicates_are_strict_and_boolean_conversion_uses_value_truthiness() {
 }
 
 #[test]
+fn workspace_roots_keep_generated_script_order_in_kn_and_ir() {
+    for (ids, expected) in [
+        (["b101", "b5", "b13"], ["b5", "b13", "b101"]),
+        (["b5", "custom", "b13"], ["b13", "b5", "custom"]),
+        (["b5", "b09", "b13"], ["b09", "b13", "b5"]),
+    ] {
+        let mut workspace = json!({"blocks": {}, "connections": {}});
+        for id in ids {
+            workspace["blocks"][id] = json!({"id":id, "type":"on_running_group_activated"});
+        }
+        let roots = nekoc::bcmkn_compiler::workspace_data_to_neko_blocks(&workspace).unwrap();
+        let ir = nekoc::ir::build_report(&json!({"workspaceData":workspace}));
+        for (i, id) in expected.into_iter().enumerate() {
+            assert_eq!(roots[i]["id"], id);
+            assert_eq!(ir["actors"][0]["scripts"][i]["id"], id);
+        }
+    }
+}
+
+#[test]
 fn workspace_compiler_preserves_unknown_types_without_claiming_vm_support() {
     let roots = nekoc::bcmkn_compiler::workspace_data_to_neko_blocks(&json!({
         "blocks":{"a":{"id":"a","type":"future_unknown_gap_block","fields":{"custom":"kept"}}}
