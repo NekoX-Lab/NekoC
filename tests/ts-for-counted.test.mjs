@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { compileFile } from "../ts/compile-ts.mjs";
@@ -19,10 +19,10 @@ const scriptName = block => {
   try { return JSON.parse(block.fields.variable).name; } catch { return undefined; }
 };
 
-function runVm(source) {
-  const root = path.resolve(process.env.NEKOC_SEMANTIC_ARTIFACT_DIR ?? "target");
-  mkdirSync(root, { recursive: true });
-  const dir = mkdtempSync(path.join(root, "ts-for-counted-"));
+function runVm(source, inspect) {
+  const parent = path.resolve(process.env.NEKOC_SEMANTIC_ARTIFACT_DIR ?? "target");
+  mkdirSync(parent, { recursive: true });
+  const dir = mkdtempSync(path.join(parent, "ts-for-counted-"));
   try {
     const input = path.join(dir, "main.ts");
     const output = path.join(dir, "main.bcmkn");
@@ -30,6 +30,7 @@ function runVm(source) {
     const env = { ...process.env, NEKOC_FRONTEND: path.resolve("ts") };
     const build = spawnSync(bin, ["build", input, "-o", output, "--optimize"], { encoding: "utf8", env });
     assert.equal(build.status, 0, build.stderr);
+    if (inspect) inspect(JSON.parse(readFileSync(output, "utf8")));
     const run = spawnSync(bin, ["run", output, "--ticks", "600"], { encoding: "utf8", env });
     assert.equal(run.status, 0, run.stderr);
     return JSON.parse(run.stdout).variables;
@@ -42,6 +43,68 @@ const vmTest = (name, source, expected) => test(name, { skip: !existsSync(bin) }
   const vars = runVm(source);
   for (const [k, v] of Object.entries(expected)) {
     assert.deepEqual(vars[`kn-var-${k}`], v, k);
+  }
+});
+
+function inspectLoop(source, expected, verify) {
+  const result = runVm(`let total = 0; onStart(() => { warp(() => { ${source} }); });`, project => {
+    const pending = Object.values(project.actors.actorsDict).flatMap(a => a.nekoBlockJsonList);
+    const ranges = [];
+    const positions = [];
+    while (pending.length) {
+      const b = pending.pop();
+      if (b.type === "traverse_number") ranges.push(["from", "to", "by"].map(k => Number(b.inputs[k].fields.NUM)));
+      if (b.type === "list_item") positions.push(b.inputs.list_index);
+      if (b.next) pending.push(b.next);
+      pending.push(...Object.values(b.statements ?? {}), ...Object.values(b.inputs ?? {}));
+    }
+    verify(ranges, positions);
+  });
+  assert.equal(result["kn-var-total"], expected, source);
+}
+
+test("KN 计数器吸收所有使用点共有的下标偏移和步长", { skip: !existsSync(bin) }, () => {
+  inspectLoop(`const a = [1, 2, 3, 4];
+    for (let i = 0; i < 4; i++) total = total * 10 + a[i];`, 1234, (ranges, positions) => {
+    assert.deepEqual(ranges, [[1, 4, 1]]);
+    assert.deepEqual(positions.map(p => p.type), ["traverse_number_value"]);
+  });
+  inspectLoop(`const a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    for (let i = 0; i < 4; i++) total += a[i * 4];`, 28, (ranges, positions) => {
+    assert.deepEqual(ranges, [[1, 13, 4]]);
+    assert.deepEqual(positions.map(p => p.type), ["traverse_number_value"]);
+  });
+  inspectLoop(`for (let i = 2; i < 8; i++) {
+    if (i * 3 + 2 === 14) continue;
+    total += i * 3 + 2;
+  }`, 79, ranges => assert.deepEqual(ranges, [[8, 23, 3]]));
+});
+
+test("KN 行优先和列优先下标把加一移到外层", { skip: !existsSync(bin) }, () => {
+  inspectLoop(`const a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    for (let row = 0; row < 4; row++) for (let col = 0; col < 4; col++) {
+      total += a[row * 4 + col] + a[col * 4 + row];
+    }`, 272, (ranges, positions) => {
+    assert.equal(ranges.length, 2);
+    assert.equal(positions.length, 2);
+    for (const pos of positions) {
+      assert.equal(pos.type, "math_arithmetic");
+      assert.equal(pos.fields.type, "add");
+      assert.ok(Object.values(pos.inputs).some(b => b.type === "script_variables_value"));
+    }
+  });
+});
+
+test("KN 下标优化保留裸计数器、分数、超出安全范围的乘积和不同用途", { skip: !existsSync(bin) }, () => {
+  for (const [expr, expected] of [
+    ["i + (i + 1)", 16],
+    ["i * 1.5", 9],
+    ["i * 2000000000", 12000000000],
+    ["(i + 1) + (i + 2)", 24],
+    ["i * 0", 0],
+  ]) {
+    inspectLoop(`for (let i = 0; i < 4; i++) total += ${expr};`, expected,
+      ranges => assert.deepEqual(ranges, [[0, 3, 1]], expr));
   }
 });
 
