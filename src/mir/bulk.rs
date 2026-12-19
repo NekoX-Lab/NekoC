@@ -520,6 +520,7 @@ pub fn batch_list_writes(report: &mut Value) -> (usize, usize, usize) {
     let mut owners = None;
     let mut plans = Vec::new();
     let mut buffers = Vec::new();
+    let mut buffer_count = 0;
     let mut fixed = Vec::new();
     let mut slot_count = 0;
     let mut budget = TEXT_BUDGET;
@@ -551,7 +552,7 @@ pub fn batch_list_writes(report: &mut Value) -> (usize, usize, usize) {
                     } else {
                         plan(g, id, budget)
                     };
-                    let buffer = if fills.is_none() && buffers.len() < 32 {
+                    let buffer = if fills.is_none() && buffer_count < 32 {
                         buffer::plan(g, id)
                     } else {
                         None
@@ -587,10 +588,12 @@ pub fn batch_list_writes(report: &mut Value) -> (usize, usize, usize) {
                     {
                         budget -= fills.iter().map(|f| f.text.len()).sum::<usize>();
                         plans.push((idx, id.to_owned(), fills));
-                    } else if let Some(buf) = buffer
-                        && allowed(&Target::List(buf.name.clone()))
+                    } else if let Some(group) = buffer
+                        && buffer_count + group.len() <= 32
+                        && group.iter().all(|b| allowed(&Target::List(b.name.clone())))
                     {
-                        buffers.push((idx, id.to_owned(), buf));
+                        buffer_count += group.len();
+                        buffers.push((idx, id.to_owned(), group));
                     }
                 }
             }
@@ -611,10 +614,10 @@ pub fn batch_list_writes(report: &mut Value) -> (usize, usize, usize) {
             .map(|n| format!("__nekoc_ts_buffer_{n}"))
             .filter(|n| names.insert(n.clone()));
         let mut temps = Vec::new();
-        for (idx, id, buf) in &buffers {
-            let var = fresh.next().unwrap();
-            buffer::install(&mut workspaces[*idx].graph, id, buf, &var);
-            temps.push(var);
+        for (idx, id, group) in &buffers {
+            let vars: Vec<_> = fresh.by_ref().take(group.len()).collect();
+            buffer::install(&mut workspaces[*idx].graph, id, group, &vars);
+            temps.extend(vars);
         }
         let mut fresh = (0..)
             .map(|n| format!("__nekoc_ts_slot_{n}"))
@@ -644,5 +647,5 @@ pub fn batch_list_writes(report: &mut Value) -> (usize, usize, usize) {
     if !plans.is_empty() || !buffers.is_empty() || !fixed.is_empty() {
         write_back(report, &mut workspaces.iter_mut());
     }
-    (plans.len(), buffers.len(), slot_count)
+    (plans.len(), buffer_count, slot_count)
 }

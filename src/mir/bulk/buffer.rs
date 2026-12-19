@@ -5,6 +5,8 @@ use crate::mir::{Slot, effects::is_pure_expr_kind};
 use serde_json::json;
 use std::collections::HashSet;
 
+const MAX_TARGETS: usize = 4;
+
 pub(super) struct Buffer {
     pub(super) name: String,
     accesses: Vec<String>,
@@ -41,28 +43,61 @@ fn scalar(g: &Graph, id: &str, assigned: &HashSet<&str>) -> bool {
     }
 }
 
+// Both branches use the same destination numbers, even when they discover
+// the lists in different orders. A missing ELSE keeps the incoming facts.
+#[derive(Clone, Default)]
+struct Facts<'a> {
+    assigned: HashSet<&'a str>,
+    written: [bool; MAX_TARGETS],
+    growth: [u32; MAX_TARGETS],
+}
+
+impl Facts<'_> {
+    fn join(&mut self, other: Self) {
+        self.assigned.retain(|var| other.assigned.contains(var));
+        for i in 0..MAX_TARGETS {
+            self.written[i] &= other.written[i];
+            self.growth[i] = self.growth[i].max(other.growth[i]);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Scan<'a> {
-    target: Option<&'a str>,
+    targets: Vec<Buffer>,
     seen: HashSet<&'a str>,
     inputs: Vec<&'a str>,
 }
 
 impl<'a> Scan<'a> {
-    // Scan both arms even when one has no write: an observer or a wait in
-    // the other arm also disqualifies the loop. Return whether every path
-    // mutates the list, so a never-taken append cannot cause a new copy.
+    fn target(&mut self, name: &str) -> Option<usize> {
+        if let Some(i) = self.targets.iter().position(|b| b.name == name) {
+            return Some(i);
+        }
+        let i = self.targets.len();
+        if i == MAX_TARGETS {
+            return None;
+        }
+        self.targets.push(Buffer {
+            name: name.to_owned(),
+            accesses: Vec::new(),
+            cleared: false,
+        });
+        Some(i)
+    }
+
+    // Visit both arms even when one has no writes. A wait, unknown write
+    // receiver or non-scalar value in either arm rules out the whole loop.
     fn chain(
         &mut self,
         g: &'a Graph,
         mut cursor: Option<&'a str>,
-        assigned: &mut HashSet<&'a str>,
+        facts: &mut Facts<'a>,
         depth: usize,
-    ) -> Option<bool> {
+    ) -> Option<()> {
         if depth > 8 {
             return None;
         }
-        let mut writes = false;
         while let Some(stmt) = cursor {
             if !self.seen.insert(stmt) {
                 return None;
@@ -74,6 +109,7 @@ impl<'a> Scan<'a> {
                     if name.is_empty() {
                         return None;
                     }
+                    let assigned = &mut facts.assigned;
                     if scalar(g, g.input(stmt, "value")?, assigned)
                         && (kind == "variables_set" || assigned.contains(name))
                     {
@@ -84,22 +120,20 @@ impl<'a> Scan<'a> {
                 }
                 "list_append" | "replace_list_item" => {
                     let name = static_list_name(g, g.input(stmt, "list")?)?;
-                    if self.target.is_some_and(|prev| prev != name)
-                        || !scalar(g, g.input(stmt, "list_item_value")?, assigned)
-                    {
+                    if !scalar(g, g.input(stmt, "list_item_value")?, &facts.assigned) {
                         return None;
                     }
-                    self.target = Some(name);
-                    writes = true;
+                    let i = self.target(name)?;
+                    facts.written[i] = true;
+                    // A past-end KN replace can append one element too.
+                    facts.growth[i] = facts.growth[i].checked_add(1)?;
                 }
                 "controls_if" => {
                     g.input(stmt, "IF0")?;
-                    let mut other = assigned.clone();
-                    let yes = self.chain(g, g.statement(stmt, "DO0"), assigned, depth + 1)?;
-                    let no = self.chain(g, g.statement(stmt, "ELSE"), &mut other, depth + 1)?;
-                    // A missing ELSE leaves the incoming facts unchanged.
-                    assigned.retain(|var| other.contains(var));
-                    writes |= yes && no;
+                    let mut other = facts.clone();
+                    self.chain(g, g.statement(stmt, "DO0"), facts, depth + 1)?;
+                    self.chain(g, g.statement(stmt, "ELSE"), &mut other, depth + 1)?;
+                    facts.join(other);
                 }
                 _ => return None,
             }
@@ -116,43 +150,66 @@ impl<'a> Scan<'a> {
             }
             cursor = g.next(stmt);
         }
-        Some(writes)
+        Some(())
     }
 }
 
-/// Only counted loops with one named destination and no calls, yields or
-/// early exits. Redirect reads in conditions as well as in the loop body.
-pub(super) fn plan(g: &Graph, id: &str) -> Option<Buffer> {
+/// Discover every destination before collecting its reads. A condition or
+/// an earlier statement can read a list first written later in the loop.
+pub(super) fn plan(g: &Graph, id: &str) -> Option<Vec<Buffer>> {
     let (count, _) = count_and_index(g, id)?;
     if !(16..=MAX_ITEMS).contains(&count) {
         return None;
     }
     let mut scan = Scan::default();
-    if !scan.chain(g, g.statement(id, "DO"), &mut HashSet::new(), 0)? {
+    let mut facts = Facts::default();
+    scan.chain(g, g.statement(id, "DO"), &mut facts, 0)?;
+    if scan.targets.is_empty()
+        || (0..scan.targets.len()).any(|i| !facts.written[i] || facts.growth[i] > MAX_ITEMS / count)
+    {
         return None;
     }
-    let name = scan.target?;
-    let mut accesses = Vec::new();
     while let Some(node) = scan.inputs.pop() {
         if !scan.seen.insert(node) || !is_pure_expr_kind(g.kind(node)) {
             return None;
         }
-        if static_list_name(g, node) == Some(name) {
-            accesses.push(node.to_owned());
+        if let Some(name) = static_list_name(g, node)
+            && let Some(target) = scan.targets.iter_mut().find(|b| b.name == name)
+        {
+            target.accesses.push(node.to_owned());
         }
-        scan.inputs
-            .extend(g.edges(node).iter().map(|e| e.child.as_str()));
+        for edge in g.edges(node) {
+            if !matches!(edge.slot(), Slot::Input(_)) {
+                return None;
+            }
+            scan.inputs.push(&edge.child);
+        }
     }
-    let (prev, _) = g.incoming(id)?;
-    let cleared = g.next(&prev) == Some(id)
-        && g.kind(&prev) == "delete_list_item"
-        && g.field(&prev, "item") == "all"
-        && g.input(&prev, "list").and_then(|n| static_list_name(g, n)) == Some(name);
-    (!accesses.is_empty()).then(|| Buffer {
-        name: name.to_owned(),
-        accesses,
-        cleared,
-    })
+    // Only walk back over consecutive, unconditional clears of named lists.
+    // Any intervening user code requires the normal runtime length check.
+    let mut next = id.to_owned();
+    for _ in 0..scan.targets.len() {
+        let (prev, _) = g.incoming(&next)?;
+        if g.next(&prev) != Some(&next)
+            || g.kind(&prev) != "delete_list_item"
+            || g.field(&prev, "item") != "all"
+            || g.edges(&prev).len() != 2
+        {
+            break;
+        }
+        let source = g.input(&prev, "list")?;
+        let Some(name) = static_list_name(g, source) else {
+            break;
+        };
+        if let Some(target) = scan.targets.iter_mut().find(|b| b.name == name) {
+            target.cleared = true;
+        }
+        next = prev;
+    }
+    scan.targets
+        .iter()
+        .all(|b| !b.accesses.is_empty())
+        .then_some(scan.targets)
 }
 
 fn assign(g: &mut Graph, var: &str, value: &str) -> String {
@@ -168,7 +225,16 @@ fn when(g: &mut Graph, condition: &str, body: &str) -> String {
     guard
 }
 
-pub(super) fn install(g: &mut Graph, id: &str, plan: &Buffer, var: &str) {
+pub(super) fn install(g: &mut Graph, id: &str, group: &[Buffer], vars: &[String]) {
+    // Keep the one original loop and its evaluation order. All receivers are
+    // disjoint, so each buffer can be published and released independently.
+    let mut tail = id.to_owned();
+    for (plan, var) in group.iter().zip(vars) {
+        tail = install_one(g, id, &tail, plan, var);
+    }
+}
+
+fn install_one(g: &mut Graph, id: &str, tail: &str, plan: &Buffer, var: &str) -> String {
     let source = &plan.accesses[0];
     let fresh = block(
         g,
@@ -205,7 +271,7 @@ pub(super) fn install(g: &mut Graph, id: &str, plan: &Buffer, var: &str) {
         let is_empty = empty(g, source);
         when(g, &is_empty, &copy)
     };
-    g.insert_after(id, &finish);
+    g.insert_after(tail, &finish);
     let zero = block(
         g,
         json!({"type":"math_number","fields":{"NUM":"0"},"is_output":true}),
@@ -216,4 +282,5 @@ pub(super) fn install(g: &mut Graph, id: &str, plan: &Buffer, var: &str) {
         g.replace_with_literal(node, "variables_get", json!({"variable":var}));
         g.blocks.get_mut(node).unwrap().remove("is_shadow");
     }
+    release
 }
