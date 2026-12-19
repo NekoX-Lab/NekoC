@@ -62,6 +62,16 @@ export const CASES = {
   },
   inlineTemp: { body: loop("const x = i; if (x < 0) { total += 0; } else { total += x * 2; }"), total: sum },
   listPush: { body: `const a: number[] = []; ${loop("a.push(i * 2);")} total = a.length;`, total: N },
+  bitMask: { globals: ["seed = -34567"], body: `warp(() => {
+    let s = 0;
+    for (let j = 0; j < 410; j++) s += 0xff00 & (seed + j * 511);
+    total = s;
+  });`, total: 13474304 },
+  bitToggle: { globals: ["seed = 76345"], body: `warp(() => {
+    let s = 0;
+    for (let j = 0; j < 410; j++) { seed = (seed + 301) ^ 0xabc000; s += seed; }
+    total = s;
+  });`, total: 2310756541 },
   textUpper: { globals: ['content = "...abcdeXYZ_1234!?"'], body: `warp(() => {
     let s = 0;
     for (let i = 0; i < 180; i++) if (content.toUpperCase() === "...ABCDEXYZ_1234!?") s++;

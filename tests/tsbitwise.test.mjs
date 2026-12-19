@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import path from "node:path";
+import vm from "node:vm";
+import ts from "typescript";
+import { bitwisePlan } from "../ts/bitwise.mjs";
 import { compileFile, checkFile } from "../ts/compile-ts.mjs";
 import { readManifest } from "../tools/compat/kn-share-player-check.mjs";
-import { prepare } from "./tsbitwise-cases.mjs";
+import { constantProbes, prepare, values } from "./tsbitwise-cases.mjs";
 
 const compile = source => compileFile("bitwise.ts", { readFile: () => source });
 const blocks = report => [report.workspaceData, ...report.procedures.map(p => p.workspaceData)].flatMap(w => Object.values(w.blocks));
@@ -37,6 +40,55 @@ test("tsbitwise constant folding creates no helpers; common patterns avoid bit l
     const r = compile(`let x = -1.9; console.log(${expression});`);
     assert.ok(!blocks(r).some(b => /^(?:controls_whileUntil|repeat_|while)/.test(b.type)), expression);
     assert.ok(!r.procedures.some(p => /__nekocBit_(and|or|xor)/.test(p.name)), expression);
+  }
+});
+
+test("tsbitwise constant masks on either side and compound writes need no bit loop", () => {
+  const r = compile(`let a = -1.9; ${constantProbes}`);
+  assert.ok(!blocks(r).some(b => /^(?:controls_whileUntil|repeat_|while)/.test(b.type)));
+  assert.ok(!r.procedures.some(p => /^__nekocBit_(and|or|xor)$/.test(p.name)));
+  const repeated = compile(`let a = 42;
+    a ^= 0xaaaaaaaa; a = -1431655766 ^ a; a = a ^ 0xaaaaaaaa;
+    a |= 0; a &= 255; a &= 0; a |= -1;`);
+  const calls = blocks(repeated).filter(b => b.type === "procedures_2_callreturn");
+  assert.equal(calls.length, 7);
+  assert.equal(new Set(calls.map(b => b.fields.NAME)).size, 5);
+  const dynamic = compile("let a = 1, b = 2; console.log(a & b, a | b, a ^ b);");
+  for (const name of ["and", "or", "xor"]) {
+    assert.ok(dynamic.procedures.some(p => p.name === `__nekocBit_${name}`));
+  }
+});
+
+test("tsbitwise mask arithmetic matches JS for every bit span and its complement", () => {
+  const masks = new Set([0xaaaaaaaa, 0x55555555, 0x80000001, 0x00ff00ff, -257.9, 4294967297.9, NaN, Infinity, -Infinity]);
+  const inputs = [...values.map(Number), -0.5, -4294967296, -Number.MIN_VALUE, -Number.MAX_VALUE];
+  for (let lo = 0; lo < 32; lo++) {
+    inputs.push(2 ** lo, 2 ** lo - 1);
+    for (let hi = lo + 1; hi <= 32; hi++) {
+      const mask = 2 ** hi - 2 ** lo;
+      masks.add(mask);
+      masks.add(~mask);
+    }
+  }
+  const x = ts.factory.createCallExpression(ts.factory.createIdentifier("next"), undefined, []);
+  const m = ts.factory.createIdentifier("mask");
+  const printer = ts.createPrinter();
+  for (const [op, expected] of [
+    [ts.SyntaxKind.AmpersandToken, (a, b) => a & b],
+    [ts.SyntaxKind.BarToken, (a, b) => a | b],
+    [ts.SyntaxKind.CaretToken, (a, b) => a ^ b],
+  ]) {
+    for (const mask of masks) {
+      const plan = bitwisePlan(op, x, m, node => node === m ? mask : null);
+      const call = printer.printNode(ts.EmitHint.Expression, plan.expression, undefined);
+      const run = vm.compileFunction(`${plan.sources.join("\n")}\nreturn ${call};`, ["next"]);
+      for (const value of inputs) {
+        const label = `${value} ${ts.tokenToString(op)} ${mask}`;
+        let calls = 0;
+        assert.equal(run(() => { calls++; return value; }), expected(value, mask), label);
+        assert.equal(calls, 1, label);
+      }
+    }
   }
 });
 
