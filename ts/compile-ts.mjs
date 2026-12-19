@@ -6841,10 +6841,11 @@ class WorkspaceCompiler {
     const first = assign(obj, left.expression);
     const id = this.addBlock({ type: "replace_list_item", parent_id: parentId, fields: { item: "any" } });
     this.connectInput(id, this.compileExpression(ts.factory.createIdentifier(this.objectHeap), id), "list", "value");
-    this.connectInput(id, this.compilePlusOne(this.objectIndex(obj, key), id), "list_index", "value");
+    const index = this.objectIndex(obj, key);
+    this.connectInput(id, this.compilePlusOne(index, id), "list_index", "value");
     const operators = { add: ts.SyntaxKind.PlusToken, minus: ts.SyntaxKind.MinusToken, multiply: ts.SyntaxKind.AsteriskToken,
       divide: ts.SyntaxKind.SlashToken, mod: ts.SyntaxKind.PercentToken, power: ts.SyntaxKind.AsteriskAsteriskToken };
-    const read = ts.factory.createElementAccessExpression(ts.factory.createIdentifier(this.objectHeap), this.objectIndex(obj, key));
+    const read = ts.factory.createElementAccessExpression(ts.factory.createIdentifier(this.objectHeap), index);
     const value = spec.kind === "assign" ? expression.right : ts.factory.createBinaryExpression(read, spec.bitwise ?? operators[spec.operator], expression.right);
     let valueId;
     if (numericUpdate) {
@@ -6868,10 +6869,13 @@ class WorkspaceCompiler {
   objectIndex(target, key) {
     const slot = this.objectSlots.get(key);
     if (slot === undefined) this.unsupported(target, `Unknown object property ${JSON.stringify(key)}; declare it in an object literal first`);
-    // list_item consumes a 1-based position; the source element access adds one.
-    return ts.factory.createBinaryExpression(
+    // Keep the ordinary JS index for type analysis. Remember the physical
+    // position only on our synthetic node, never on a user's arithmetic.
+    const index = ts.factory.createBinaryExpression(
       ts.factory.createBinaryExpression(target, ts.SyntaxKind.MinusToken, ts.factory.createNumericLiteral(1)),
       ts.SyntaxKind.PlusToken, ts.factory.createNumericLiteral(slot));
+    if (this.target.name === "kitten-n") (this.heapPositions ??= new WeakMap()).set(index, { target, slot });
+    return index;
   }
 
   checkObjectProperty(expression) {
@@ -6972,13 +6976,19 @@ class WorkspaceCompiler {
 
   // JS index (0-based) -> block position (1-based).
   compilePlusOne(node, parentId) {
+    // Object handles already point to their first 1-based heap position.
+    // Emit a raw numeric addition here, bypassing JS string concatenation.
+    const position = this.heapPositions?.get(node);
+    if (position?.slot === 0) return this.compileExpression(position.target, parentId);
+    const offset = position?.slot ?? 1;
+    if (position) node = position.target;
     const value = constantNumber(node);
     if (value !== null) {
-      return this.addBlock({ type: "math_number", parent_id: parentId, fields: { NUM: String(value + 1) }, is_output: true });
+      return this.addBlock({ type: "math_number", parent_id: parentId, fields: { NUM: String(value + offset) }, is_output: true });
     }
     const id = this.addBlock({ type: "math_arithmetic", parent_id: parentId, fields: { type: "add" }, is_output: true });
     this.connectInput(id, this.compileExpression(node, id), "A", "value");
-    this.connectInput(id, this.addBlock({ type: "math_number", parent_id: id, fields: { NUM: "1" }, is_output: true }), "B", "value");
+    this.connectInput(id, this.addBlock({ type: "math_number", parent_id: id, fields: { NUM: String(offset) }, is_output: true }), "B", "value");
     return id;
   }
 
