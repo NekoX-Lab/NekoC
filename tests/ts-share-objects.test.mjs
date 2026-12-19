@@ -125,6 +125,30 @@ test("KN object allocation freezes dynamic values in source order and appends in
   assertJsLogs(source);
 });
 
+test("object updates reuse stable procedure arguments and keep each write atomic", () => {
+  const source = `type Point = { x: number, y: number };
+    const a = { x: 3, y: 4 }; const b = { x: 11, y: 13 };
+    let current = a;
+    function next(): number { current = b; return 10; }
+    function change(p: Point) { p.x += next(); p.y++; p.x -= 2; }
+    onStart(() => {
+      change(current);
+      console.log(a.x, a.y, b.x, b.y, current === b);
+    });`;
+  const proc = compileSource(source).procedures.find(p => p.name === "change");
+  const { blocks, connections } = proc.workspaceData;
+  const body = Object.values(blocks);
+  assert.equal(body.filter(b => b.type === "procedures_2_parameter").length, 6);
+  assert.ok(!body.some(b => b.fields?.variable?.includes("__objectTarget")));
+  const writes = body.filter(b => b.type === "replace_list_item");
+  assert.equal(writes.length, 3);
+  for (const write of writes) {
+    assert.equal(blocks[write.parent_id].type, "warp");
+    assert.equal(connections[write.parent_id][write.id].input_name, "DO");
+  }
+  assertJsLogs(source);
+});
+
 test("KN allocator and user reporter IDs stay distinct even with matching parameter names", () => {
   const report = compileSource(`const n = 6; const mixed = { x: 1, y: n };
     class C { x = 2; }
@@ -173,6 +197,16 @@ test("KN construction preserves special scalars, list values and nested aliases"
   assert.ok(values.some(b => b.type === "math_number" && b.fields.NUM === "-0"));
   assert.ok(values.some(b => b.type === "text" && b.fields.TEXT === "001"));
   assertJsLogs(source);
+});
+
+test("updates through two procedure parameters preserve aliasing and evaluation order", () => {
+  assertJsLogs(`type Cell = { x: number };
+    const a = { x: 10 }; const b = { x: 5 };
+    function move(p: Cell, q: Cell) { p.x += 1; q.x += p.x; p.x++; }
+    onStart(() => {
+      move(a, a); console.log(a.x, b.x);
+      move(a, b); console.log(a.x, b.x);
+    });`);
 });
 
 function assertRejected(source, message) {

@@ -6883,12 +6883,15 @@ class WorkspaceCompiler {
     };
     checkYield(left.expression);
     checkYield(expression.right);
-    // Cache the reference before the RHS (including any function calls).
-    const n = this.nextId;
-    const obj = ts.factory.createIdentifier(`__objectTarget${n}`);
+    // The procedure already captured the handle at call entry. An inline
+    // argument, on the other hand, can still be an unevaluated expression.
+    const receiver = stripParens(left.expression);
+    const parameter = this.target.name === "kitten-n" && ts.isIdentifier(receiver)
+      && this.functionParams?.has(receiver.text) && !this.lookupExpressionBinding(receiver.text);
+    const obj = parameter ? receiver : ts.factory.createIdentifier(`__objectTarget${this.nextId}`);
     const key = this.objectKey(left);
     const assign = (target, value) => this.compileAssignmentExpression(ts.factory.createBinaryExpression(target, ts.SyntaxKind.EqualsToken, value), parentId);
-    const first = assign(obj, left.expression);
+    const first = parameter ? null : assign(obj, left.expression);
     const id = this.addBlock({ type: "replace_list_item", parent_id: parentId, fields: { item: "any" } });
     this.connectInput(id, this.compileExpression(ts.factory.createIdentifier(this.objectHeap), id), "list", "value");
     const index = this.objectIndex(obj, key);
@@ -6910,9 +6913,10 @@ class WorkspaceCompiler {
       valueId = stringAdd ? this.compileTextJoin([{ expression: read }, { expression: expression.right }], id) : this.compileExpression(value, id);
     }
     this.connectInput(id, valueId, "list_item_value", "value");
-    this.connectNext(first, id);
+    if (first) this.connectNext(first, id);
     const atomic = this.addBlock({ type: "warp", parent_id: parentId });
-    this.connectInput(atomic, first, "DO", "statement");
+    if (parameter) this.blocks[id].parent_id = atomic;
+    this.connectInput(atomic, first ?? id, "DO", "statement");
     return atomic;
   }
 
