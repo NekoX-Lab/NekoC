@@ -94,6 +94,14 @@ export const CASES = {
   // 计数 for 循环（变量边界 limit）：旧编法（并发事件迫使全局 limit 回退到 repeat_forever_until，循环体内无额外语句）与新编法（traverse_number）对照。
   forCountedOld: { globals: [`limit = ${N}`], functions: 'onMessage("__for_unused", () => {});', body: forCountedBody, total: forCountedSum },
   forCountedNew: { globals: [`limit = ${N}`], body: forCountedBody, total: forCountedSum },
+  listInitPair: { body: `warp(() => {
+    for (let i = 0; i < 4096; i++) {
+      appendList("left", 0);
+      appendList("right", i % 7);
+    }
+    total = (listLength("left") as number) + (listLength("right") as number)
+      + (listItem("right", "any", 4096) as number);
+  });`, total: 8192 },
   // 递归函数去掉帧过程：旧编法（未触发的回调递归迫使保留外壳 + 帧列表）与新编法（单过程 + 脚本变量）对照。
   recOld: {
     functions: "function fib(n: number): number { const m = n - 1; if (n < 0) { repeatTimes(1, () => { fib(0); }); } if (n < 2) { return n; } return fib(m) + fib(n - 2); }",
