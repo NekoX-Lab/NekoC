@@ -41,66 +41,107 @@ fn scalar(g: &Graph, id: &str, assigned: &HashSet<&str>) -> bool {
     }
 }
 
-/// Only flat, counted loops with one named destination and no calls, yields
-/// or early exits. Reads of the same list must follow writes into the buffer.
+#[derive(Default)]
+struct Scan<'a> {
+    target: Option<&'a str>,
+    seen: HashSet<&'a str>,
+    inputs: Vec<&'a str>,
+}
+
+impl<'a> Scan<'a> {
+    // Scan both arms even when one has no write: an observer or a wait in
+    // the other arm also disqualifies the loop. Return whether every path
+    // mutates the list, so a never-taken append cannot cause a new copy.
+    fn chain(
+        &mut self,
+        g: &'a Graph,
+        mut cursor: Option<&'a str>,
+        assigned: &mut HashSet<&'a str>,
+        depth: usize,
+    ) -> Option<bool> {
+        if depth > 8 {
+            return None;
+        }
+        let mut writes = false;
+        while let Some(stmt) = cursor {
+            if !self.seen.insert(stmt) {
+                return None;
+            }
+            let kind = g.kind(stmt);
+            match kind {
+                "variables_set" | "change_variables" => {
+                    let name = g.field(stmt, "variable");
+                    if name.is_empty() {
+                        return None;
+                    }
+                    if scalar(g, g.input(stmt, "value")?, assigned)
+                        && (kind == "variables_set" || assigned.contains(name))
+                    {
+                        assigned.insert(name);
+                    } else {
+                        assigned.remove(name);
+                    }
+                }
+                "list_append" | "replace_list_item" => {
+                    let name = static_list_name(g, g.input(stmt, "list")?)?;
+                    if self.target.is_some_and(|prev| prev != name)
+                        || !scalar(g, g.input(stmt, "list_item_value")?, assigned)
+                    {
+                        return None;
+                    }
+                    self.target = Some(name);
+                    writes = true;
+                }
+                "controls_if" => {
+                    g.input(stmt, "IF0")?;
+                    let mut other = assigned.clone();
+                    let yes = self.chain(g, g.statement(stmt, "DO0"), assigned, depth + 1)?;
+                    let no = self.chain(g, g.statement(stmt, "ELSE"), &mut other, depth + 1)?;
+                    // A missing ELSE leaves the incoming facts unchanged.
+                    assigned.retain(|var| other.contains(var));
+                    writes |= yes && no;
+                }
+                _ => return None,
+            }
+            for edge in g.edges(stmt) {
+                match edge.slot() {
+                    Slot::Input(slot) if kind != "controls_if" || slot == "IF0" => {
+                        self.inputs.push(edge.child.as_str());
+                    }
+                    Slot::Statement(slot)
+                        if kind == "controls_if" && matches!(slot.as_str(), "DO0" | "ELSE") => {}
+                    Slot::Next => {}
+                    _ => return None,
+                }
+            }
+            cursor = g.next(stmt);
+        }
+        Some(writes)
+    }
+}
+
+/// Only counted loops with one named destination and no calls, yields or
+/// early exits. Redirect reads in conditions as well as in the loop body.
 pub(super) fn plan(g: &Graph, id: &str) -> Option<Buffer> {
     let (count, _) = count_and_index(g, id)?;
     if !(16..=MAX_ITEMS).contains(&count) {
         return None;
     }
-    let mut target = None;
-    let mut assigned = HashSet::new();
-    let mut seen = HashSet::new();
-    let mut inputs = Vec::new();
-    let mut cursor = g.statement(id, "DO");
-    while let Some(stmt) = cursor {
-        if !seen.insert(stmt) {
-            return None;
-        }
-        match g.kind(stmt) {
-            "variables_set" | "change_variables" => {
-                let name = g.field(stmt, "variable");
-                if name.is_empty() {
-                    return None;
-                }
-                if scalar(g, g.input(stmt, "value")?, &assigned)
-                    && (g.kind(stmt) == "variables_set" || assigned.contains(name))
-                {
-                    assigned.insert(name);
-                } else {
-                    assigned.remove(name);
-                }
-            }
-            "list_append" | "replace_list_item" => {
-                let name = static_list_name(g, g.input(stmt, "list")?)?;
-                if target.is_some_and(|prev| prev != name)
-                    || !scalar(g, g.input(stmt, "list_item_value")?, &assigned)
-                {
-                    return None;
-                }
-                target = Some(name);
-            }
-            _ => return None,
-        }
-        for edge in g.edges(stmt) {
-            match edge.slot() {
-                Slot::Input(_) => inputs.push(edge.child.as_str()),
-                Slot::Next => {}
-                _ => return None,
-            }
-        }
-        cursor = g.next(stmt);
+    let mut scan = Scan::default();
+    if !scan.chain(g, g.statement(id, "DO"), &mut HashSet::new(), 0)? {
+        return None;
     }
-    let name = target?;
+    let name = scan.target?;
     let mut accesses = Vec::new();
-    while let Some(node) = inputs.pop() {
-        if !seen.insert(node) || !is_pure_expr_kind(g.kind(node)) {
+    while let Some(node) = scan.inputs.pop() {
+        if !scan.seen.insert(node) || !is_pure_expr_kind(g.kind(node)) {
             return None;
         }
         if static_list_name(g, node) == Some(name) {
             accesses.push(node.to_owned());
         }
-        inputs.extend(g.edges(node).iter().map(|e| e.child.as_str()));
+        scan.inputs
+            .extend(g.edges(node).iter().map(|e| e.child.as_str()));
     }
     let (prev, _) = g.incoming(id)?;
     let cleared = g.next(&prev) == Some(id)

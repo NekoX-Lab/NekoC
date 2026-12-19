@@ -5,6 +5,13 @@ use crate::mir::{Slot, effects::is_pure_expr_kind};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Position {
+    Index(u32),
+    Last,
+    Length,
+}
+
 #[derive(Default)]
 struct Accesses {
     reads: Vec<String>,
@@ -18,7 +25,7 @@ pub(super) struct Plan {
     // Only remove this capture when all its uses are rewritten below.
     captures: BTreeMap<String, String>,
     receivers: HashSet<String>,
-    slots: BTreeMap<u32, Accesses>,
+    slots: BTreeMap<Position, Accesses>,
 }
 
 impl Plan {
@@ -53,12 +60,20 @@ impl Plan {
         let list = g.input(node, "list")?;
         self.bind(g, list)?;
         self.receivers.insert(list.to_owned());
-        let slot = number(g, g.input(node, "list_index")?)?;
-        if slot == 0 || g.field(node, "item") != "any" {
-            return None;
-        }
+        let slot = match (g.kind(node), g.field(node, "item")) {
+            ("list_length", _) if g.edges(node).len() == 1 => Position::Length,
+            ("list_item", "last") if g.edges(node).len() == 1 => Position::Last,
+            (_, "any") => {
+                let index = number(g, g.input(node, "list_index")?)?;
+                if index == 0 {
+                    return None;
+                }
+                Position::Index(index)
+            }
+            _ => return None,
+        };
         let uses = self.slots.entry(slot).or_default();
-        if g.kind(node) == "list_item" {
+        if g.kind(node) != "replace_list_item" {
             uses.reads.push(node.to_owned());
         } else {
             if !scalar_item(g, g.input(node, "list_item_value")?) {
@@ -134,11 +149,13 @@ impl Plan {
         let Some(value) = g.input(&init, "value") else {
             return false;
         };
+        let size = g.edges(value).len();
         if g.kind(value) != "temporary_list"
-            || self
-                .slots
-                .keys()
-                .any(|&slot| slot as usize > g.edges(value).len())
+            || self.slots.keys().any(|slot| match slot {
+                Position::Index(index) => *index as usize > size,
+                Position::Last => size == 0,
+                Position::Length => false,
+            })
             || !literal_items(g, value)
         {
             return false;
@@ -260,7 +277,7 @@ pub(super) fn plan(g: &Graph, lp: &str) -> Option<Plan> {
                 return None;
             }
             match g.kind(node) {
-                "list_item" => plan.access(g, node)?,
+                "list_item" | "list_length" => plan.access(g, node)?,
                 "list_index_of" | "list_is_exist" => return None,
                 _ => {}
             }
@@ -268,7 +285,13 @@ pub(super) fn plan(g: &Graph, lp: &str) -> Option<Plan> {
         }
         next = g.next(stmt);
     }
-    (plan.len() <= 8 && plan.slots.values().any(|a| !a.writes.is_empty())).then_some(plan)
+    // The last item may alias a numbered position. Never cache it separately
+    // if this loop writes to the array. A replace cannot change its length.
+    if plan.slots.contains_key(&Position::Last) && plan.slots.values().any(|a| !a.writes.is_empty())
+    {
+        return None;
+    }
+    (1..=8).contains(&plan.len()).then_some(plan)
 }
 
 fn local(g: &mut Graph, name: &str) -> String {
@@ -287,18 +310,24 @@ fn store(g: &mut Graph, name: &str, value: &str) -> String {
     set
 }
 
-fn element(g: &mut Graph, array: &str, slot: u32, kind: &str) -> String {
-    let parent = block(
-        g,
-        json!({"type":kind,"fields":{"item":"any"},"is_output":kind == "list_item"}),
-    );
+fn element(g: &mut Graph, array: &str, slot: Position, kind: &str) -> String {
+    let spec = match slot {
+        Position::Length => json!({"type":"list_length","is_output":true}),
+        Position::Last => json!({"type":"list_item","fields":{"item":"last"},"is_output":true}),
+        Position::Index(_) => {
+            json!({"type":kind,"fields":{"item":"any"},"is_output":kind == "list_item"})
+        }
+    };
+    let parent = block(g, spec);
     let list = local(g, array);
-    let pos = block(
-        g,
-        json!({"type":"math_number","is_output":true,"fields":{"NUM":slot.to_string()}}),
-    );
     g.connect_input(&parent, &list, "list");
-    g.connect_input(&parent, &pos, "list_index");
+    if let Position::Index(index) = slot {
+        let pos = block(
+            g,
+            json!({"type":"math_number","is_output":true,"fields":{"NUM":index.to_string()}}),
+        );
+        g.connect_input(&parent, &pos, "list_index");
+    }
     parent
 }
 

@@ -90,8 +90,30 @@ export const CASES = {
   });`, total: 127 * 63 + N * (N - 1) / 2 },
   arrayCompound: { globals: ["xs = [1, 2, 3, 4]"], body: `${loop("xs[1] -= i; xs[3] -= i % 11;")} total = xs[1] + xs[3];`,
     total: 6 - N * (N - 1) / 2 - Math.floor(N / 11) * 55 - (N % 11) * (N % 11 - 1) / 2 },
+  arrayStep: { globals: ["a: number[] = []"], body: `warp(() => {
+    for (let i = 0; i < 1024; i++) a.push(i % 7);
+    let s = 0;
+    for (let r = 0; r < 80; r++) for (let k = 0; k < 256; k++) s += a[k * 4];
+    total = s;
+  });`, total: 61280 },
+  matrix32: { globals: ["a: number[] = []", "b: number[] = []", "c: number[] = []"], body: `warp(() => {
+    for (let i = 0; i < 1024; i++) { a.push(i % 7); b.push(i % 3); }
+    let s = 0;
+    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+      let dot = 0;
+      for (let k = 0; k < 32; k++) dot += a[y * 32 + k] * b[k * 32 + x];
+      c[y * 32 + x] = dot;
+      s += dot;
+    }
+    total = s;
+  });`, total: 98059 },
   listLength: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a.length < 0) { total = 1; }")} total = a.length;`, total: 4 },
   listInsert: { body: `const a: number[] = []; ${loop("a.unshift(i);")} total = a.length;`, total: N },
+  arrayReads: { globals: ["xs = [1, 2, 3, 4]"], body: `warp(() => {
+    let sum = 0;
+    for (let i = 0; i < 10000; i++) sum += xs[1] + xs[xs.length - 1] + xs.length;
+    total = sum;
+  });`, total: 100000 },
   arraySearch: { globals: ["xs: number[] = []"], body: `warp(() => {
     for (let i = 0; i < 128; i++) xs.push(i * 2);
     let s = 0;
@@ -102,6 +124,14 @@ export const CASES = {
     body: `warp(() => { let s = 0; for (let i = 0; i < 4500; i++) {
       if (words.includes("iota")) s += words.indexOf("theta");
     } total = s; });`, total: 31500 },
+  arrayJoin: { globals: ["data: number[] = []", 'out = ""'], body: `warp(() => {
+    for (let i = 0; i < 96; i++) data.push(i);
+    for (let j = 0; j < 200; j++) { out = data.join(","); total += out.length; }
+  });`, total: 55400 },
+  arrayJoinCustom: { globals: ["data: number[] = []", 'out = ""'], body: `warp(() => {
+    for (let i = 0; i < 96; i++) data.push(i);
+    for (let j = 0; j < 100; j++) { out = data.join("::"); total += out.length; }
+  });`, total: 37200 },
   mapGet: { body: `warp(() => {
     const m = new Map<number, number>();
     for (let i = 0; i < 60; i++) m.set(i, i * 7);
@@ -155,6 +185,17 @@ export const CASES = {
     for (let i = 0; i < 8000; i++) appendList("values", i / 2 + start);
     total = (listLength("values") as number) + (listItem("values", "any", 8000) as number);
   });`, total: 12012.5 },
+  listBufferBranch: { globals: ["acc", "bias = 37"], functions: `
+    defineProc("rows", [], () => { warp(() => {
+      deleteListItem("values", "all", 1);
+      for (let i = 0; i < 128; i++) {
+        acc = i - bias;
+        if (acc < 0) acc = 0;
+        appendList("values", acc);
+      }
+    }); });`, body: `warp(() => {
+      for (let j = 0; j < 100; j++) { callProc("rows"); total += listItem("values", "any", 128) as number; }
+    });`, total: 9000 },
   classMethod: {
     functions: `class Vec { x = 0; y = 0;
       step(v: number): number {

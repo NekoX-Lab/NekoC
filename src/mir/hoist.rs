@@ -1129,6 +1129,16 @@ const MAX_HOIST_ROUNDS: usize = 16;
 /// 对整份报告跑循环不变读与复合纯表达式外提（及安全 `warp` 区域外提），
 /// 迭代至不动点（上限 `MAX_HOIST_ROUNDS`），返回成功外提的表达式个数。
 pub fn hoist_warp_reads(report: &mut Value) -> usize {
+    run(report, false).0
+}
+
+/// Share the graph lift with the first LICM pass. New loop-invariant row
+/// offsets must be visible to the analysis before it selects expressions.
+pub(crate) fn reduce_indices_and_hoist(report: &mut Value) -> (usize, usize) {
+    run(report, true)
+}
+
+fn run(report: &mut Value, indices: bool) -> (usize, usize) {
     let initial: BTreeSet<String> = report
         .get("initialValues")
         .and_then(Value::as_object)
@@ -1137,6 +1147,14 @@ pub fn hoist_warp_reads(report: &mut Value) -> usize {
 
     let mut workspaces = Vec::new();
     collect(report, false, &mut workspaces);
+    let reduced = if indices {
+        workspaces
+            .iter_mut()
+            .map(|w| super::indices::reduce(&mut w.graph))
+            .sum()
+    } else {
+        0
+    };
     let mut used_names = collect_used_names(&initial, &workspaces);
     let mut next_id = 0;
     let mut hoisted = 0;
@@ -1209,8 +1227,8 @@ pub fn hoist_warp_reads(report: &mut Value) -> usize {
         }
     }
 
-    if hoisted > 0 {
+    if hoisted > 0 || reduced > 0 {
         write_back(report, &mut workspaces.iter_mut());
     }
-    hoisted
+    (hoisted, reduced)
 }

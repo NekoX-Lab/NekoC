@@ -564,6 +564,7 @@ class WorkspaceCompiler {
     const fastText = this.target.name === "kitten-n"
       && !["splitText", "join", "contains", "length", "selectText", "__str_replaceIndex"].some(name => userFunctions.has(name))
       && !controlFlow.analyzeProgramConcurrency({ sourceFile, objectSourceFiles: this.objectSourceFiles }).hasConcurrentScripts;
+    this.nativeCommaJoin = fastText;
     for (const file of this.objectSourceFiles) this.synthesizeHelpers(file, fastText ? KN_TEXT_HELPERS : SHARED_HELPERS);
     for (const name of this.callbackCaptures.keys()) this.globalVariables.add(name);
     // Helpers are compiled before event bodies: preserve captured string types
@@ -7458,7 +7459,21 @@ class WorkspaceCompiler {
         case "includes": return helper("__arr_includes", args[0], args[1] ?? literal(0), literal(this.expressionType?.(args[0]) === "number" ? 1 : 0));
         case "indexOf": return helper("__arr_indexOf", args[0], args[1] ?? literal(0), literal(this.expressionType?.(args[0]) === "number" ? 1 : 0));
         case "lastIndexOf": return helper("__arr_lastIndexOf", args[0], args[1] ?? literal(0), literal(args.length > 1 ? 1 : 0), literal(this.expressionType?.(args[0]) === "number" ? 1 : 0));
-        case "join": return helper("__arr_join", args[0] ?? literal(","));
+        case "join": {
+          // KN's string conversion calls String(list), i.e. Array#join(",").
+          // Expressions used as separators may mutate the list. Keep the
+          // helper for literal list blocks and bound expressions too. The
+          // editor disconnects temporary_list from a convert_type socket.
+          const sep = args.length === 1 && stripParens(args[0]);
+          if (this.nativeCommaJoin && ts.isIdentifier(this.resolveBindingWithDepth(target).node)
+            && (!args.length || (sep && sep.text === ","
+            && (ts.isStringLiteral(sep) || ts.isNoSubstitutionTemplateLiteral(sep))))) {
+            const id = this.addBlock({ type: "convert_type", parent_id: parentId, fields: { type: "string" }, is_output: true });
+            this.connectInput(id, this.compileExpression(target, id), "text", "value");
+            return id;
+          }
+          return helper("__arr_join", args[0] ?? literal(","));
+        }
         case "concat": this.unsupported(call, "Array.concat requires statically known argument types; annotate arrays and pass each argument explicitly");
         case "slice":
           // The helper receives saved inputs before it reads length. Numeric
@@ -7683,12 +7698,62 @@ class WorkspaceCompiler {
     return this.compileExpressionCall(bitwisePlan(operator, left, right, constantNumber).expression, parentId);
   }
 
+  // A KN logic socket can evaluate both inputs. Only use it for comparisons
+  // of plain reads, never a guarded property/index access, random or a call
+  // with effects. A TS annotation alone cannot prove the run-time shape.
+  directPredicateRead(raw, conditional) {
+    const { node, depth } = this.resolveBindingWithDepth(raw);
+    if (ts.isNumericLiteral(node) || ts.isStringLiteral(node)
+      || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(node.kind)) return true;
+    if (ts.isIdentifier(node) && (this.functionParams?.has(node.text) || this.lookupRangeBinding(node.text))) return true;
+    // The assembler keeps a template's private variables unless the program
+    // registers sprites or screens. Even a plain name can then resolve to an
+    // out-of-scope variable. Don't move such reads onto a short-circuited path.
+    if (conditional && !this.inSprite && !this.resources.sprites.length && !this.resources.screens.length) return false;
+    if (ts.isIdentifier(node)) return !this.arrayVariables.has(node.text);
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)
+      || !this.isCheapPureExpression(node, depth)) return false;
+    // Library wrappers around a named global read also become variables_get.
+    const fn = this.inlineFunctions.get(node.expression.text);
+    const body = fn && this.analyzeInlineExpressionBody(fn);
+    if (fn && (!body || body.hasBodyLocals || node.arguments.length !== fn.params.length)) return false;
+    const call = fn ? stripParens(body.result) : node;
+    return ts.isCallExpression(call) && ts.isIdentifier(call.expression)
+      && call.expression.text === "getVar" && call.arguments.length === 1
+      && !this.inlineFunctions.has("getVar") && !this.functionProcedures.has("getVar")
+      && node.arguments.every(arg => {
+        const { node: value } = this.resolveBindingWithDepth(arg, depth);
+        return ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value);
+      });
+  }
+
+  directPredicate(raw, conditional = false) {
+    const node = stripParens(raw);
+    if (!ts.isBinaryExpression(node)) return false;
+    const op = node.operatorToken.kind;
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+      return this.directPredicate(node.left, conditional) && this.directPredicate(node.right, true);
+    }
+    return nativeBinaryExpressionSpec(op)?.type === "logic_compare"
+      && this.directPredicateRead(node.left, conditional) && this.directPredicateRead(node.right, conditional)
+      && this.isCheapPureExpression(node);
+  }
+
   compileNativeBinaryExpression(expression, parentId) {
     const operator = expression.operatorToken.kind;
     if (operator === ts.SyntaxKind.EqualsToken || operator === ts.SyntaxKind.CommaToken || bitwiseAssignments.has(operator)) {
       this.unsupported(expression, "Assignment/comma values in this position are not supported; split them into separate statements in the same branch or loop body");
     }
     if (operator === ts.SyntaxKind.AmpersandAmpersandToken || operator === ts.SyntaxKind.BarBarToken) {
+      if (this.target.name === "kitten-n"
+        && ["controls_if", "logic_negate", "logic_operation", "wait_until", "repeat_forever_until"].includes(this.blocks[parentId]?.type)
+        && this.directPredicate(expression)) {
+        const id = this.addBlock({ type: "logic_operation", parent_id: parentId,
+          fields: { type: operator === ts.SyntaxKind.AmpersandAmpersandToken ? "and" : "or" }, is_output: true });
+        this.connectInput(id, this.compileExpression(expression.left, id), "A", "value");
+        this.connectInput(id, this.compileExpression(expression.right, id), "B", "value");
+        return id;
+      }
       return lazyChoice(this, expression.left,
         operator === ts.SyntaxKind.AmpersandAmpersandToken ? expression.right : null,
         operator === ts.SyntaxKind.AmpersandAmpersandToken ? null : expression.right, parentId);
@@ -8552,6 +8617,19 @@ const SHARED_HELPERS = {
 // original loops when another script can observe an iteration boundary.
 const KN_TEXT_HELPERS = {
   ...SHARED_HELPERS,
+  // Seed with the first item so the counted loop needs just one text_join.
+  // A nullish input stops KN text_join. Convert the separator separately so
+  // a missing value cannot suppress the following item in the three inputs.
+  __arr_join: { source: `function __arr_join(__arrL, __sep) {
+    const __jSize = __arrL.length;
+    if (__jSize < 1) return "";
+    let __jS = join("", __arrL[0]);
+    const __jSep = join("", __sep);
+    for (let __jK = 1; __jK < __jSize; __jK++) {
+      __jS = join(__jS, __jSep, __arrL[__jK]);
+    }
+    return __jS;
+  }` },
   __str_split: stringSplitHelper(true),
   __str_indexOf: { needs: ["__str_position", "__str_range", "__str_replaceIndex"], source: `function __str_indexOf(__s, __t, __from) {
     if (__from === 0) {
