@@ -22,8 +22,12 @@ function check(source, expectedCopies, expectedLogs, optimize = true, expectedBu
       .flatMap(owner => owner.nekoBlockJsonList);
     const copies = [];
     const buffers = [];
+    const slots = [];
+    const replaces = [];
     while (pending.length) {
       const block = pending.pop();
+      if (block.type === "script_variables_param" && block.fields.TEXT.startsWith("__nekoc_ts_slot_")) slots.push(block);
+      if (block.type === "replace_list_item") replaces.push(block);
       if (block.type === "list_copy" && block.inputs.list.type === "text_split") copies.push(block);
       if (block.type === "list_copy" && block.inputs.list.type === "script_variables_value"
         && block.inputs.list.fields.TEXT.startsWith("__nekoc_ts_buffer_")) buffers.push(block);
@@ -39,10 +43,90 @@ function check(source, expectedCopies, expectedLogs, optimize = true, expectedBu
       const result = JSON.parse(execFileSync(bin, ["run", output, "--ticks", "600"], options));
       assert.deepEqual(result.logs, expectedLogs);
     }
+    assert.ok(!Object.keys(project.variables.variablesDict).some(id => id.includes("__nekoc_ts_slot_")));
+    return { slots: slots.length, replaces };
   } finally {
     if (!process.env.NEKOC_SEMANTIC_ARTIFACT_DIR) rmSync(dir, { recursive: true, force: true });
   }
 }
+
+function fixed(source, count, logs) {
+  const result = check(source, 0, logs);
+  assert.equal(result.slots, count, source);
+  if (logs) assert.equal(check(source, 0, logs, false).slots, 0);
+  if (count) {
+    assert.ok(result.replaces.length);
+    for (const written of result.replaces) {
+      const value = written.inputs.list_item_value;
+      assert.equal(value.type, "script_variables_value");
+      assert.match(value.fields.TEXT, /^__nekoc_ts_slot_\d+$/);
+    }
+  }
+}
+
+test("KN fixed slots preserve read-after-write order and reload on each invocation", () => {
+  fixed(`const a = [1, 2, 3, 4];
+    onStart(() => { repeatTimes(2, () => { warp(() => {
+      for (let i = 0; i < 10; i++) {
+        a[1] -= i;
+        a[3] = a[1] + a[0];
+        a[1] = a[3] + 1;
+      }
+      console.log(a[0], a[1], a[2], a[3], a.length);
+    }); }); });`, 3, ["1 -23 3 -24 4", "1 -48 3 -49 4"]);
+});
+
+test("KN fixed slots keep compound updates to separate positions and publish before observers", () => {
+  fixed(`const a = [1, 2, 3, 4];
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 32; i++) { a[1] -= i; a[3] -= i % 3; }
+    }); console.log(a[1], a[3]); });`, 2, ["-494 -27"]);
+  fixed(`const a = ["001", "ok"];
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 8; i++) a[0] = a[0] + "1";
+      console.log(a[0], a[1]);
+    }); });`, 1, ["00111111111 ok"]);
+  fixed(`const a = [false, true];
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 9; i++) a[1] = !a[1];
+      console.log(a[0], a[1]);
+    }); });`, 1, ["false false"]);
+});
+
+test("KN fixed slots accept local literals and write-only positions in long arrays", () => {
+  fixed(`onStart(() => { warp(() => {
+    const a = [1, 2, 3];
+    for (let i = 0; i < 8; i++) { a[1] -= i; a[2] = i; }
+    console.log(a[0], a[1], a[2]);
+  }); });`, 2, ["1 -26 7"]);
+  fixed(`const a = [${Array.from({ length: 64 }, (_, i) => i)}];
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 10; i++) a[62] = a[62] + a[63];
+      console.log(a[0], a[62], a[63]);
+    }); });`, 2, ["0 692 63"]);
+});
+
+test("KN fixed slots require stable bounds, unique ownership and unconditional execution", () => {
+  const loop = `for (let i = 0; i < 16; i++) a[0] = a[0] + 1;`;
+  for (const program of [
+    `onStart(() => { ${loop} });`,
+    `onStart(() => { warp(() => { ${loop} }); }); onStart(() => { console.log(a[0]); });`,
+    `onStart(() => { const alias = a; warp(() => { ${loop} }); console.log(alias[0], alias[1]); });`,
+    `onStart(() => { a.pop(); warp(() => { ${loop} }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) a[0] = a[i % 2] + 1; }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) { a[0] = i; if (i === 3) break; } }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) { a[0] = i; wait(0.01); } }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) { a[0] = a[1] + 1; a.push(i); } }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) console.log(a[0]); }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) a[2] = i; }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 7; i++) a[0] = i; }); });`,
+    `function observe(): number { console.log(a[0]); return a[1]; }
+     onStart(() => { warp(() => { for (let i = 0; i < 16; i++) a[0] = observe() + 1; }); });`,
+  ]) fixed(`const a = [1, 2]; ${program}`, 0);
+  fixed(`const a = [1, 2]; onStart(() => { warp(() => {
+    repeatTimes(0, () => { a[1] = 0; }); console.log(a[1]);
+  }); });`, 0, ["2"]);
+});
 
 test("KN bulk fill computes a dense numeric sequence and keeps following statements", () => {
   const source = `const a: number[] = [];
