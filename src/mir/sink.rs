@@ -5,7 +5,8 @@
 //! `S` 和 `P(S)` 内的读写改写为影子变量，并在 `S` 末尾、显式让出/等待、
 //! `S` 或 `P(S)` 内的 `stop`、调用 `P(S)` 以外过程前、非 warp 循环体末尾与
 //! `break`/`continue` 前、以及最外层 warp 循环结束处插回全局变量；调用 `P(S)`
-//! 内部过程前不再写回。
+//! 内部过程前不再写回。一个过程只从有界 warp 循环体进入时，其内部的 warp
+//! 循环将脏值传回调用者，统一在外层循环出口写回。
 //!
 //! 影子变量使用 [`LOCAL_PREFIXES`] 前缀并确保后续 [`super::storage::promote_temporaries`]
 //! 能够将其提升为脚本变量；无法提升或控制流不确定时保守跳过。
@@ -329,32 +330,64 @@ fn collect_stmt_p_calls(graph: &Graph, stmt: &str, p_set: &BTreeSet<String>) -> 
     calls
 }
 
-fn collect_called_in_loop_for_graph(
+#[derive(Default)]
+struct LoopCalls {
+    // Profitability needs *any* call in a loop. Moving the writeback to
+    // the caller requires *every* path to be inside a counted warp loop.
+    in_loop: BTreeSet<String>,
+    outside_counted_warp: BTreeSet<String>,
+}
+
+impl LoopCalls {
+    fn nested(&self, proc_id: &str) -> bool {
+        self.in_loop.contains(proc_id) && !self.outside_counted_warp.contains(proc_id)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CallContext {
+    in_loop: bool,
+    in_warp: bool,
+    counted_warp: bool,
+}
+
+fn collect_loop_calls(
     graph: &Graph,
     first: Option<&str>,
-    initial_in_loop: bool,
+    initial: CallContext,
     p_set: &BTreeSet<String>,
-    called_in_loop: &mut BTreeSet<String>,
+    calls: &mut LoopCalls,
 ) {
-    let mut stack = vec![(first.map(str::to_owned), initial_in_loop)];
+    let mut stack = vec![(first.map(str::to_owned), initial)];
     let mut visited = HashSet::new();
-    while let Some((head, in_loop)) = stack.pop() {
+    while let Some((head, ctx)) = stack.pop() {
         let mut current = head;
         while let Some(stmt) = current {
-            if !visited.insert((stmt.clone(), in_loop)) {
+            if !visited.insert(stmt.clone()) {
                 break;
             }
-            if in_loop {
-                for target in collect_stmt_p_calls(graph, &stmt, p_set) {
-                    called_in_loop.insert(target);
+            // Calls in a loop's bounds execute before entering its body.
+            for target in collect_stmt_p_calls(graph, &stmt, p_set) {
+                if ctx.in_loop {
+                    calls.in_loop.insert(target.clone());
+                }
+                if !ctx.counted_warp {
+                    calls.outside_counted_warp.insert(target);
                 }
             }
             let kind = graph.kind(&stmt);
             if !matches!(kind, "tell" | "sync_tell") {
-                let child_in_loop = in_loop || is_loop(kind);
+                let mut child = ctx;
+                if kind == "warp" {
+                    child.in_warp = true;
+                } else if is_loop(kind) {
+                    child.in_loop = true;
+                    child.counted_warp =
+                        ctx.in_warp && matches!(kind, "repeat_n_times" | "traverse_number");
+                }
                 for edge in graph.edges(&stmt) {
                     if matches!(edge.slot(), Slot::Statement(_)) {
-                        stack.push((Some(edge.child.clone()), child_in_loop));
+                        stack.push((Some(edge.child.clone()), child));
                     }
                 }
             }
@@ -363,34 +396,42 @@ fn collect_called_in_loop_for_graph(
     }
 }
 
-fn compute_called_in_loop(
+fn compute_loop_calls(
     workspaces: &[Workspace],
     script: &(usize, String),
     p_set: &BTreeSet<String>,
     exclusive: &ExclusiveProcs,
-) -> BTreeSet<String> {
-    let mut called_in_loop = BTreeSet::new();
+) -> LoopCalls {
+    let mut calls = LoopCalls::default();
+    if p_set.is_empty() {
+        return calls;
+    }
     let s_graph = &workspaces[script.0].graph;
-    collect_called_in_loop_for_graph(
+    collect_loop_calls(
         s_graph,
         body_head(s_graph, &script.1).as_deref(),
-        false,
+        CallContext::default(),
         p_set,
-        &mut called_in_loop,
+        &mut calls,
     );
+    // The exclusive call graph is acyclic. Process all callers before
+    // deciding whether a callee can delegate its loop-exit writebacks.
     for proc_id in exclusive.topo_order(p_set) {
         let (p_ws, p_root) = &exclusive.valid_procs[&proc_id];
         let p_graph = &workspaces[*p_ws].graph;
-        let start_in_loop = called_in_loop.contains(&proc_id);
-        collect_called_in_loop_for_graph(
+        collect_loop_calls(
             p_graph,
             body_head(p_graph, p_root).as_deref(),
-            start_in_loop,
+            CallContext {
+                in_loop: calls.in_loop.contains(&proc_id),
+                in_warp: false,
+                counted_warp: calls.nested(&proc_id),
+            },
             p_set,
-            &mut called_in_loop,
+            &mut calls,
         );
     }
-    called_in_loop
+    calls
 }
 
 fn loop_written_vars_in_graph(
@@ -442,6 +483,7 @@ struct AnalyzedWorkspaces {
     analysis: Analysis,
     exclusive: ExclusiveProcs,
     procs_by_script: BTreeMap<(usize, String), BTreeSet<String>>,
+    loop_calls: BTreeMap<(usize, String), LoopCalls>,
 }
 
 fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
@@ -550,6 +592,7 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
     }
 
     let mut analysis = Analysis::default();
+    let mut loop_calls = BTreeMap::new();
     for ((index, root), mut candidates) in per_root {
         let graph = &workspaces[index].graph;
         let root_var = graph.field(&root, "variable");
@@ -561,7 +604,7 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
         }
         let script = (index, root.clone());
         let p_set = &procs_by_script[&script];
-        let called_in_loop = compute_called_in_loop(workspaces, &script, p_set, &exclusive);
+        let calls = compute_loop_calls(workspaces, &script, p_set, &exclusive);
         let mut loop_written = BTreeSet::new();
         loop_written_vars_in_graph(graph, &root, false, &candidates, &mut loop_written);
         for p in p_set {
@@ -569,13 +612,14 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
             loop_written_vars_in_graph(
                 &workspaces[p_ws].graph,
                 p_root,
-                called_in_loop.contains(p),
+                calls.in_loop.contains(p),
                 &candidates,
                 &mut loop_written,
             );
         }
         analysis.candidate_count += candidates.len();
         analysis.loop_written_count += loop_written.len();
+        loop_calls.insert(script.clone(), calls);
         analysis
             .candidates_by_root
             .insert(script, candidates.into_iter().collect());
@@ -585,6 +629,7 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
         analysis,
         exclusive,
         procs_by_script,
+        loop_calls,
     }
 }
 
@@ -1145,14 +1190,16 @@ fn process_chain(
                 } else {
                     let mut d = state.dirty.clone();
                     for i in 0..n {
-                        d[i] |= body_dirty[i] || body_break[i];
+                        // A continue on the final iteration can leave the
+                        // loop without taking the normal fallthrough path.
+                        d[i] |= body_dirty[i] || body_break[i] || body_continue[i];
                     }
                     d
                 };
                 let exit_pt = if kind == "repeat_forever" {
                     body_break_pt
                 } else {
-                    *state.passthrough || body_pt || body_break_pt
+                    *state.passthrough || body_pt || body_break_pt || body_continue_pt
                 };
 
                 if !ctx.in_warp_loop {
@@ -1268,8 +1315,7 @@ pub fn sink_globals(report: &mut Value) -> usize {
             .get(&script)
             .cloned()
             .unwrap_or_default();
-        let called_in_loop =
-            compute_called_in_loop(&workspaces, &script, &p_set, &analyzed.exclusive);
+        let calls = &analyzed.loop_calls[&script];
 
         let mut counts = BTreeMap::new();
         count_accesses(
@@ -1286,7 +1332,7 @@ pub fn sink_globals(report: &mut Value) -> usize {
                 p_graph,
                 body_head(p_graph, p_root).as_deref(),
                 &candidates,
-                called_in_loop.contains(p),
+                calls.in_loop.contains(p),
                 &mut counts,
             );
         }
@@ -1380,7 +1426,7 @@ pub fn sink_globals(report: &mut Value) -> usize {
                 &mut state,
                 LoopCtx {
                     in_warp: false,
-                    in_warp_loop: false,
+                    in_warp_loop: calls.nested(p),
                     innermost_loop_is_warp: None,
                 },
             );
@@ -1489,7 +1535,7 @@ pub fn sink_globals(report: &mut Value) -> usize {
                 &mut state,
                 LoopCtx {
                     in_warp: false,
-                    in_warp_loop: false,
+                    in_warp_loop: calls.nested(p),
                     innermost_loop_is_warp: None,
                 },
             );
