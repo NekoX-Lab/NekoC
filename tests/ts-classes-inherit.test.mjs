@@ -24,11 +24,18 @@ test("unoverridden methods stay direct and standalone classes retain their exact
   assert.ok(!plain.procedures.some(p => p.name.includes("dispatch")));
 });
 test("equal adjacent implementations share one interval branch", () => {
-  const report = compile('class A{m(){return 1;}}class B extends A{m(){return 2;}}class C extends B{}class D extends B{}function f(a:A){return a.m();}console.log(f(new C()));');
-  const dispatches = report.procedures.filter(p => p.name.includes("dispatch") && p.name.endsWith(" (implementation)"));
-  assert.equal(dispatches.length,1);
-  const blocks=Object.values(dispatches[0].workspaceData.blocks);
-  assert.equal(blocks.filter(b => b.type === "controls_if").length,1);
+  const source = `class A { m() { return 1; } }
+    class B extends A { m() { return 2; } }
+    class C extends B {}
+    class D extends B {}
+    function f(a: A) { return a.m(); }
+    console.log(f(new A()), f(new B()), f(new C()), f(new D()));`;
+  const dispatches = compile(source).procedures.filter(p => p.name.includes("_dispatch_method_m"));
+  assert.equal(dispatches.length, 1);
+  assert.ok(!dispatches[0].params.some(p => p.name === "__nekocFrame"));
+  const blocks = Object.values(dispatches[0].workspaceData.blocks);
+  assert.equal(blocks.filter(b => b.type === "controls_if").length, 1);
+  oracle(source);
 });
 test("inheritance emits official blocks and exact procedure parameter ids", () => {
   const report = compile(fixture);

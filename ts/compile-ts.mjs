@@ -1568,9 +1568,12 @@ class WorkspaceCompiler {
       // （按解释器隔离、读写不发事件），不必每次调用都新建帧列表。
       // 非递归且未被嵌套回调捕获的数组/字符串辅助函数（含 __cb*）同样适用。
       const isUncapturedCallback = /^__cb\d+$/.test(name) && !capturedOwners.has(name);
+      // Class lowering makes the receiver an explicit parameter. Only the
+      // method's private temporaries move to script storage. A named procedure
+      // or dispatch outside the call graph could re-enter the same method.
       fn.scriptLocals = this.target.name !== "kitten4"
         && (!fn.event || isUncapturedCallback) && !fn.capturedEvents?.size
-        && !fn.classGenerated && !fn.recursive;
+        && !fn.recursive && (!fn.classGenerated || !unsafeRec.has(name));
       const arrayHelper = name.startsWith("__arr") || name.startsWith("__str_") || /^__(cb|map|filter|forEach|reduce|find|findIndex|some|every)\d+$/.test(name);
       let callbackRecursive = false;
       if (fn.recursive) {
