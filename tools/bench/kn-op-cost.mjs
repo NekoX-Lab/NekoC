@@ -195,6 +195,16 @@ export const CASES = {
   // 计数 for 循环（变量边界 limit）：旧编法（并发事件迫使全局 limit 回退到 repeat_forever_until，循环体内无额外语句）与新编法（traverse_number）对照。
   forCountedOld: { globals: [`limit = ${N}`], functions: 'onMessage("__for_unused", () => {});', body: forCountedBody, total: forCountedSum },
   forCountedNew: { globals: [`limit = ${N}`], body: forCountedBody, total: forCountedSum },
+  localPolynomial: { body: `warp(() => {
+    let s = 17;
+    for (let i = 2; i < 1800; i++) s += i * i - 2 * i + 3;
+    total = s;
+  });`, total: 1939147512 },
+  localPairedSums: { body: `warp(() => {
+    let a = 0, b = -7;
+    for (let i = 36000; i > 0; i -= 3) { a += i % 31; b -= i / 8; }
+    total = a + b;
+  });`, total: -26822284 },
   listInitFraction: { body: `warp(() => {
     for (let i = 0; i < 4096; i++) {
       appendList("halves", i / 2 - 1024);

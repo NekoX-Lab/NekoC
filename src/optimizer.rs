@@ -86,6 +86,10 @@ pub fn optimize_report_for_kn(report: &Value) -> Value {
     };
 
     let mut propagated = propagate_and_fold(&mut report, &mut total_stats);
+    let local_sums = crate::mir::bulk::fold_local_sums(&mut report);
+    if local_sums > 0 {
+        propagated += propagate_and_fold(&mut report, &mut total_stats);
+    }
     let forwarded = crate::mir::forward::forward_single_use(&mut report);
     if forwarded > 0 {
         optimize_workspaces(&mut report, &mut total_stats);
@@ -112,6 +116,9 @@ pub fn optimize_report_for_kn(report: &Value) -> Value {
         stats.insert("deadStores".into(), json!(dead_stores));
         stats.insert("cse".into(), json!(cse));
         stats.insert("sunk".into(), json!(sunk));
+        if local_sums > 0 {
+            stats.insert("localSums".into(), json!(local_sums));
+        }
         if indices > 0 {
             stats.insert("indexReductions".into(), json!(indices));
         }
