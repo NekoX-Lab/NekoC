@@ -240,6 +240,10 @@ fn iterations<'a>(g: &'a Graph, id: &str) -> Option<Iterations<'a>> {
     }
 }
 
+pub(super) fn bounded_count(g: &Graph, id: &str) -> Option<u32> {
+    iterations(g, id).map(|range| range.count)
+}
+
 // Dynamic buffers and fixed slots retain their original loop restrictions.
 fn count_and_index<'a>(g: &'a Graph, id: &str) -> Option<(u32, &'a str)> {
     let range = iterations(g, id)?;

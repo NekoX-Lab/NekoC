@@ -6,7 +6,8 @@
 //! `S` 或 `P(S)` 内的 `stop`、调用 `P(S)` 以外过程前、非 warp 循环体末尾与
 //! `break`/`continue` 前、以及最外层 warp 循环结束处插回全局变量；调用 `P(S)`
 //! 内部过程前不再写回。一个过程只从有界 warp 循环体进入时，其内部的 warp
-//! 循环将脏值传回调用者，统一在外层循环出口写回。
+//! 循环将脏值传回调用者，统一在外层循环出口写回。由独占过程连续调用的
+//! 一组有界 warp 也可以共用调用者的写回点。
 //!
 //! 影子变量使用 [`LOCAL_PREFIXES`] 前缀并确保后续 [`super::storage::promote_temporaries`]
 //! 能够将其提升为脚本变量；无法提升或控制流不确定时保守跳过。
@@ -332,15 +333,16 @@ fn collect_stmt_p_calls(graph: &Graph, stmt: &str, p_set: &BTreeSet<String>) -> 
 
 #[derive(Default)]
 struct LoopCalls {
-    // Profitability needs *any* call in a loop. Moving the writeback to
-    // the caller requires *every* path to be inside a counted warp loop.
+    // Profitability needs *any* call in a loop. Moving the writeback to the
+    // caller requires *every* path to be covered by a later writeback.
     in_loop: BTreeSet<String>,
-    outside_counted_warp: BTreeSet<String>,
+    outside_region: BTreeSet<String>,
+    flush_wrapper: BTreeSet<String>,
 }
 
 impl LoopCalls {
     fn nested(&self, proc_id: &str) -> bool {
-        self.in_loop.contains(proc_id) && !self.outside_counted_warp.contains(proc_id)
+        self.in_loop.contains(proc_id) && !self.outside_region.contains(proc_id)
     }
 }
 
@@ -348,7 +350,7 @@ impl LoopCalls {
 struct CallContext {
     in_loop: bool,
     in_warp: bool,
-    counted_warp: bool,
+    covered: bool,
 }
 
 fn collect_loop_calls(
@@ -371,8 +373,8 @@ fn collect_loop_calls(
                 if ctx.in_loop {
                     calls.in_loop.insert(target.clone());
                 }
-                if !ctx.counted_warp {
-                    calls.outside_counted_warp.insert(target);
+                if !ctx.covered {
+                    calls.outside_region.insert(target);
                 }
             }
             let kind = graph.kind(&stmt);
@@ -382,7 +384,7 @@ fn collect_loop_calls(
                     child.in_warp = true;
                 } else if is_loop(kind) {
                     child.in_loop = true;
-                    child.counted_warp =
+                    child.covered =
                         ctx.in_warp && matches!(kind, "repeat_n_times" | "traverse_number");
                 }
                 for edge in graph.edges(&stmt) {
@@ -394,6 +396,68 @@ fn collect_loop_calls(
             current = graph.next(&stmt).map(str::to_owned);
         }
     }
+}
+
+// A private, straight-line warp can run several finite kernels between two
+// observable boundaries. Reject dynamic loops, early exits, reporter calls,
+// waits and unknown effects anywhere in the transitive call graph. A kernel
+// may branch internally, but the wrapper itself calls its children in order.
+fn warp_wrappers(
+    workspaces: &[Workspace],
+    order: &[String],
+    exclusive: &ExclusiveProcs,
+) -> BTreeSet<String> {
+    let mut finite = HashMap::new();
+    let mut wrappers = BTreeSet::new();
+    'procedure: for p in order.iter().rev() {
+        let (ws, root) = &exclusive.valid_procs[p];
+        let g = &workspaces[*ws].graph;
+        let Some(warp) = body_head(g, root) else {
+            continue;
+        };
+        if g.kind(&warp) != "warp" || g.next(&warp).is_some() {
+            continue;
+        }
+        let Some(head) = g.statement(&warp, "DO") else {
+            continue;
+        };
+        let mut straight = true;
+        let mut kernels = 0;
+        let mut has_loop = false;
+        for id in subtree(g, head) {
+            match g.kind(&id) {
+                "procedures_2_callnoreturn" => {
+                    let Some(&loops) = call_target(g, &id).and_then(|q| finite.get(q)) else {
+                        continue 'procedure;
+                    };
+                    kernels += usize::from(loops);
+                }
+                "traverse_number" | "repeat_n_times" => {
+                    if !matches!(super::bulk::bounded_count(g, &id), Some(1..=16_384)) {
+                        continue 'procedure;
+                    }
+                    has_loop = true;
+                    straight = false;
+                }
+                "controls_if" => straight = false,
+                "variables_set"
+                | "change_variables"
+                | "list_append"
+                | "replace_list_item"
+                | "delete_list_item"
+                | "list_copy"
+                | "temporary_list"
+                | "traverse_number_param" => {}
+                k if super::effects::is_pure_expr_kind(k) => {}
+                _ => continue 'procedure,
+            }
+        }
+        finite.insert(p.as_str(), has_loop || kernels > 0);
+        if straight && kernels >= 2 {
+            wrappers.insert(p.clone());
+        }
+    }
+    wrappers
 }
 
 fn compute_loop_calls(
@@ -416,21 +480,38 @@ fn compute_loop_calls(
     );
     // The exclusive call graph is acyclic. Process all callers before
     // deciding whether a callee can delegate its loop-exit writebacks.
-    for proc_id in exclusive.topo_order(p_set) {
+    let order = exclusive.topo_order(p_set);
+    let wrappers = warp_wrappers(workspaces, &order, exclusive);
+    for proc_id in order {
         let (p_ws, p_root) = &exclusive.valid_procs[&proc_id];
         let p_graph = &workspaces[*p_ws].graph;
+        let in_loop = calls.in_loop.contains(&proc_id);
+        let nested = calls.nested(&proc_id);
+        let wrapper = in_loop && wrappers.contains(&proc_id) && !nested;
+        if wrapper {
+            calls.flush_wrapper.insert(proc_id.clone());
+        }
         collect_loop_calls(
             p_graph,
             body_head(p_graph, p_root).as_deref(),
             CallContext {
-                in_loop: calls.in_loop.contains(&proc_id),
+                in_loop,
                 in_warp: false,
-                counted_warp: calls.nested(&proc_id),
+                covered: nested || wrapper,
             },
             p_set,
             &mut calls,
         );
     }
+    // A later caller may have disqualified every kernel in a wrapper.
+    // In that case keep both the kernels and the caller unchanged.
+    calls.flush_wrapper.retain(|p| {
+        exclusive.proc_callees.get(p).is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|q| calls.in_loop.contains(q) && !calls.outside_region.contains(q))
+        })
+    });
     calls
 }
 
@@ -969,6 +1050,7 @@ struct ProcessEnv<'a> {
     writes_on_return: &'a HashMap<String, Vec<bool>>,
     passthrough_on_return: &'a HashMap<String, bool>,
     in_proc: bool,
+    flush_wrapper: bool,
     emit: bool,
 }
 
@@ -1144,7 +1226,7 @@ fn process_chain(
             };
         } else if kind == "warp" {
             if let Some(do_head) = graph.statement(&stmt, "DO").map(str::to_owned) {
-                process_chain(
+                let mut body_tail = process_chain(
                     graph,
                     Some(&do_head),
                     env,
@@ -1154,6 +1236,17 @@ fn process_chain(
                         ..ctx
                     },
                 );
+                if env.flush_wrapper {
+                    flush_after(
+                        graph,
+                        &mut body_tail,
+                        env.vars,
+                        env.shadows,
+                        state.dirty,
+                        env.emit,
+                    );
+                    *state.passthrough = false;
+                }
             }
         } else if is_loop(&kind) {
             let n = env.vars.len();
@@ -1498,6 +1591,7 @@ pub fn sink_globals(report: &mut Value) -> usize {
                 writes_on_return: &writes_on_return,
                 passthrough_on_return: &passthrough_on_return,
                 in_proc: true,
+                flush_wrapper: calls.flush_wrapper.contains(p),
                 emit: false,
             };
             let mut state = ProcessState {
@@ -1550,6 +1644,7 @@ pub fn sink_globals(report: &mut Value) -> usize {
                 writes_on_return: &writes_on_return,
                 passthrough_on_return: &passthrough_on_return,
                 in_proc: false,
+                flush_wrapper: false,
                 emit: true,
             };
             let mut state = ProcessState {
@@ -1607,6 +1702,7 @@ pub fn sink_globals(report: &mut Value) -> usize {
                 writes_on_return: &writes_on_return,
                 passthrough_on_return: &passthrough_on_return,
                 in_proc: true,
+                flush_wrapper: calls.flush_wrapper.contains(p),
                 emit: true,
             };
             let mut state = ProcessState {
