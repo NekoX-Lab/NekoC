@@ -10952,26 +10952,7 @@ fn local_time(now: f64, offset_min: f64) -> [f64; 8] {
 }
 
 fn split_token(text: &str) -> Cell {
-    // Kitten N applies JavaScript Number to nonblank split tokens, preserving NaN text.
-    let trimmed = text.trim();
-    let radix = [
-        ("0x", 16),
-        ("0X", 16),
-        ("0b", 2),
-        ("0B", 2),
-        ("0o", 8),
-        ("0O", 8),
-    ]
-    .into_iter()
-    .find_map(|(prefix, base)| trimmed.strip_prefix(prefix).map(|digits| (digits, base)));
-    let number = if let Some((digits, base)) = radix {
-        u64::from_str_radix(digits, base).ok().map(|n| n as f64)
-    } else if matches!(trimmed, "inf" | "+inf" | "-inf") {
-        None
-    } else {
-        trimmed.parse::<f64>().ok().filter(|n| !n.is_nan())
-    };
-    number.map_or_else(|| Cell::Text(text.into()), Cell::Number)
+    crate::js_number::split_number(text).map_or_else(|| Cell::Text(text.into()), Cell::Number)
 }
 
 fn contains_list(value: &Cell, target: &List) -> bool {

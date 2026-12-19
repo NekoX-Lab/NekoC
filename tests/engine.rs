@@ -479,6 +479,11 @@ fn text_split_copies_expression_lists_with_numeric_tokens_and_blank_preservation
         }},"target_list":{"type":"pure_list_get","fields":{"list":"out"}}
     }}));
     p["variables"]["variablesDict"]["out"] = json!({"type":"list","value":["old"]});
+    let legacy = nekoc::runtime::run_project(&p, 1).unwrap();
+    assert_eq!(
+        serde_json::to_value(legacy).unwrap()["variables"]["out"],
+        json!([1.0, -2.5, " ", "猫", "", 16.0, "NaN", 100.0])
+    );
     let mut vm = Engine::new(Program::compile(&p).unwrap());
     vm.start();
     frame(&mut vm);
