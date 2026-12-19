@@ -7,10 +7,15 @@
 //! `break`/`continue` 前、以及最外层 warp 循环结束处插回全局变量；调用 `P(S)`
 //! 内部过程前不再写回。一个过程只从有界 warp 循环体进入时，其内部的 warp
 //! 循环将脏值传回调用者，统一在外层循环出口写回。
+//! 同步广播接收脚本还可在每次进入时缓存循环读取的标量，前提是只有正在等待
+//! 它结束的发送脚本能写入该变量。这类影子永远不会写回。
 //!
 //! 影子变量使用 [`LOCAL_PREFIXES`] 前缀并确保后续 [`super::storage::promote_temporaries`]
 //! 能够将其提升为脚本变量；无法提升或控制流不确定时保守跳过。
 use super::cse::collect_used_names;
+use super::effects::{
+    is_control_stmt, is_safe_sync_expr, is_safe_sync_stmt, is_yield_or_flow_stmt, parse_var_field,
+};
 pub(super) use super::storage::{
     Body, ExclusiveProcs, LOCAL_PREFIXES, Workspace, body_of, call_target, collect,
     collect_tell_body_field, has_mirror_block, is_descriptor, is_non_concurrent_hat,
@@ -481,6 +486,7 @@ pub struct Analysis {
 
 struct AnalyzedWorkspaces {
     analysis: Analysis,
+    listener_reads: BTreeSet<String>,
     exclusive: ExclusiveProcs,
     procs_by_script: BTreeMap<(usize, String), BTreeSet<String>>,
     loop_calls: BTreeMap<(usize, String), LoopCalls>,
@@ -497,7 +503,7 @@ fn message<'a>(g: &'a Graph, id: &str) -> Option<&'a str> {
 // receivers run in parallel with one another, but no receiver can overlap
 // *itself*. Check every sender, including procedures and unreachable blocks.
 // Clones do not participate in the player's wait count.
-fn serial_broadcasts(workspaces: &[Workspace]) -> HashSet<&str> {
+fn serial_broadcasts(workspaces: &[Workspace]) -> HashMap<&str, (usize, String)> {
     let mut owners = HashMap::new();
     let mut blocked = HashSet::new();
     for (idx, ws) in workspaces.iter().enumerate() {
@@ -507,7 +513,7 @@ fn serial_broadcasts(workspaces: &[Workspace]) -> HashSet<&str> {
             match g.kind(id) {
                 "self_broadcast" | "self_broadcast_with_param" | "self_broadcast_and_wait" => {
                     let Some(name) = message(g, id) else {
-                        return HashSet::new();
+                        return HashMap::new();
                     };
                     if !ws.procedure && g.kind(id) == "self_broadcast_and_wait" {
                         pending.insert(id.as_str(), name);
@@ -516,9 +522,9 @@ fn serial_broadcasts(workspaces: &[Workspace]) -> HashSet<&str> {
                     }
                 }
                 "tell" | "sync_tell" | "stop" | "restart" | "switch_to_screen" => {
-                    return HashSet::new();
+                    return HashMap::new();
                 }
-                kind if kind.starts_with("nekoc_extension_") => return HashSet::new(),
+                kind if kind.starts_with("nekoc_extension_") => return HashMap::new(),
                 _ => {}
             }
         }
@@ -541,15 +547,76 @@ fn serial_broadcasts(workspaces: &[Workspace]) -> HashSet<&str> {
         }
         blocked.extend(pending.into_values());
     }
+    owners.retain(|name, _| !blocked.contains(name));
     owners
-        .into_keys()
-        .filter(|name| !blocked.contains(name))
-        .collect()
 }
 
-fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
+// A concurrent script with an opaque effect could change a shared input
+// without naming it. Check all workspaces, including procedure bodies.
+fn known_listener_effects(workspaces: &[Workspace], exclusive: &ExclusiveProcs) -> bool {
+    workspaces.iter().all(|ws| {
+        let g = &ws.graph;
+        g.blocks.keys().all(|id| {
+            // The assembler resolves an existing ID before a name. A field
+            // such as "kn-var-x" can alias "x" across different workspaces.
+            if g.field(id, "variable").starts_with("kn-var-") {
+                return false;
+            }
+            match g.kind(id) {
+                "variables_get" => g.edges(id).is_empty(),
+                "variables_set" | "change_variables" => {
+                    matches!(parse_var_field(g.field(id, "variable")), Ok(Some(_)))
+                }
+                "procedures_2_callreturn" | "procedures_2_callnoreturn" => {
+                    call_target(g, id).is_some_and(|p| exclusive.valid_procs.contains_key(p))
+                }
+                "self_listen" | "self_listen_with_param" => message(g, id).is_some(),
+                "on_keydown"
+                | "sprite_on_tap"
+                | "when"
+                | "on_bump_actor"
+                | "on_bump_actor_param"
+                | "procedures_2_defnoreturn"
+                | "procedures_2_defreturn" => true,
+                kind => {
+                    is_non_concurrent_hat(kind)
+                        || is_control_stmt(kind)
+                        || is_safe_sync_stmt(kind)
+                        || is_safe_sync_expr(kind)
+                        || is_yield_or_flow_stmt(kind)
+                }
+            }
+        })
+    })
+}
+
+// A variables_get can also carry a mutable list. Only admit writes whose
+// result is known to be scalar, even if a list is assigned on just one path.
+fn scalar_write(g: &Graph, id: &str) -> bool {
+    g.kind(id) == "change_variables"
+        || g.input(id, "value").is_some_and(|v| {
+            matches!(
+                g.kind(v),
+                "math_number"
+                    | "math_arithmetic"
+                    | "math_modulo"
+                    | "math_round"
+                    | "math_function"
+                    | "logic_boolean"
+                    | "logic_compare"
+                    | "text"
+                    | "text_join"
+                    | "traverse_number_value"
+                    | "random_num"
+                    | "timer"
+            )
+        })
+}
+
+fn analyze_workspaces(workspaces: &[Workspace], report: &Value) -> AnalyzedWorkspaces {
     let has_mirror = has_mirror_block(workspaces);
     let mut serial = None;
+    let mut listener_senders = HashMap::new();
     let exclusive = ExclusiveProcs::build(workspaces);
     let mut procs_by_script: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();
     let mut proc_to_owner: HashMap<(usize, String), (usize, String)> = HashMap::new();
@@ -578,16 +645,17 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
             } else if !has_mirror
                 && ws.graph.kind(&root) == "self_listen"
                 && let Some(name) = message(&ws.graph, &root)
-                && serial
+                && let Some(sender) = serial
                     .get_or_insert_with(|| serial_broadcasts(workspaces))
-                    .contains(name)
+                    .get(name)
             {
-                // Only the receiver's own globals. A variable also used by a
-                // called procedure or a different receiver remains shared.
+                // Only the receiver's own globals can have writes sunk. Shared
+                // reads require a separate proof below.
                 // An exclusive comparison helper that only reads its arguments
                 // cannot observe them. Flushing all dirty variables before such
                 // a helper would reintroduce global writes on every iteration.
                 let script = (ws_idx, root);
+                listener_senders.insert(script.clone(), sender.clone());
                 let mut helpers = exclusive.exclusive_procs_for(&script);
                 helpers.retain(|p| {
                     let g = &workspaces[exclusive.valid_procs[p].0].graph;
@@ -608,6 +676,10 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
 
     let mut owners: BTreeMap<String, BTreeSet<(usize, String)>> = BTreeMap::new();
     let mut pinned = BTreeSet::new();
+    if !listener_senders.is_empty() && !known_listener_effects(workspaces, &exclusive) {
+        listener_senders.clear();
+    }
+    let mut writers: HashMap<&str, Option<(usize, String)>> = HashMap::new();
 
     for (index, workspace) in workspaces.iter().enumerate() {
         let graph = &workspace.graph;
@@ -631,6 +703,20 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
                 {
                     pinned.insert(name.to_owned());
                 }
+                if !listener_senders.is_empty() && is_write(graph.kind(&id)) {
+                    // Do not map even an exclusive procedure back to its caller.
+                    // A named global write must be in the sender's own script.
+                    let writer = writers
+                        .entry(name)
+                        .or_insert_with(|| Some((index, root.clone())));
+                    if !scalar_write(graph, &id)
+                        || writer
+                            .as_ref()
+                            .is_some_and(|(i, r)| *i != index || r != &root)
+                    {
+                        *writer = None;
+                    }
+                }
                 owners
                     .entry(name.to_owned())
                     .or_default()
@@ -653,9 +739,32 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
     }
 
     let mut per_root: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();
+    let mut listener_reads = BTreeSet::new();
     for (name, places) in &owners {
         if !is_sinkable_var_name(name) || pinned.contains(name) || places.is_empty() {
             continue;
+        }
+        // Only the exact sender is suspended for the full invocation. Other
+        // receivers and even other start hats on that actor can run in parallel.
+        if let Some(Some(writer)) = writers.get(name.as_str())
+            && procs_by_script.contains_key(writer)
+            && report
+                .get("initialValues")
+                .and_then(|values| values.get(name))
+                .is_none_or(|v| v.is_number() || v.is_string() || v.is_boolean())
+        {
+            for place in places {
+                if listener_senders.get(place) == Some(writer) {
+                    per_root
+                        .entry(place.clone())
+                        .or_default()
+                        .insert(name.clone());
+                    listener_reads.insert(name.clone());
+                }
+            }
+            if listener_reads.contains(name) {
+                continue;
+            }
         }
         let mut owner_script: Option<(usize, String)> = None;
         let mut ok = true;
@@ -719,6 +828,7 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
 
     AnalyzedWorkspaces {
         analysis,
+        listener_reads,
         exclusive,
         procs_by_script,
         loop_calls,
@@ -729,7 +839,7 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
 pub fn analyze(report: &Value) -> Analysis {
     let mut workspaces = Vec::new();
     collect(report, false, &mut workspaces);
-    analyze_workspaces(&workspaces).analysis
+    analyze_workspaces(&workspaces, report).analysis
 }
 
 pub(super) fn body_head(graph: &Graph, root: &str) -> Option<String> {
@@ -796,6 +906,7 @@ fn script_control_flow_safe(graph: &Graph, first: Option<&str>) -> bool {
 struct AccessCounts {
     reads: usize,
     writes: usize,
+    loop_read: bool,
     loop_written: bool,
 }
 
@@ -814,6 +925,9 @@ fn count_accesses(
             break;
         }
         let kind = graph.kind(&stmt);
+        // While/until conditions are evaluated on every iteration. Counted
+        // loop bounds are evaluated once, outside their own loop body.
+        let repeated = in_loop || matches!(kind, "controls_while" | "repeat_forever_until");
         let mut expr_pending: Vec<String> = graph
             .edges(&stmt)
             .iter()
@@ -824,7 +938,9 @@ fn count_accesses(
             if graph.kind(&expr_id) == "variables_get" {
                 let name = graph.field(&expr_id, "variable");
                 if candidate_set.contains(name) {
-                    counts.entry(name.to_owned()).or_default().reads += 1;
+                    let entry = counts.entry(name.to_owned()).or_default();
+                    entry.reads += 1;
+                    entry.loop_read |= repeated;
                 }
             }
             for edge in graph.edges(&expr_id) {
@@ -1377,7 +1493,7 @@ fn fresh_shadow_name(used_names: &mut HashSet<String>, next_id: &mut usize) -> S
     }
 }
 
-/// 对整份报告跑全局写下沉，返回成功下沉的全局变量个数。
+/// 对整份报告跑全局写下沉与同步接收脚本只读缓存，返回成功创建的影子变量数。
 pub fn sink_globals(report: &mut Value) -> usize {
     let initial: BTreeSet<String> = report
         .get("initialValues")
@@ -1386,7 +1502,7 @@ pub fn sink_globals(report: &mut Value) -> usize {
         .unwrap_or_default();
     let mut workspaces = Vec::new();
     collect(report, false, &mut workspaces);
-    let analyzed = analyze_workspaces(&workspaces);
+    let analyzed = analyze_workspaces(&workspaces, report);
     if analyzed.analysis.candidates_by_root.is_empty() {
         return 0;
     }
@@ -1431,7 +1547,15 @@ pub fn sink_globals(report: &mut Value) -> usize {
 
         let chosen: Vec<String> = candidates
             .into_iter()
-            .filter(|name| counts.get(name).is_some_and(profitable))
+            .filter(|name| {
+                counts.get(name).is_some_and(|c| {
+                    if analyzed.listener_reads.contains(name) {
+                        c.writes == 0 && c.loop_read
+                    } else {
+                        profitable(c)
+                    }
+                })
+            })
             .collect();
         if chosen.is_empty() {
             continue;
