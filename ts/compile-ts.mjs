@@ -7614,12 +7614,62 @@ class WorkspaceCompiler {
     return this.compileExpressionCall(bitwisePlan(operator, left, right, constantNumber).expression, parentId);
   }
 
+  // A KN logic socket can evaluate both inputs. Only use it for comparisons
+  // of plain reads, never a guarded property/index access, random or a call
+  // with effects. A TS annotation alone cannot prove the run-time shape.
+  directPredicateRead(raw, conditional) {
+    const { node, depth } = this.resolveBindingWithDepth(raw);
+    if (ts.isNumericLiteral(node) || ts.isStringLiteral(node)
+      || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(node.kind)) return true;
+    if (ts.isIdentifier(node) && (this.functionParams?.has(node.text) || this.lookupRangeBinding(node.text))) return true;
+    // The assembler keeps a template's private variables unless the program
+    // registers sprites or screens. Even a plain name can then resolve to an
+    // out-of-scope variable. Don't move such reads onto a short-circuited path.
+    if (conditional && !this.inSprite && !this.resources.sprites.length && !this.resources.screens.length) return false;
+    if (ts.isIdentifier(node)) return !this.arrayVariables.has(node.text);
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)
+      || !this.isCheapPureExpression(node, depth)) return false;
+    // Library wrappers around a named global read also become variables_get.
+    const fn = this.inlineFunctions.get(node.expression.text);
+    const body = fn && this.analyzeInlineExpressionBody(fn);
+    if (fn && (!body || body.hasBodyLocals || node.arguments.length !== fn.params.length)) return false;
+    const call = fn ? stripParens(body.result) : node;
+    return ts.isCallExpression(call) && ts.isIdentifier(call.expression)
+      && call.expression.text === "getVar" && call.arguments.length === 1
+      && !this.inlineFunctions.has("getVar") && !this.functionProcedures.has("getVar")
+      && node.arguments.every(arg => {
+        const { node: value } = this.resolveBindingWithDepth(arg, depth);
+        return ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value);
+      });
+  }
+
+  directPredicate(raw, conditional = false) {
+    const node = stripParens(raw);
+    if (!ts.isBinaryExpression(node)) return false;
+    const op = node.operatorToken.kind;
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+      return this.directPredicate(node.left, conditional) && this.directPredicate(node.right, true);
+    }
+    return nativeBinaryExpressionSpec(op)?.type === "logic_compare"
+      && this.directPredicateRead(node.left, conditional) && this.directPredicateRead(node.right, conditional)
+      && this.isCheapPureExpression(node);
+  }
+
   compileNativeBinaryExpression(expression, parentId) {
     const operator = expression.operatorToken.kind;
     if (operator === ts.SyntaxKind.EqualsToken || operator === ts.SyntaxKind.CommaToken || bitwiseAssignments.has(operator)) {
       this.unsupported(expression, "Assignment/comma values in this position are not supported; split them into separate statements in the same branch or loop body");
     }
     if (operator === ts.SyntaxKind.AmpersandAmpersandToken || operator === ts.SyntaxKind.BarBarToken) {
+      if (this.target.name === "kitten-n"
+        && ["controls_if", "logic_negate", "logic_operation", "wait_until", "repeat_forever_until"].includes(this.blocks[parentId]?.type)
+        && this.directPredicate(expression)) {
+        const id = this.addBlock({ type: "logic_operation", parent_id: parentId,
+          fields: { type: operator === ts.SyntaxKind.AmpersandAmpersandToken ? "and" : "or" }, is_output: true });
+        this.connectInput(id, this.compileExpression(expression.left, id), "A", "value");
+        this.connectInput(id, this.compileExpression(expression.right, id), "B", "value");
+        return id;
+      }
       return lazyChoice(this, expression.left,
         operator === ts.SyntaxKind.AmpersandAmpersandToken ? expression.right : null,
         operator === ts.SyntaxKind.AmpersandAmpersandToken ? null : expression.right, parentId);
