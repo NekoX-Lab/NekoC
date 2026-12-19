@@ -1,11 +1,14 @@
-//! Batch numeric list initialization in KN. The player notifies the stage on
-//! each mutation of a named list. `text_split` produces a temporary list of
-//! numbers and `list_copy` replaces the contents of the original list once.
+//! Batch list writes in KN. The player notifies the stage on every mutation
+//! of a named list. Build a temporary list with `text_split` or a private
+//! loop, then `list_copy` the result into the original list once.
+mod buffer;
+
 use super::Graph;
+use super::cse::collect_used_names;
 use super::effects::{is_direct_list_input, static_list_name};
 use super::storage::{
     ExclusiveProcMap, Workspace, collect, collect_exclusive_procs, has_mirror_block,
-    is_non_concurrent_hat, subtree, write_back,
+    is_non_concurrent_hat, promotable_variables, subtree, write_back,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
@@ -370,9 +373,8 @@ fn install(g: &mut Graph, id: &str, fills: &[Fill]) {
     }
 }
 
-/// Match complete, unconditional fill loops directly inside an event's warp.
-/// Keep the original loop as the fallback for persisted or prefilled lists.
-pub fn initialize_lists(report: &mut Value) -> usize {
+/// Return the number of precomputed loops and the number of dynamic buffers.
+pub fn batch_list_writes(report: &mut Value) -> (usize, usize) {
     let mut workspaces = Vec::new();
     collect(report, false, &mut workspaces);
     if has_mirror_block(&workspaces)
@@ -383,23 +385,21 @@ pub fn initialize_lists(report: &mut Value) -> usize {
                 .any(|id| matches!(ws.graph.kind(id), "tell" | "sync_tell"))
         })
     {
-        return 0;
+        return (0, 0);
     }
     let mut owners = None;
     let mut plans = Vec::new();
+    let mut buffers = Vec::new();
     let mut budget = TEXT_BUDGET;
     // Check each destination once even if several loops fill the same list.
     let mut private = std::collections::BTreeMap::new();
     for (idx, ws) in workspaces.iter().enumerate() {
-        if ws.procedure {
-            continue;
-        }
         let g = &ws.graph;
         for root in g.roots() {
-            if !is_non_concurrent_hat(g.kind(&root)) {
+            if !ws.procedure && !is_non_concurrent_hat(g.kind(&root)) {
                 continue;
             }
-            let script = (idx, root.clone());
+            let key = (idx, root.clone());
             for warp in subtree(g, &root) {
                 if g.kind(&warp) != "warp" {
                     continue;
@@ -411,17 +411,45 @@ pub fn initialize_lists(report: &mut Value) -> usize {
                         break;
                     }
                     next = g.next(id);
-                    let Some(fills) = plan(g, id, budget) else {
+                    if !matches!(g.kind(id), "repeat_n_times" | "traverse_number") {
                         continue;
+                    }
+                    let fills = if ws.procedure {
+                        None
+                    } else {
+                        plan(g, id, budget)
                     };
+                    let buffer = if fills.is_none() && buffers.len() < 32 {
+                        buffer::plan(g, id)
+                    } else {
+                        None
+                    };
+                    if fills.is_none() && buffer.is_none() {
+                        continue;
+                    }
                     let owners = owners.get_or_insert_with(|| collect_exclusive_procs(&workspaces));
-                    if fills.iter().all(|f| {
+                    let script = if ws.procedure {
+                        let Some(owner) = owners.proc_to_owner.get(&key) else {
+                            continue;
+                        };
+                        owner
+                    } else {
+                        &key
+                    };
+                    let mut allowed = |target: &Target| {
                         *private
-                            .entry((script.clone(), f.target.clone()))
-                            .or_insert_with(|| private_to(&workspaces, owners, &script, &f.target))
-                    }) {
+                            .entry((script.clone(), target.clone()))
+                            .or_insert_with(|| private_to(&workspaces, owners, script, target))
+                    };
+                    if let Some(fills) = fills
+                        && fills.iter().all(|f| allowed(&f.target))
+                    {
                         budget -= fills.iter().map(|f| f.text.len()).sum::<usize>();
                         plans.push((idx, id.to_owned(), fills));
+                    } else if let Some(buf) = buffer
+                        && allowed(&Target::List(buf.name.clone()))
+                    {
+                        buffers.push((idx, id.to_owned(), buf));
                     }
                 }
             }
@@ -430,8 +458,32 @@ pub fn initialize_lists(report: &mut Value) -> usize {
     for (idx, id, fills) in &plans {
         install(&mut workspaces[*idx].graph, id, fills);
     }
-    if !plans.is_empty() {
+    if !buffers.is_empty() {
+        let initial: BTreeSet<_> = report
+            .get("initialValues")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|m| m.keys().cloned())
+            .collect();
+        let mut names = collect_used_names(&initial, &workspaces);
+        let mut fresh = (0..)
+            .map(|n| format!("__nekoc_ts_buffer_{n}"))
+            .filter(|n| names.insert(n.clone()));
+        let mut temps = Vec::new();
+        for (idx, id, buf) in &buffers {
+            let var = fresh.next().unwrap();
+            buffer::install(&mut workspaces[*idx].graph, id, buf, &var);
+            temps.push(var);
+        }
+        // A global variable assignment can copy a list. The fallback must
+        // keep the original by reference, so require script storage.
+        let promoted = promotable_variables(&initial, &workspaces);
+        if !temps.iter().all(|name| promoted.contains(name)) {
+            return (0, 0);
+        }
+    }
+    if !plans.is_empty() || !buffers.is_empty() {
         write_back(report, &mut workspaces.iter_mut());
     }
-    plans.len()
+    (plans.len(), buffers.len())
 }
