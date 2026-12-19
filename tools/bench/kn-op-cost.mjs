@@ -59,6 +59,16 @@ export const CASES = {
   listReplace: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("a[1] = i;")} total = a[1];`, total: N - 1 },
   listLength: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a.length < 0) { total = 1; }")} total = a.length;`, total: 4 },
   listInsert: { body: `const a: number[] = []; ${loop("a.unshift(i);")} total = a.length;`, total: N },
+  arraySearch: { globals: ["xs: number[] = []"], body: `warp(() => {
+    for (let i = 0; i < 128; i++) xs.push(i * 2);
+    let s = 0;
+    for (let j = 0; j < 500; j++) { s += xs.indexOf(j % 257); if (xs.includes(j)) s++; }
+    total = s;
+  });`, total: 15387 },
+  arrayWords: { globals: ['words = ["alpha", "beta", "gamma", "delta", "zeta", "mu", "eta", "theta", "iota", "kappa"]'],
+    body: `warp(() => { let s = 0; for (let i = 0; i < 4500; i++) {
+      if (words.includes("iota")) s += words.indexOf("theta");
+    } total = s; });`, total: 31500 },
   // 每轮重新声明一次脚本变量（声明会把值重置为 0），再写一次。
   scriptDecl: { body: loop('scriptVars("y"); setVar("LOCAL_y", i); total += i * 2;'), total: sum, script: true },
   // 编译成自制积木的函数（多处 return），过程内有一个局部变量。

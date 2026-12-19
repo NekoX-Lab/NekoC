@@ -113,7 +113,7 @@ onStart(() => {
   const a: number[] = [1, 2, 3, 4];
   const b = a.map(x => x * 2);
   const s = b.reduce((acc, x) => acc + x, 0);
-  if (b.includes(4)) total = s;
+  if (b.includes(4, 1)) total = s;
 });`);
   assert.ok(!report.procedures.some(p => p.name.endsWith("(implementation)")));
   assert.ok(!report.procedures.some(p => p.params.some(q => q.name === "__nekocFrame")));
@@ -124,6 +124,64 @@ onStart(() => {
   assert.ok(typesOf(mapProc.workspaceData).includes("script_variables"));
   assert.ok(typesOf(reduceProc.workspaceData).includes("script_variables"));
   assert.ok(typesOf(incProc.workspaceData).includes("script_variables"));
+});
+
+const searchSource = `let total = 0;
+const a = [3, 1, 3, 7];
+const words = ["", "2", "02"];
+onStart(() => {
+  if (a.includes(7) && !a.includes(8) && words.includes("02")) {
+    total = a.indexOf(3) * 100 + a.indexOf(7, 0) * 10 + a.indexOf(8) + words.indexOf("02");
+  }
+  for (let i = 0; i < 4; i++) if (a.includes(i)) total += a.indexOf(i);
+});`;
+
+test("单脚本从头查找直接使用 KN 列表积木，省去未调用的辅助过程", () => {
+  const report = compile(searchSource);
+  const types = [report.workspaceData, ...report.procedures.map(p => p.workspaceData)].flatMap(typesOf);
+  assert.equal(types.filter(k => k === "list_is_exist").length, 4);
+  assert.equal(types.filter(k => k === "list_index_of").length, 5);
+  assert.ok(!report.procedures.some(p => /^__(?:arr|str)_/.test(p.name)));
+});
+
+vmTest("原生查找保留首次命中、未命中、零基下标与严格相等", searchSource, { total: 32 });
+
+test("非零起点、可能为 NaN 的 includes 和并发脚本保留循环查找", () => {
+  for (const source of [
+    "const a = [1]; let n = 1; onStart(() => { console.log(a.includes(n)); });",
+    "const a = [1]; onStart(() => { console.log(a.includes(1, -1)); });",
+    "const a = [1]; onStart(() => { console.log(a.includes(1)); }); onStart(() => { a.push(2); });",
+  ]) {
+    const report = compile(source);
+    assert.ok(report.procedures.some(p => p.name === "__arr_includes"), source);
+    assert.ok(!report.procedures.some(p => p.name.startsWith("__str_")), source);
+  }
+});
+
+vmTest("动态数值查找区分 NaN、无穷和普通数字", `
+const a = [2, 0 / 0, 1 / 0]; let n = 2; let bits = 0;
+onStart(() => {
+  if (a.includes(n)) bits += 1;
+  n = 0 / 0; if (a.includes(n)) bits += 2;
+  n = 1 / 0; if (a.includes(n)) bits += 4;
+  n = 3; if (a.includes(n)) bits += 8;
+});`, { bits: 7 });
+
+vmTest("查找接收者和参数各求值一次并保持顺序，includes 对 NaN 使用 SameValueZero", `
+const xs = [2, 5, 0 / 0]; let order = 0; let match = 0; let index = 0;
+function get(): number[] { order = order * 10 + 1; return xs; }
+function search(): number { order = order * 10 + 2; return 5; }
+onStart(() => {
+  index = get().indexOf(search());
+  if (xs.includes(0 / 0) && xs.indexOf(0 / 0) === -1) match = 1;
+});`, { order: 12, match: 1, index: 1 });
+
+test("共享辅助过程按实际调用传递保留，用户同名函数始终保留", () => {
+  const report = compile(`function __arr_includes(n: number): number { let v = n; return v + 1; }
+    let result = ""; onStart(() => { result = "abc".toUpperCase(); });`);
+  const names = new Set(report.procedures.map(p => p.name));
+  assert.ok(names.has("__str_toUpperCase") && names.has("__str_indexOf") && names.has("__str_range"));
+  assert.ok(names.has("__arr_includes"));
 });
 
 test("递归经回调重入与嵌套回调捕获外层局部时仍保留帧列表", () => {
