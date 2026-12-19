@@ -54,6 +54,13 @@ export const CASES = {
   call: { functions: "function f(x: number): number { if (x < 0) { return 0; } return x * 2; }", body: loop("total += f(i);"), total: sum },
   inlineTemp: { body: loop("const x = i; if (x < 0) { total += 0; } else { total += x * 2; }"), total: sum },
   listPush: { body: `const a: number[] = []; ${loop("a.push(i * 2);")} total = a.length;`, total: N },
+  // 字符串查找和拆分，输入在循环外创建。
+  textSearch: { globals: [`content = "127.001.008-${"abca".repeat(12)}--KN-世界"`],
+    body: `warp(() => { let s = 0; for (let i = 0; i < 700; i++) s += content.indexOf("KN"); total = s; });`, total: 43400 },
+  textLastSearch: { globals: [`content = "0007aaabaaaa--${"abc".repeat(21)}--世界"`],
+    body: `warp(() => { let s = 0; for (let i = 0; i < 700; i++) s += content.lastIndexOf("aaa", 76 - i % 5); total = s; });`, total: 6300 },
+  textSplit: { globals: [`content = "${"x-y-z-q-".repeat(9)}-a"`],
+    body: `warp(() => { let s = 0; for (let i = 0; i < 600; i++) { const items = content.split("-"); s += items.length; } total = s; });`, total: 22800 },
   // 列表读写（列表只建一次，循环里只做被测操作）。
   listItem: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a[1] < 0) { total = 1; }")} total = a[1];`, total: 2 },
   listReplace: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("a[1] = i;")} total = a[1];`, total: N - 1 },
