@@ -5,6 +5,7 @@ import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import vm from "node:vm";
 import { CompileError, compileFile } from "../ts/compile-ts.mjs";
+import { assertJsLogs } from "./ts-runtime.mjs";
 
 const fixture = readFileSync(new URL("./fixtures/ts-share-objects.ts", import.meta.url), "utf8");
 
@@ -70,6 +71,40 @@ function assertOfficialObjectLowering(report) {
     "object properties must allocate/update the global list heap");
   return blocks;
 }
+
+test("KN heap positions use the handle directly or add a single slot offset", () => {
+  const source = `const pt = { x: 3, y: 4 }; onStart(() => {
+    pt.x++; pt.y += 2; console.log(pt.x, pt.y);
+  });`;
+  const { blocks, connections } = compileSource(source).workspaceData;
+  const input = (block, name) => blocks[Object.keys(connections[block.id])
+    .find(id => connections[block.id][id].input_name === name)];
+  const positions = Object.values(blocks)
+    .filter(b => b.type === "list_item" || b.type === "replace_list_item")
+    .map(b => input(b, "list_index"));
+  assert.equal(positions.length, 6);
+  assert.equal(positions.filter(b => b.type === "variables_get").length, 3);
+  for (const index of positions.filter(b => b.type !== "variables_get")) {
+    assert.equal(index.type, "math_arithmetic");
+    assert.equal(index.fields.type, "add");
+    assert.equal(input(index, "A").type, "variables_get");
+    assert.equal(input(index, "B").fields.NUM, "1");
+  }
+  assertJsLogs(source);
+});
+
+test("heap offsets preserve receiver evaluation, aliases and ordinary array indexing", () => {
+  assertJsLogs(`const a = { x: 1, y: 7, z: 10 };
+    const b = { x: 2, y: 9, z: 20 };
+    let current = a; let calls = 0;
+    function receiver() { calls++; return current; }
+    function switchToB(): number { current = b; return 3; }
+    onStart(() => {
+      receiver().z += switchToB();
+      const values = [11, 22, 33];
+      console.log(calls, a.z, b.z, current === b, receiver().x, calls, values[a.x - 1]);
+    });`);
+});
 
 function assertRejected(source, message) {
   assert.throws(() => compileSource(source), error => {
