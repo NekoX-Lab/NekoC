@@ -106,6 +106,43 @@ test("KN fixed slots accept local literals and write-only positions in long arra
     }); });`, 2, ["0 692 63"]);
 });
 
+test("KN caches read-only positions, last and length without writing back", () => {
+  for (const [source, count, logs] of [
+    [`const a = [1, 2, 3, 4]; let total = 0;
+      onStart(() => { warp(() => {
+        for (let i = 0; i < 16; i++) total += a[1] + a[a.length - 1] + a.length;
+        console.log(total);
+      }); });`, 3, ["160"]],
+    [`const a = [1, 2]; let total = 0;
+      onStart(() => { repeatTimes(2, () => { a.push(4); warp(() => {
+        for (let i = 0; i < 8; i++) total += a[a.length - 1] + a.length;
+      }); }); console.log(total); });`, 2, ["120"]],
+    [`let total = 0; onStart(() => { warp(() => {
+      const a = [5, 6]; for (let i = 0; i < 16; i++) total += a[0] + a[0];
+      console.log(total);
+    }); });`, 1, ["160"]],
+  ]) {
+    const result = check(source, 0, logs);
+    assert.equal(result.slots, count, source);
+    assert.equal(result.replaces.length, 0);
+    assert.equal(check(source, 0, logs, false).slots, 0);
+  }
+});
+
+test("KN does not split a last-item read from a write to the same position", () => {
+  fixed(`const a = [1, 2]; let sum = 0;
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 16; i++) { a[1] = i; sum += a[a.length - 1]; }
+      console.log(sum, a[1]);
+    }); });`, 0, ["120 15"]);
+  fixed(`const a = [1, 2]; let sum = 0; onStart(() => { warp(() => {
+    for (let i = 0; i < 16; i++) sum += a[i % 2];
+  }); });`, 0);
+  fixed(`const a: number[] = []; let sum = 0; onStart(() => { warp(() => {
+    for (let i = 0; i < 16; i++) sum += a[a.length - 1];
+  }); });`, 0);
+});
+
 test("KN fixed slots require stable bounds, unique ownership and unconditional execution", () => {
   const loop = `for (let i = 0; i < 16; i++) a[0] = a[0] + 1;`;
   for (const program of [
