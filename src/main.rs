@@ -774,6 +774,12 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
                         stats["hoisted"],
                         stats["scriptVariables"]
                     );
+                    if let Some(count) = stats.get("indexReductions") {
+                        eprintln!("KN integer index reductions: {count}");
+                    }
+                    if let Some(count) = stats.get("bulkFills") {
+                        eprintln!("KN bulk list initializers: {count}");
+                    }
                 }
             } else {
                 nekoc::bcmkn_compiler::compile_ts_bcmkn(input, template, &out)?;
