@@ -94,7 +94,7 @@ pub fn optimize_report_for_kn(report: &Value) -> Value {
     let dead_stores = crate::mir::constprop::eliminate_dead_stores(&mut report);
     let sunk = crate::mir::sink::sink_globals(&mut report);
     // Check list ownership before LICM or CSE introduces new reference aliases.
-    let (bulk_fills, buffered) = crate::mir::bulk::batch_list_writes(&mut report);
+    let (bulk_fills, buffered, slots) = crate::mir::bulk::batch_list_writes(&mut report);
     let mut hoisted = crate::mir::hoist::hoist_warp_reads(&mut report);
     let cse = crate::mir::cse::eliminate_common_subexpressions(&mut report);
     hoisted += crate::mir::hoist::hoist_warp_reads(&mut report);
@@ -118,6 +118,9 @@ pub fn optimize_report_for_kn(report: &Value) -> Value {
         }
         if buffered != 0 {
             stats.insert("bufferedLists".into(), json!(buffered));
+        }
+        if slots != 0 {
+            stats.insert("scalarSlots".into(), json!(slots));
         }
     }
     report

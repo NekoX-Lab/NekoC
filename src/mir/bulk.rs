@@ -1,7 +1,9 @@
 //! Batch list writes in KN. The player notifies the stage on every mutation
 //! of a named list. Build a temporary list with `text_split` or a private
-//! loop, then `list_copy` the result into the original list once.
+//! loop, then `list_copy` the result into the original list once. For small
+//! sets of in-bounds array positions, keep the values in script variables.
 mod buffer;
+mod slots;
 
 use super::Graph;
 use super::cse::collect_used_names;
@@ -177,7 +179,7 @@ fn plan(g: &Graph, id: &str, mut budget: usize) -> Option<Vec<Fill>> {
     (!fills.is_empty()).then_some(fills)
 }
 
-// A top-level `const a = []` may be in the frontend's separate startup
+// A top-level array literal may be in the frontend's separate startup
 // script. Only admit the straight-line initializer, before the ready flag.
 fn fresh_setup(g: &Graph, root: &str, target: &str) -> bool {
     let mut cursor = g.next(root);
@@ -197,7 +199,7 @@ fn fresh_setup(g: &Graph, root: &str, target: &str) -> bool {
             if number(g, value) != Some(0) {
                 return false;
             }
-        } else if g.kind(value) != "temporary_list" || !g.edges(value).is_empty() {
+        } else if g.kind(value) != "temporary_list" || !slots::literal_items(g, value) {
             return false;
         }
         found |= stmt == target;
@@ -373,8 +375,8 @@ fn install(g: &mut Graph, id: &str, fills: &[Fill]) {
     }
 }
 
-/// Return the number of precomputed loops and the number of dynamic buffers.
-pub fn batch_list_writes(report: &mut Value) -> (usize, usize) {
+/// Count precomputed loops, dynamic buffers and scalarized array positions.
+pub fn batch_list_writes(report: &mut Value) -> (usize, usize, usize) {
     let mut workspaces = Vec::new();
     collect(report, false, &mut workspaces);
     if has_mirror_block(&workspaces)
@@ -385,11 +387,13 @@ pub fn batch_list_writes(report: &mut Value) -> (usize, usize) {
                 .any(|id| matches!(ws.graph.kind(id), "tell" | "sync_tell"))
         })
     {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let mut owners = None;
     let mut plans = Vec::new();
     let mut buffers = Vec::new();
+    let mut fixed = Vec::new();
+    let mut slot_count = 0;
     let mut budget = TEXT_BUDGET;
     // Check each destination once even if several loops fill the same list.
     let mut private = std::collections::BTreeMap::new();
@@ -425,6 +429,15 @@ pub fn batch_list_writes(report: &mut Value) -> (usize, usize) {
                         None
                     };
                     if fills.is_none() && buffer.is_none() {
+                        if !ws.procedure
+                            && slot_count < 32
+                            && let Some(p) = slots::plan(g, id)
+                            && slot_count + p.len() <= 32
+                            && p.private(&workspaces, idx, &root, id)
+                        {
+                            slot_count += p.len();
+                            fixed.push((idx, id.to_owned(), p));
+                        }
                         continue;
                     }
                     let owners = owners.get_or_insert_with(|| collect_exclusive_procs(&workspaces));
@@ -458,7 +471,7 @@ pub fn batch_list_writes(report: &mut Value) -> (usize, usize) {
     for (idx, id, fills) in &plans {
         install(&mut workspaces[*idx].graph, id, fills);
     }
-    if !buffers.is_empty() {
+    if !buffers.is_empty() || !fixed.is_empty() {
         let initial: BTreeSet<_> = report
             .get("initialValues")
             .and_then(Value::as_object)
@@ -475,15 +488,33 @@ pub fn batch_list_writes(report: &mut Value) -> (usize, usize) {
             buffer::install(&mut workspaces[*idx].graph, id, buf, &var);
             temps.push(var);
         }
+        let mut fresh = (0..)
+            .map(|n| format!("__nekoc_ts_slot_{n}"))
+            .filter(|n| names.insert(n.clone()));
+        for (idx, id, plan) in &fixed {
+            let vars: Vec<_> = fresh.by_ref().take(plan.len()).collect();
+            slots::install(&mut workspaces[*idx].graph, id, plan, &vars);
+            temps.extend(vars);
+        }
         // A global variable assignment can copy a list. The fallback must
         // keep the original by reference, so require script storage.
         let promoted = promotable_variables(&initial, &workspaces);
         if !temps.iter().all(|name| promoted.contains(name)) {
-            return (0, 0);
+            // Static fills need no temporaries. Retain their benefit even
+            // when another loop cannot use script storage.
+            if !plans.is_empty() {
+                workspaces.clear();
+                collect(report, false, &mut workspaces);
+                for (idx, id, fills) in &plans {
+                    install(&mut workspaces[*idx].graph, id, fills);
+                }
+                write_back(report, &mut workspaces.iter_mut());
+            }
+            return (plans.len(), 0, 0);
         }
     }
-    if !plans.is_empty() || !buffers.is_empty() {
+    if !plans.is_empty() || !buffers.is_empty() || !fixed.is_empty() {
         write_back(report, &mut workspaces.iter_mut());
     }
-    (plans.len(), buffers.len())
+    (plans.len(), buffers.len(), slot_count)
 }
