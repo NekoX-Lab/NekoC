@@ -84,6 +84,27 @@ export const CASES = {
     body: `warp(() => { let s = 0; for (let i = 0; i < 4500; i++) {
       if (words.includes("iota")) s += words.indexOf("theta");
     } total = s; });`, total: 31500 },
+  mapGet: { body: `warp(() => {
+    const m = new Map<number, number>();
+    for (let i = 0; i < 60; i++) m.set(i, i * 7);
+    let sum = 0;
+    for (let i = 0; i < 400; i++) { const n = m.get(i % 75); if (n !== undefined) sum += n; }
+    total = sum;
+  });`, total: 64050 },
+  setHas: { body: `warp(() => {
+    const seen = new Set<string>();
+    for (let i = 0; i < 60; i++) seen.add("a" + i);
+    let sum = 0;
+    for (let j = 0; j < 400; j++) if (seen.has("a" + (j % 90))) sum += j;
+    total = sum;
+  });`, total: 54660 },
+  mapWalk: { body: `warp(() => {
+    const m = new Map<number, number>();
+    for (let i = 0; i < 100; i++) m.set(i, i + 1);
+    let sum = 0;
+    for (let j = 0; j < 60; j++) for (const [k, v] of m) sum += k + v;
+    total = sum;
+  });`, total: 600000 },
   // 每轮重新声明一次脚本变量（声明会把值重置为 0），再写一次。
   scriptDecl: { body: loop('scriptVars("y"); setVar("LOCAL_y", i); total += i * 2;'), total: sum, script: true },
   // 编译成自制积木的函数（多处 return），过程内有一个局部变量。
