@@ -76,6 +76,17 @@ export const CASES = {
     body: `warp(() => { let s = 0; for (let i = 0; i < 600; i++) { const items = content.split("-"); s += items.length; } total = s; });`, total: 22800 },
   // 列表读写（列表只建一次，循环里只做被测操作）。
   listItem: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a[1] < 0) { total = 1; }")} total = a[1];`, total: 2 },
+  arrayReverse: { globals: ["a: number[] = []"], body: `warp(() => {
+    for (let i = 0; i < 96; i++) a.push(i);
+    let s = 0;
+    for (let k = 0; k < 155; k++) { const b = a.reverse(); s += b[0] + a[3]; }
+    total = s;
+  });`, total: 14817 },
+  arrayFlat: { globals: ["rows = [[1, 2], [], [3], [4, 5, 6, 7, 8], [9, 10], [], [11, 12, 13, 14, 15]]"],
+    body: `warp(() => { let s = 0;
+      for (let k = 0; k < 500; k++) { const b = rows.flat(); s += b[7] + b.length; }
+      total = s;
+    });`, total: 11500 },
   arrayTail: { globals: ["a: number[] = []"], body: `warp(() => {
     let sum = 0;
     for (let i = 0; i < ${N}; i++) { a.push(i); sum += a[a.length - 1]; }
