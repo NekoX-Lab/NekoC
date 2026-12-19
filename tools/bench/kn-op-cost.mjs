@@ -67,6 +67,11 @@ export const CASES = {
     body: `warp(() => { let s = 0; for (let i = 0; i < 700; i++) s += content.indexOf("KN"); total = s; });`, total: 43400 },
   textLastSearch: { globals: [`content = "0007aaabaaaa--${"abc".repeat(21)}--世界"`],
     body: `warp(() => { let s = 0; for (let i = 0; i < 700; i++) s += content.lastIndexOf("aaa", 76 - i % 5); total = s; });`, total: 6300 },
+  textAffix: { globals: [`content = "123abc${"KN~".repeat(14)}#abcabc"`],
+    body: `warp(() => { let s = 0;
+      for (let i = 0; i < 2500; i++) { if (content.startsWith("123")) s++; if (content.endsWith("abc")) s += 2; }
+      total = s;
+    });`, total: 7500 },
   textSplit: { globals: [`content = "${"x-y-z-q-".repeat(9)}-a"`],
     body: `warp(() => { let s = 0; for (let i = 0; i < 600; i++) { const items = content.split("-"); s += items.length; } total = s; });`, total: 22800 },
   // 列表读写（列表只建一次，循环里只做被测操作）。
