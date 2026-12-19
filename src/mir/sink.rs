@@ -584,7 +584,24 @@ fn analyze_workspaces(workspaces: &[Workspace]) -> AnalyzedWorkspaces {
             {
                 // Only the receiver's own globals. A variable also used by a
                 // called procedure or a different receiver remains shared.
-                procs_by_script.insert((ws_idx, root), BTreeSet::new());
+                // An exclusive comparison helper that only reads its arguments
+                // cannot observe them. Flushing all dirty variables before such
+                // a helper would reintroduce global writes on every iteration.
+                let script = (ws_idx, root);
+                let mut helpers = exclusive.exclusive_procs_for(&script);
+                helpers.retain(|p| {
+                    let g = &workspaces[exclusive.valid_procs[p].0].graph;
+                    g.blocks.keys().all(|id| {
+                        let kind = g.kind(id);
+                        (kind.starts_with("procedures_2_def")
+                            || matches!(kind, "procedures_2_return_value" | "controls_if")
+                            || super::effects::is_pure_expr_kind(kind))
+                            && g.field(id, "variable").is_empty()
+                            && g.field(id, "list").is_empty()
+                    })
+                });
+                exclusive.prune_exclusive(&script, &mut helpers);
+                procs_by_script.insert(script, helpers);
             }
         }
     }
@@ -1636,7 +1653,14 @@ pub fn sink_globals(report: &mut Value) -> usize {
                 std::mem::replace(&mut workspaces[ws_idx].graph, trial),
             );
         }
-        let promotable = promotable_variables(&initial, &workspaces);
+        // A receiver's shadows have globally fresh names and never leave its
+        // workspace. Avoid rescanning every other actor for each receiver.
+        let scope = if workspaces[index].graph.kind(root) == "self_listen" {
+            std::slice::from_ref(&workspaces[index])
+        } else {
+            &workspaces
+        };
+        let promotable = promotable_variables(&initial, scope);
         if shadows.iter().all(|s| promotable.contains(s)) {
             sunk += chosen.len();
         } else {
