@@ -780,6 +780,12 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
                     if let Some(count) = stats.get("bulkFills") {
                         eprintln!("KN bulk list initializers: {count}");
                     }
+                    if let Some(count) = stats.get("bufferedLists") {
+                        eprintln!("KN buffered list loops: {count}");
+                    }
+                    if let Some(count) = stats.get("scalarSlots") {
+                        eprintln!("KN scalarized list slots: {count}");
+                    }
                 }
             } else {
                 nekoc::bcmkn_compiler::compile_ts_bcmkn(input, template, &out)?;

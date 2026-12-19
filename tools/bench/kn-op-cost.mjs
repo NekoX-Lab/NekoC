@@ -52,6 +52,14 @@ export const CASES = {
   globalRead4: { globals: ["y = 3"], body: `${loop(`if (${four("y")} < 0) { total = 1; }`)} total = y;`, total: 3 },
   scriptRead4: { body: `scriptVars("y"); setVar("LOCAL_y", 3); ${loop(`if (${four('(scriptVar("y") as number)')} < 0) { total = 1; }`)} total = scriptVar("y") as number;`, total: 3, script: true },
   call: { functions: "function f(x: number): number { if (x < 0) { return 0; } return x * 2; }", body: loop("total += f(i);"), total: sum },
+  nestedWarpCall: {
+    globals: ["hits", "val"],
+    functions: `defineProc("iterate", [], () => { warp(() => {
+      for (let i = 0; i < 3; i++) { hits += 1; val += i; }
+    }); });`,
+    body: `warp(() => { for (let j = 0; j < 4800; j++) { callProc("iterate"); total += val; } });`,
+    total: 34567200,
+  },
   inlineTemp: { body: loop("const x = i; if (x < 0) { total += 0; } else { total += x * 2; }"), total: sum },
   listPush: { body: `const a: number[] = []; ${loop("a.push(i * 2);")} total = a.length;`, total: N },
   // 字符串查找和拆分，输入在循环外创建。
@@ -155,6 +163,10 @@ export const CASES = {
     total = (listLength("left") as number) + (listLength("right") as number)
       + (listItem("right", "any", 4096) as number);
   });`, total: 8192 },
+  listBuffer: { globals: ["start = 13"], body: `warp(() => {
+    for (let i = 0; i < 8000; i++) appendList("values", i / 2 + start);
+    total = (listLength("values") as number) + (listItem("values", "any", 8000) as number);
+  });`, total: 12012.5 },
   classMethod: {
     functions: `class Vec { x = 0; y = 0;
       step(v: number): number {

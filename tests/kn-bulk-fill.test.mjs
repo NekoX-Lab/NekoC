@@ -7,7 +7,7 @@ import test from "node:test";
 const bin = path.resolve("target/debug", process.platform === "win32" ? "nekoc.exe" : "nekoc");
 const env = { ...process.env, NEKOC_FRONTEND: path.resolve("ts") };
 
-function check(source, expectedCopies, expectedLogs, optimize = true) {
+function check(source, expectedCopies, expectedLogs, optimize = true, expectedBuffers) {
   const parent = path.resolve(process.env.NEKOC_SEMANTIC_ARTIFACT_DIR ?? "target");
   mkdirSync(parent, { recursive: true });
   const dir = mkdtempSync(path.join(parent, "kn-fill-"));
@@ -18,23 +18,115 @@ function check(source, expectedCopies, expectedLogs, optimize = true) {
     const options = { env, encoding: "utf8", stdio: "pipe" };
     execFileSync(bin, ["build", input, "-o", output, ...(optimize ? ["--optimize"] : [])], options);
     const project = JSON.parse(readFileSync(output, "utf8"));
-    const pending = Object.values(project.actors.actorsDict).flatMap(actor => actor.nekoBlockJsonList);
+    const pending = [...Object.values(project.actors.actorsDict), ...Object.values(project.procedures.proceduresDict)]
+      .flatMap(owner => owner.nekoBlockJsonList);
     const copies = [];
+    const buffers = [];
+    const slots = [];
+    const replaces = [];
     while (pending.length) {
       const block = pending.pop();
+      if (block.type === "script_variables_param" && block.fields.TEXT.startsWith("__nekoc_ts_slot_")) slots.push(block);
+      if (block.type === "replace_list_item") replaces.push(block);
       if (block.type === "list_copy" && block.inputs.list.type === "text_split") copies.push(block);
+      if (block.type === "list_copy" && block.inputs.list.type === "script_variables_value"
+        && block.inputs.list.fields.TEXT.startsWith("__nekoc_ts_buffer_")) buffers.push(block);
       if (block.next) pending.push(block.next);
       pending.push(...Object.values(block.inputs ?? {}), ...Object.values(block.statements ?? {}));
     }
     assert.equal(copies.length, expectedCopies, source);
+    if (expectedBuffers !== undefined) {
+      assert.equal(buffers.length, expectedBuffers, source);
+      assert.ok(!Object.keys(project.variables.variablesDict).some(id => id.includes("__nekoc_ts_buffer_")));
+    }
     if (expectedLogs) {
       const result = JSON.parse(execFileSync(bin, ["run", output, "--ticks", "600"], options));
       assert.deepEqual(result.logs, expectedLogs);
     }
+    assert.ok(!Object.keys(project.variables.variablesDict).some(id => id.includes("__nekoc_ts_slot_")));
+    return { slots: slots.length, replaces };
   } finally {
     if (!process.env.NEKOC_SEMANTIC_ARTIFACT_DIR) rmSync(dir, { recursive: true, force: true });
   }
 }
+
+function fixed(source, count, logs) {
+  const result = check(source, 0, logs);
+  assert.equal(result.slots, count, source);
+  if (logs) assert.equal(check(source, 0, logs, false).slots, 0);
+  if (count) {
+    assert.ok(result.replaces.length);
+    for (const written of result.replaces) {
+      const value = written.inputs.list_item_value;
+      assert.equal(value.type, "script_variables_value");
+      assert.match(value.fields.TEXT, /^__nekoc_ts_slot_\d+$/);
+    }
+  }
+}
+
+test("KN fixed slots preserve read-after-write order and reload on each invocation", () => {
+  fixed(`const a = [1, 2, 3, 4];
+    onStart(() => { repeatTimes(2, () => { warp(() => {
+      for (let i = 0; i < 10; i++) {
+        a[1] -= i;
+        a[3] = a[1] + a[0];
+        a[1] = a[3] + 1;
+      }
+      console.log(a[0], a[1], a[2], a[3], a.length);
+    }); }); });`, 3, ["1 -23 3 -24 4", "1 -48 3 -49 4"]);
+});
+
+test("KN fixed slots keep compound updates to separate positions and publish before observers", () => {
+  fixed(`const a = [1, 2, 3, 4];
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 32; i++) { a[1] -= i; a[3] -= i % 3; }
+    }); console.log(a[1], a[3]); });`, 2, ["-494 -27"]);
+  fixed(`const a = ["001", "ok"];
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 8; i++) a[0] = a[0] + "1";
+      console.log(a[0], a[1]);
+    }); });`, 1, ["00111111111 ok"]);
+  fixed(`const a = [false, true];
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 9; i++) a[1] = !a[1];
+      console.log(a[0], a[1]);
+    }); });`, 1, ["false false"]);
+});
+
+test("KN fixed slots accept local literals and write-only positions in long arrays", () => {
+  fixed(`onStart(() => { warp(() => {
+    const a = [1, 2, 3];
+    for (let i = 0; i < 8; i++) { a[1] -= i; a[2] = i; }
+    console.log(a[0], a[1], a[2]);
+  }); });`, 2, ["1 -26 7"]);
+  fixed(`const a = [${Array.from({ length: 64 }, (_, i) => i)}];
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 10; i++) a[62] = a[62] + a[63];
+      console.log(a[0], a[62], a[63]);
+    }); });`, 2, ["0 692 63"]);
+});
+
+test("KN fixed slots require stable bounds, unique ownership and unconditional execution", () => {
+  const loop = `for (let i = 0; i < 16; i++) a[0] = a[0] + 1;`;
+  for (const program of [
+    `onStart(() => { ${loop} });`,
+    `onStart(() => { warp(() => { ${loop} }); }); onStart(() => { console.log(a[0]); });`,
+    `onStart(() => { const alias = a; warp(() => { ${loop} }); console.log(alias[0], alias[1]); });`,
+    `onStart(() => { a.pop(); warp(() => { ${loop} }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) a[0] = a[i % 2] + 1; }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) { a[0] = i; if (i === 3) break; } }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) { a[0] = i; wait(0.01); } }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) { a[0] = a[1] + 1; a.push(i); } }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) console.log(a[0]); }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 16; i++) a[2] = i; }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 7; i++) a[0] = i; }); });`,
+    `function observe(): number { console.log(a[0]); return a[1]; }
+     onStart(() => { warp(() => { for (let i = 0; i < 16; i++) a[0] = observe() + 1; }); });`,
+  ]) fixed(`const a = [1, 2]; ${program}`, 0);
+  fixed(`const a = [1, 2]; onStart(() => { warp(() => {
+    repeatTimes(0, () => { a[1] = 0; }); console.log(a[1]);
+  }); });`, 0, ["2"]);
+});
 
 test("KN bulk fill computes a dense numeric sequence and keeps following statements", () => {
   const source = `const a: number[] = [];
@@ -48,6 +140,70 @@ test("KN bulk fill computes a dense numeric sequence and keeps following stateme
   const logs = ["128 2 137 383", "128 5 194 383"];
   check(source, 2, logs);
   check(source, 0, logs, false);
+});
+
+function checkBuffer(source, count, logs) {
+  check(source, 0, logs, true, count);
+  if (logs) check(source, 0, logs, false, 0);
+}
+
+test("dynamic KN writes read back from the buffer and publish before the next statement", () => {
+  checkBuffer(`let sum = 0;
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 32; i++) {
+        appendList("data", (listLength("data") as number) + 10);
+        sum += listItem("data", "any", i + 1) as number;
+      }
+      console.log(sum, listLength("data"), listItem("data", "any", 32));
+    }); });`, 1, ["816 32 41"]);
+});
+
+test("buffered replace on an empty list and prefilled lists keeps original indices", () => {
+  for (const initial of ["", 'appendList("data", 99); appendList("data", 98);']) {
+    checkBuffer(`onStart(() => { warp(() => {
+      ${initial}
+      for (let i = 0; i < 32; i++) replaceListItem("data", "any", 1, i / 2);
+      console.log(listLength("data"), listItem("data", "any", 1),
+        listItem("data", "any", listLength("data")));
+    }); });`, 1, [initial ? "2 15.5 98" : "1 15.5 15.5"]);
+  }
+});
+
+test("a private procedure can reuse a cleared named list on successive calls", () => {
+  checkBuffer(`let acc = 0; let bias = 3;
+    defineProc("rows", [], () => { warp(() => {
+      deleteListItem("values", "all", 1);
+      for (let i = 0; i < 32; i++) {
+        acc = 0; acc += i * 2; acc += bias + 1;
+        appendList("values", acc);
+      }
+    }); });
+    onStart(() => { callProc("rows");
+      console.log(listLength("values"), listItem("values", "any", 32));
+      bias = 9; callProc("rows");
+      console.log(listLength("values"), listItem("values", "any", 32));
+    });`, 1, ["32 66", "32 72"]);
+});
+
+test("dynamic KN buffering avoids escaped or shared lists, nested values and effects", () => {
+  const loop = `for (let i = 0; i < 32; i++) appendList("x", i / 2);`;
+  for (const source of [
+    `onStart(() => { ${loop} });`,
+    `onStart(() => { warp(() => { ${loop} }); }); onStart(() => { console.log(listLength("x")); });`,
+    `defineProc("rows", [], () => { warp(() => { ${loop} }); });
+     onStart(() => { callProc("rows"); }); onKey("49", () => { callProc("rows"); });`,
+    `onStart(() => { const alias = getList("x"); warp(() => { ${loop} }); console.log(alias.length); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 32; i++) appendList("x", getList("y")); }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 32; i++) { appendList("x", i / 2); wait(0.01); } }); });`,
+    `onStart(() => { warp(() => { for (let i = 0; i < 32; i++) { appendList("x", i / 2); deleteListItem("x", "all", 1); } }); });`,
+  ]) checkBuffer(source, 0);
+});
+
+test("a buffer on the first pass appends to the original list on subsequent passes", () => {
+  checkBuffer(`onStart(() => { repeatTimes(2, () => { warp(() => {
+    for (let i = 0; i < 32; i++) { appendList("x", "007"); appendList("x", i === 3); }
+    console.log(listLength("x"), listItem("x", "any", 1), listItem("x", "any", 8));
+  }); }); });`, 1, ["64 007 true", "128 007 true"]);
 });
 
 test("KN bulk fill preserves every append if either list already has items", () => {
