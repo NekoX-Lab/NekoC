@@ -4,14 +4,31 @@ pub(crate) fn text(value: f64) -> String {
     ryu_js::Buffer::new().format(value).to_owned()
 }
 
-pub(crate) fn parse(value: &str) -> f64 {
+fn trim(value: &str) -> &str {
     // ECMAScript WhiteSpace + LineTerminator, not Rust's broader Unicode
     // whitespace set (which also accepts U+0085).
-    let value = value.trim_matches(|c: char| {
+    value.trim_matches(|c: char| {
         matches!(c, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}'
             | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}'
             | '\u{205f}' | '\u{3000}' | '\u{feff}')
-    });
+    })
+}
+
+// KN text_split preserves blanks and non-numeric fields verbatim.
+pub(crate) fn split_number(value: &str) -> Option<f64> {
+    let value = trim(value);
+    if value.is_empty() {
+        return None;
+    }
+    let n = parse_trimmed(value);
+    (!n.is_nan()).then_some(n)
+}
+
+pub(crate) fn parse(value: &str) -> f64 {
+    parse_trimmed(trim(value))
+}
+
+fn parse_trimmed(value: &str) -> f64 {
     if value.is_empty() {
         return 0.0;
     }

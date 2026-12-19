@@ -8,8 +8,8 @@ export function displayInit(width: number, height: number, pixelSize: number, le
   displayConfigure(width, height, pixelSize, left, top, fps);
   warp(() => {
     if (pdCellCount() > 0 && pdCellCount() <= 8192) {
-      copyList(splitText(pdRepeatedColor(0, pdCellCount()), ","), "__pd_back");
-      copyList(splitText(pdRepeatedColor(-1, pdCellCount()), ","), "__pd_front");
+      copyList(splitText(pdRepeatedColor("0", pdCellCount()), ","), "__pd_back");
+      copyList(splitText(pdRepeatedColor("-1", pdCellCount()), ","), "__pd_front");
     } else {
       // Bound the temporary strings even for exceptionally large displays.
       while ((listLength("__pd_back") as number) > 0) deleteListItem("__pd_back", "any", listLength("__pd_back"));

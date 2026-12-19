@@ -619,14 +619,19 @@ impl<'a> Runtime<'a> {
             "text_split" => {
                 let text = eval(input(block, "TEXT_TO_SPLIT")).as_string();
                 let delimiter = eval(input(block, "SPLIT_TEXT")).as_string();
+                let kn = self.project.get("_nekocKitten4").is_none();
+                let token = |s: &str| {
+                    if kn && let Some(n) = crate::js_number::split_number(s) {
+                        return RuntimeValue::Number(n);
+                    }
+                    RuntimeValue::String(s.to_owned())
+                };
                 let items = if delimiter.is_empty() {
                     text.chars()
-                        .map(|value| RuntimeValue::String(value.to_string()))
+                        .map(|c| token(c.encode_utf8(&mut [0; 4])))
                         .collect()
                 } else {
-                    text.split(&delimiter)
-                        .map(|value| RuntimeValue::String(value.to_owned()))
-                        .collect()
+                    text.split(&delimiter).map(token).collect()
                 };
                 RuntimeValue::List(items)
             }

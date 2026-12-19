@@ -14,19 +14,10 @@ export function rgb(red: number, green: number, blue: number): number {
   return pdByte(red) * 65536 + pdByte(green) * 256 + pdByte(blue);
 }
 
-// For whole-frame operations, let KN split ordinary decimal RGB values into
-// numbers. Build exactly count entries with no trailing empty field.
-export function pdRepeatedColor(color: number, count: number): string {
-  let chunk = String(color);
-  let remaining = count;
-  let result = "";
-  while (remaining > 0) {
-    if (remaining % 2 === 1) {
-      if (result === "") result = chunk;
-      else result = join(result, ",", chunk) as string;
-    }
-    remaining = pdFloor(remaining / 2);
-    if (remaining > 0) chunk = join(chunk, ",", chunk) as string;
-  }
-  return result;
+// Build exactly count entries without a trailing delimiter or a mutable
+// reporter frame. Each call doubles the chunk, at most 13 times for 8192 cells.
+export function pdRepeatedColor(chunk: string, count: number): string {
+  if (count <= 1) return chunk;
+  if (count % 2 === 0) return pdRepeatedColor(join(chunk, ",", chunk) as string, count / 2);
+  return join(chunk, ",", pdRepeatedColor(join(chunk, ",", chunk) as string, pdFloor(count / 2))) as string;
 }

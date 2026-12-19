@@ -7,7 +7,7 @@ export function displayClear(color: number): void {
     if (pdCellCount() >= 16 && pdCellCount() <= 8192 && pdCellCount() === listLength("__pd_back")
         && pdState("__pd_fill_color") >= 0 && pdState("__pd_fill_color") <= 16777215
         && pdState("__pd_fill_color") === pdFloor(pdState("__pd_fill_color"))) {
-      copyList(splitText(pdRepeatedColor(pdState("__pd_fill_color"), pdCellCount()), ","), "__pd_back");
+      copyList(splitText(pdRepeatedColor(String(pdState("__pd_fill_color")), pdCellCount()), ","), "__pd_back");
     } else {
       for (let pdClearIndex = 1; pdClearIndex <= pdCellCount(); pdClearIndex++) {
         replaceListItem("__pd_back", "any", pdClearIndex, pdState("__pd_fill_color"));

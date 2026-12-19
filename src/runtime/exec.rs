@@ -174,12 +174,17 @@ impl<'a> super::Thread<'a> {
                 self.advance(runtime, block.get("next"));
             }
             "list_copy" => {
-                let source_id = self.eval(runtime, input(block, "list")).as_string();
+                let source = self.eval(runtime, input(block, "list"));
                 let target_id = self.eval(runtime, input(block, "target_list")).as_string();
-                let value = runtime
-                    .variable(&source_id, Some(&self.owner_id))
-                    .cloned()
-                    .unwrap_or(RuntimeValue::List(Vec::new()));
+                // A list reporter already supplies the value. Only named
+                // sources (pure_list_get) require an additional lookup.
+                let value = match source {
+                    RuntimeValue::List(_) => source,
+                    other => runtime
+                        .variable(&other.as_string(), Some(&self.owner_id))
+                        .cloned()
+                        .unwrap_or(RuntimeValue::List(Vec::new())),
+                };
                 runtime.set_variable(&target_id, &self.owner_id, value)?;
                 self.advance(runtime, block.get("next"));
             }
