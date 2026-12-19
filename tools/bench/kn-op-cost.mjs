@@ -87,6 +87,11 @@ export const CASES = {
     total: 6 - N * (N - 1) / 2 - Math.floor(N / 11) * 55 - (N % 11) * (N % 11 - 1) / 2 },
   listLength: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a.length < 0) { total = 1; }")} total = a.length;`, total: 4 },
   listInsert: { body: `const a: number[] = []; ${loop("a.unshift(i);")} total = a.length;`, total: N },
+  arrayReads: { globals: ["xs = [1, 2, 3, 4]"], body: `warp(() => {
+    let sum = 0;
+    for (let i = 0; i < 10000; i++) sum += xs[1] + xs[xs.length - 1] + xs.length;
+    total = sum;
+  });`, total: 100000 },
   arraySearch: { globals: ["xs: number[] = []"], body: `warp(() => {
     for (let i = 0; i < 128; i++) xs.push(i * 2);
     let s = 0;
