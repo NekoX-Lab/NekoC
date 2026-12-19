@@ -85,6 +85,23 @@ export const CASES = {
   });`, total: 127 * 63 + N * (N - 1) / 2 },
   arrayCompound: { globals: ["xs = [1, 2, 3, 4]"], body: `${loop("xs[1] -= i; xs[3] -= i % 11;")} total = xs[1] + xs[3];`,
     total: 6 - N * (N - 1) / 2 - Math.floor(N / 11) * 55 - (N % 11) * (N % 11 - 1) / 2 },
+  arrayStep: { globals: ["a: number[] = []"], body: `warp(() => {
+    for (let i = 0; i < 1024; i++) a.push(i % 7);
+    let s = 0;
+    for (let r = 0; r < 80; r++) for (let k = 0; k < 256; k++) s += a[k * 4];
+    total = s;
+  });`, total: 61280 },
+  matrix32: { globals: ["a: number[] = []", "b: number[] = []", "c: number[] = []"], body: `warp(() => {
+    for (let i = 0; i < 1024; i++) { a.push(i % 7); b.push(i % 3); }
+    let s = 0;
+    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+      let dot = 0;
+      for (let k = 0; k < 32; k++) dot += a[y * 32 + k] * b[k * 32 + x];
+      c[y * 32 + x] = dot;
+      s += dot;
+    }
+    total = s;
+  });`, total: 98059 },
   listLength: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a.length < 0) { total = 1; }")} total = a.length;`, total: 4 },
   listInsert: { body: `const a: number[] = []; ${loop("a.unshift(i);")} total = a.length;`, total: N },
   arraySearch: { globals: ["xs: number[] = []"], body: `warp(() => {
