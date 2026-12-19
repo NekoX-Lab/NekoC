@@ -14,9 +14,88 @@ const scriptName = block => {
   try { return JSON.parse(block.fields.variable).name; } catch { return undefined; }
 };
 
+test("KN 整数累加只保留原顺序的增减和各自的右值", () => {
+  const report = compile(`let out = 0;
+    onStart(() => { warp(() => {
+      let s = -3, n = 0;
+      for (let i = 9; i >= -1; i -= 2) { s += i; ++n; s -= 2; n++; s -= i; }
+      out = s + n;
+    }); });`);
+  const ws = report.workspaceData;
+  const changes = blockList(ws).filter(b => b.type === "change_variables");
+  assert.deepEqual(changes.map(b => b.fields.method), ["increase", "increase", "decrease", "increase", "decrease"]);
+  assert.deepEqual(changes.map(b => b.fields.variable.split("_").at(-1)), ["s", "n", "s", "n", "s"]);
+  for (let i = 1; i < changes.length; i++) {
+    assert.equal(ws.connections[changes[i - 1].id][changes[i].id].type, "next");
+  }
+  assert.deepEqual(changes.map(b => {
+    const inputs = Object.entries(ws.connections[b.id]).filter(([, edge]) => edge.type === "input");
+    assert.equal(inputs.length, 1);
+    const [[id, edge]] = inputs;
+    assert.equal(edge.input_name, "value");
+    assert.equal(ws.blocks[id].parent_id, b.id);
+    return ws.blocks[id].fields.NUM ?? ws.blocks[id].type;
+  }), ["traverse_number_value", "1", "2", "1", "traverse_number_value"]);
+  assert.equal(blockTypes(ws).filter(t => t === "math_arithmetic").length, 1);
+  assert.ok(Object.keys(report.sourceMap).every(id => ws.blocks[id]));
+});
+
+test("KN 整数累加保留过程内官方脚本变量描述符", () => {
+  const report = compile(`let out = 0;
+    function sum() { let s = 0; for (let i = 0; i < 20000; i++) s += i; return s; }
+    onStart(() => { out = sum(); });`);
+  const blocks = blockList(report.procedures.find(p => p.name === "sum").workspaceData);
+  const change = blocks.find(b => b.type === "change_variables");
+  const name = blocks.find(b => b.type === "script_variables_param").fields.TEXT;
+  assert.deepEqual(JSON.parse(change.fields.variable), { name, type: "NEKO_SCRIPT_VARIABLE_TYPE-957f2554-87af" });
+  assert.equal(blocks.find(b => b.type === "variables_set").fields.variable, change.fields.variable);
+  assert.equal(blocks.filter(b => b.type === "script_variables_value").length, 1);
+});
+
+test("KN 整数累加允许紧邻的 warp 入口，到安全整数上界为止", () => {
+  for (const [init, expected] of [["9007199254740990", 1], ["9007199254740991", 0]]) {
+    const ws = compile(`onStart(() => {
+      let s = ${init}; warp(() => { for (let i = 0; i < 1; i++) s++; });
+    });`).workspaceData;
+    assert.equal(blockTypes(ws).filter(t => t === "change_variables").length, expected);
+  }
+});
+
+test("KN 整数累加无法证明每一步安全时保留原表达式", () => {
+  for (const [init, body, limit = "4"] of [
+    ['"x"', "s += i"], ["0", 's += "x"'], ["true", "s++"], ["NaN", "s++"], ["Infinity", "s -= i"], ["-0", "s++"],
+    ["0.5", "s += 1"], ["0", "s += 0.1"], ["0", "s -= -0"], ["0", "s += 0 / 0"],
+    ["0", "s += Math.random()"], ["0", "s += s"], ["0", "s += i + 1"], ["0", "s = i + s"],
+    ["0", "s++; s = 0.5"], ["0", "if (i > 1) s++"], ["0", "s += i", "getVar('n') as number"],
+    ["9007199254740990", "s++; s++; s -= 1", "1"], ["0", "s += i", "1000000000"], ["0", "s++", "4294967296"],
+  ]) {
+    const source = `onStart(() => { let s = ${init}; for (let i = 0; i < ${limit}; i++) { ${body}; } });`;
+    const types = blockTypes(compile(source).workspaceData);
+    assert.ok(!types.includes("change_variables"), source);
+    if (source.includes('"x"')) assert.ok(types.includes("text_join"));
+  }
+});
+
+test("KN 整数累加排除全局、非相邻初始化、并发和 Kitten 4", () => {
+  const loop = "for (let i = 0; i < 4; i++) s += i;";
+  const local = `onStart(() => { let s = 0; ${loop} });`;
+  assert.throws(() => compile(`onStart(() => { let s; ${loop} });`), /Uninitialized mutable variables/);
+  for (const [source, options] of [
+    [`let s = 0; onStart(() => { ${loop} });`],
+    [`onStart(() => { let s = 0; s = NaN; ${loop} });`],
+    [`onStart(() => { let s = 0; warp(() => { s = 0.5; ${loop} }); });`],
+    [`onStart(() => { tell("other", () => { let s = 0; ${loop} }); });`],
+    [`let hits = 0; function tick() { hits++; return hits; }
+      onStart(() => { let s = 0; for (let i = 0; i < 4; i++) { s++; s += tick(); } });`],
+    [local + "onStart(() => {});"], [local + 'onKey("x", () => {});'],
+    [local, { target: "kitten4" }],
+  ]) assert.ok(!blockTypes(compile(source, options).workspaceData).includes("change_variables"), source);
+});
+
 function runVm(source) {
-  mkdirSync(path.resolve("target"), { recursive: true });
-  const dir = mkdtempSync(path.resolve("target/ts-for-counted-"));
+  const root = path.resolve(process.env.NEKOC_SEMANTIC_ARTIFACT_DIR ?? "target");
+  mkdirSync(root, { recursive: true });
+  const dir = mkdtempSync(path.join(root, "ts-for-counted-"));
   try {
     const input = path.join(dir, "main.ts");
     const output = path.join(dir, "main.bcmkn");
@@ -28,7 +107,7 @@ function runVm(source) {
     assert.equal(run.status, 0, run.stderr);
     return JSON.parse(run.stdout).variables;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    if (!process.env.NEKOC_SEMANTIC_ARTIFACT_DIR) rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -169,6 +248,19 @@ onStart(() => { const n = 5; for (let i = 0; i < n; i++) { total += i; } });`, {
 });
 
 // 3. VM 运行结果核对
+vmTest("KN 整数累加在局部变量提升、反向计数和重复调用后仍与逐步运算一致", `
+let total = 0;
+function sum() {
+  let s = -3, n = 0;
+  for (let i = 9; i >= -1; i -= 2) { s += i; ++n; s -= 2; n++; s -= i; }
+  return s * 10 + n;
+}
+onStart(() => {
+  let s = 0;
+  warp(() => { for (let i = 0; i < 20000; i++) s += i; });
+  total = s + sum() + sum();
+});`, { total: 199989724 });
+
 vmTest("计数 for 快路径与回退路径的运行结果（0 次、a>n、非整数边界、<=/>/>=、倒数、控制流、嵌套、并发 repeat_n_times）完全一致", `
 let zeroN = 0;
 let aGtN = 0;
