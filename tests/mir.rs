@@ -3463,6 +3463,35 @@ mod sink {
     }
 
     #[test]
+    fn a_final_continue_is_an_exit_from_a_counted_warp_loop() {
+        let mut r = report(
+            "on_running_group_activated",
+            &["w"],
+            vec![
+                block("w", "hat", "warp", json!({}), false),
+                block("lp", "w", "repeat_n_times", json!({}), false),
+                num("times", "lp", "3"),
+                var("inc", "lp", "change_variables", "g"),
+                num("one", "inc", "1"),
+                block("skip", "inc", "_continue_statement", json!({}), false),
+            ],
+            edges(&[
+                ("w", "lp", statement("DO")),
+                ("lp", "times", input("times")),
+                ("lp", "inc", statement("DO")),
+                ("inc", "one", input("value")),
+                ("inc", "skip", json!({"type": "next"})),
+            ]),
+        );
+        assert_eq!(sink::sink_globals(&mut r), 1);
+        let g = Graph::lift(&r["workspaceData"]).unwrap();
+        assert_eq!(g.next("inc"), Some("skip"));
+        let store = g.next("lp").expect("write back after final continue");
+        assert_eq!(g.kind(store), "variables_set");
+        assert_eq!(g.field(store, "variable"), "g");
+    }
+
+    #[test]
     fn flushes_non_warp_loop_end_and_skips_inside_warp_loop() {
         // 非 warp 循环：循环体末尾插回，含 break/continue 时在跳转前也插回。
         let mut non_warp = report(
