@@ -341,14 +341,21 @@ onStart(() => {
   assert.equal(eqBlock?.fields?.OP, "EQ");
 });
 
-test("反例：昂贵多读、副作用、对象/列表比较及局部变量捕获必须保留 kn-proc-choice-* 与积木约束", () => {
+test("昂贵多读、副作用、对象和列表比较及局部变量捕获保留单次求值与积木约束", () => {
   // 反例 1：obj.prop / arr[i] / arr.length 在形参多读时不得复制展开
   const objProp = compile(`
 const obj = { v: 7 };
 function sq(x: number): number { return x * x; }
 let out = 0;
 onStart(() => { out = sq(obj.v); });`);
-  assert.ok(objProp.procedures.some(p => p.id.startsWith("kn-proc-choice-")));
+  // 直接检查 sq 的输入。对象分配器也可能生成与这次读取无关的辅助过程。
+  const reads = blocksOf(objProp.workspaceData).filter(b => b.type === "list_item");
+  assert.equal(reads.length, 1);
+  const square = objProp.procedures.find(p => p.name === "sq");
+  const call = objProp.workspaceData.blocks[reads[0].parent_id];
+  assert.equal(call.type, "procedures_2_callreturn");
+  assert.equal(call.fields.NAME, square.id);
+  assert.equal(typesOf(square.workspaceData).filter(t => t === "procedures_2_parameter").length, 2);
 
   // 反例 2：含 list_item 的数值 === 不可复制 list_item，必须保留 evaluatedChoice
   const listEq = compile(`
