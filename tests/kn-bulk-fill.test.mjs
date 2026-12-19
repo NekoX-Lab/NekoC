@@ -106,6 +106,43 @@ test("KN fixed slots accept local literals and write-only positions in long arra
     }); });`, 2, ["0 692 63"]);
 });
 
+test("KN caches read-only positions, last and length without writing back", () => {
+  for (const [source, count, logs] of [
+    [`const a = [1, 2, 3, 4]; let total = 0;
+      onStart(() => { warp(() => {
+        for (let i = 0; i < 16; i++) total += a[1] + a[a.length - 1] + a.length;
+        console.log(total);
+      }); });`, 3, ["160"]],
+    [`const a = [1, 2]; let total = 0;
+      onStart(() => { repeatTimes(2, () => { a.push(4); warp(() => {
+        for (let i = 0; i < 8; i++) total += a[a.length - 1] + a.length;
+      }); }); console.log(total); });`, 2, ["120"]],
+    [`let total = 0; onStart(() => { warp(() => {
+      const a = [5, 6]; for (let i = 0; i < 16; i++) total += a[0] + a[0];
+      console.log(total);
+    }); });`, 1, ["160"]],
+  ]) {
+    const result = check(source, 0, logs);
+    assert.equal(result.slots, count, source);
+    assert.equal(result.replaces.length, 0);
+    assert.equal(check(source, 0, logs, false).slots, 0);
+  }
+});
+
+test("KN does not split a last-item read from a write to the same position", () => {
+  fixed(`const a = [1, 2]; let sum = 0;
+    onStart(() => { warp(() => {
+      for (let i = 0; i < 16; i++) { a[1] = i; sum += a[a.length - 1]; }
+      console.log(sum, a[1]);
+    }); });`, 0, ["120 15"]);
+  fixed(`const a = [1, 2]; let sum = 0; onStart(() => { warp(() => {
+    for (let i = 0; i < 16; i++) sum += a[i % 2];
+  }); });`, 0);
+  fixed(`const a: number[] = []; let sum = 0; onStart(() => { warp(() => {
+    for (let i = 0; i < 16; i++) sum += a[a.length - 1];
+  }); });`, 0);
+});
+
 test("KN fixed slots require stable bounds, unique ownership and unconditional execution", () => {
   const loop = `for (let i = 0; i < 16; i++) a[0] = a[0] + 1;`;
   for (const program of [
@@ -326,6 +363,44 @@ test("a private procedure can reuse a cleared named list on successive calls", (
       bias = 9; callProc("rows");
       console.log(listLength("values"), listItem("values", "any", 32));
     });`, 1, ["32 66", "32 72"]);
+});
+
+test("KN tracks scalar values across a conditional before publishing a private list", () => {
+  checkBuffer(`let acc = 0;
+    defineProc("rows", [], () => { warp(() => {
+      deleteListItem("out", "all", 1);
+      for (let i = 0; i < 32; i++) {
+        acc = i - 9;
+        if (acc < 0) acc = 0;
+        appendList("out", acc);
+      }
+    }); });
+    onStart(() => { callProc("rows"); callProc("rows");
+      console.log(listLength("out"), listItem("out", "any", 1), listItem("out", "last", 1));
+    });`, 1, ["32 0 22"]);
+});
+
+test("both KN branches and their conditions read the current buffer", () => {
+  checkBuffer(`onStart(() => { warp(() => {
+    for (let i = 0; i < 24; i++) {
+      if ((listLength("out") as number) < 2) appendList("out", i);
+      else appendList("out", (listItem("out", "last", 1) as number) + 2);
+    }
+    console.log(listLength("out"), listItem("out", "any", 2), listItem("out", "last", 1));
+  }); });`, 1, ["24 1 45"]);
+});
+
+test("KN buffering rejects a missing assignment, conditional effect or different destination", () => {
+  for (const body of [
+    `if (i === 0) v = 1; appendList("out", v);`,
+    `if (i === 0) wait(0.01); appendList("out", i);`,
+    `if (i === 0) appendList("other", i); else appendList("out", i);`,
+    `if (i > 99) appendList("out", i);`,
+    `if (i > 5) break; appendList("out", i);`,
+    `v = 1; if (i === 0) v = listItem("other", "any", 1) as number; appendList("out", v);`,
+  ]) checkBuffer(`let v = 0; onStart(() => {
+    warp(() => { for (let i = 0; i < 24; i++) { ${body} } });
+  });`, 0);
 });
 
 test("dynamic KN buffering avoids escaped or shared lists, nested values and effects", () => {
