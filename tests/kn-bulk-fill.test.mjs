@@ -44,7 +44,7 @@ function check(source, expectedCopies, expectedLogs, optimize = true, expectedBu
       assert.deepEqual(result.logs, expectedLogs);
     }
     assert.ok(!Object.keys(project.variables.variablesDict).some(id => id.includes("__nekoc_ts_slot_")));
-    return { slots: slots.length, replaces };
+    return { slots: slots.length, replaces, copies, variables: project.variables.variablesDict };
   } finally {
     if (!process.env.NEKOC_SEMANTIC_ARTIFACT_DIR) rmSync(dir, { recursive: true, force: true });
   }
@@ -140,6 +140,149 @@ test("KN bulk fill computes a dense numeric sequence and keeps following stateme
   const logs = ["128 2 137 383", "128 5 194 383"];
   check(source, 2, logs);
   check(source, 0, logs, false);
+});
+
+function checkTables(body, expected, logs) {
+  const source = `onStart(() => { warp(() => { ${body} }); });`;
+  const { copies, variables } = check(source, Object.keys(expected).length, logs);
+  const tables = new Map(copies.map(({ inputs }) =>
+    [variables[inputs.target_list.fields.list].name, inputs.list.inputs]));
+  for (const [name, values] of Object.entries(expected)) {
+    const separator = values.every(n => Number.isInteger(n) && n >= 0 && n <= 9) ? "" : ",";
+    const table = tables.get(name);
+    assert.ok(table, name);
+    assert.equal(table.SPLIT_TEXT.fields.TEXT, separator, name);
+    assert.equal(table.TEXT_TO_SPLIT.fields.TEXT, values.join(separator), name);
+  }
+  if (logs) check(source, 0, logs, false);
+}
+
+const sequence = (length, at) => Array.from({ length }, (_, i) => at(i));
+
+test("KN bulk fill encodes signed values, exact fractions and repeated decimal literals", () => {
+  checkTables(`
+    for (let i = 0; i < 80; i++) {
+      appendList("halves", i / 2);
+      appendList("quarters", i * 0.25);
+      appendList("offset", i - 1);
+      appendList("constant", 0.25);
+    }
+    repeatTimes(64, () => {
+      appendList("negative", -17);
+      appendList("fraction", -0.125);
+      appendList("tenths", 0.1);
+    });
+    console.log(listLength("halves"), listItem("halves", "any", 80), listItem("quarters", "any", 2),
+      listItem("offset", "any", 1), listItem("offset", "any", 2));
+    console.log(listItem("constant", "any", 80), listItem("negative", "any", 1),
+      listItem("fraction", "any", 64), listItem("tenths", "any", 32));
+  `, {
+    halves: sequence(80, i => i / 2),
+    quarters: sequence(80, i => i / 4),
+    offset: sequence(80, i => i - 1),
+    constant: Array(80).fill(0.25),
+    negative: Array(64).fill(-17),
+    fraction: Array(64).fill(-0.125),
+    tenths: Array(64).fill(0.1),
+  }, ["80 39.5 0.25 -1 0", "0.25 -17 -0.125 0.1"]);
+});
+
+test("KN bulk fill follows signed strides and checks replacement positions in iteration order", () => {
+  checkTables(`
+    for (let i = -64; i <= 126; i += 3) appendList("up", i);
+    for (let j = 125; j >= -65; j -= 3) replaceListItem("down", "any", (125 - j) / 3 + 1, j / 2);
+    for (let k = 64; k > 0; k--) appendList("reverse", k * -2);
+    console.log(listLength("up"), listItem("up", "any", 1), listItem("up", "any", 64));
+    console.log(listLength("down"), listItem("down", "any", 1), listItem("down", "any", 64),
+      listItem("reverse", "any", 1), listItem("reverse", "any", 64));
+  `, {
+    up: sequence(64, i => -64 + 3 * i),
+    down: sequence(64, i => (125 - 3 * i) / 2),
+    reverse: sequence(64, i => (64 - i) * -2),
+  }, ["64 -64 125", "64 62.5 -32 -128 -2"]);
+});
+
+test("KN bulk fill preserves sixteenths at both magnitude limits and counts across zero", () => {
+  checkTables(`
+    for (let i = 0; i < 64; i++) {
+      appendList("high", 4294967295 - i / 16);
+      appendList("low", i * 0.0625 - 4294967295);
+    }
+    forRange("k", -4294967295, 4294967295, 101058054, () => { appendList("wide", rangeValue("k")); });
+  `, {
+    high: sequence(64, i => 4294967295 - i / 16),
+    low: sequence(64, i => i / 16 - 4294967295),
+    wide: sequence(86, i => -4294967295 + i * 101058054),
+  });
+});
+
+test("KN bulk fill rejects negative zero, unsafe divisors and inexact or oversized intermediates", () => {
+  const expressions = [
+    "-0", "0 * -i", "(63 - i) * -2",
+    "i / 3", "(i / 3) * 3", "i / 32", "i * 0.1", '"0.25"', "0.0000001",
+    "i / 0", "i / -2", "0 / (63 - i)", "123 % i", "i % 0", "i % -2", "i % 0.5", "(i - 1) % 3",
+    "4294967296", "-4294967296", "i * 1000000000", "(4294967295 - i) * 4294967295",
+    "(4294967233 + i) - i", "(-4294967233 - i) + i",
+  ];
+  // Each expression gets its own loop so one rejection cannot mask a different unsafe fill.
+  const loops = expressions.map((expr, k) =>
+    `for (let i = 0; i < 64; i++) appendList("case${k}", ${expr});`);
+  check(`onStart(() => { warp(() => { ${loops.join("\n")} }); });`, 0);
+});
+
+test("KN bulk fill abandons both tables when only the final product is negative zero", () => {
+  const source = `onStart(() => { warp(() => {
+    for (let i = 0; i < 64; i++) {
+      appendList("valid", i / 2);
+      appendList("zeros", 0 * (62 - i));
+    }
+    console.log(listLength("valid"), listItem("valid", "any", 64),
+      1 / (listItem("zeros", "any", 63) as number), 1 / (listItem("zeros", "any", 64) as number));
+  }); });`;
+  for (const optimize of [true, false]) check(source, 0, ["64 31.5 Infinity -Infinity"], optimize, 0);
+});
+
+test("KN bulk fill rejects invalid traversal bounds, steps and counts before evaluating the body", () => {
+  // Inspect blocks only. A nonpositive raw KN step can repeat indefinitely.
+  const ranges = [
+    ["-0", 63, 1], [0.25, 64, 1], [0, 63.5, 1],
+    [0, 63, 0], [63, 0, -1], [0, 63, 0.5],
+    [0, 125, 2], [0, 16384, 1], [4294967296, 4294967233, 1],
+    [-4294967296, -4294967233, 1], [-4294967295, 64, 1], // 2^32 + 64 iterations
+  ];
+  const loops = ranges.map(([from, to, by], k) =>
+    `forRange("i", ${from}, ${to}, ${by}, () => { appendList("range${k}", 1); });`);
+  check(`onStart(() => { warp(() => { ${loops.join("\n")} }); });`, 0, undefined, true, 0);
+});
+
+test("KN bulk fill requires dense one-based writes and keeps other loop optimizations restricted", () => {
+  check(`onStart(() => { warp(() => {
+    for (let i = 0; i < 128; i += 2) replaceListItem("gaps", "any", i + 1, i);
+    for (let i = 64; i > 0; i--) replaceListItem("backwards", "any", i, i);
+    for (let i = -32; i < 32; i++) replaceListItem("fractional", "any", i + 33.0625, i);
+  }); });`, 0, undefined, true, 0);
+  fixed(`const a = [1, 2]; onStart(() => { warp(() => {
+    for (let i = 16; i >= 0; i -= 2) a[0] = i;
+  }); });`, 0);
+});
+
+test("KN bulk fill charges the final encoded text across lists and rolls back rejected plans", () => {
+  // 16,352 five-character tokens plus commas leave 193 bytes of 96 KiB.
+  // Each rejected plan costs 194 bytes. Exactly 193 compact digits still fit.
+  checkTables(`
+    repeatTimes(16352, () => { appendList("prefix", -0.25); });
+    repeatTimes(65, () => { appendList("literal", -1); });
+    for (let i = 0; i < 65; i++) appendList("computed", i % 9 - 9);
+    repeatTimes(97, () => { appendList("left", 1); appendList("right", 2); });
+    for (let i = 0; i < 193; i++) appendList("digits", i % 7);
+    repeatTimes(64, () => { appendList("extra", 0); });
+  `, {
+    prefix: Array(16352).fill(-0.25),
+    digits: sequence(193, i => i % 7),
+  });
+  checkTables(`repeatTimes(16384, () => { appendList("limit", 0); });`, {
+    limit: Array(16384).fill(0),
+  });
 });
 
 function checkBuffer(source, count, logs) {
@@ -249,10 +392,6 @@ test("KN bulk fill leaves yields, observers, escapes and repeated destinations a
     `onStart(() => { warp(() => { ${loop} }); }); onStart(() => { console.log(listLength("a")); });`,
     `onStart(() => { const alias = getList("a"); warp(() => { ${loop} }); console.log(alias.length); });`,
     `onStart(() => { warp(() => { for (let i = 0; i < 80; i++) { appendList("a", 1); appendList("a", 2); } }); });`,
-    `onStart(() => { warp(() => { for (let i = 0; i < 80; i++) appendList("a", i / 3); }); });`,
-    `onStart(() => { warp(() => { for (let i = 0; i < 80; i++) appendList("a", 123 % i); }); });`,
-    `onStart(() => { warp(() => { for (let i = 0; i < 80; i++) appendList("a", i - 1); }); });`,
-    `onStart(() => { warp(() => { for (let i = 0; i < 80; i++) appendList("a", i * 1000000000); }); });`,
     `onStart(() => { warp(() => { for (let i = 0; i < 63; i++) appendList("a", 0); }); });`,
     `onStart(() => { warp(() => { for (let i = 0; i < 128; i++) replaceListItem("a", "any", i + 2, i); }); });`,
     `onStart(() => { warp(() => { for (let i = 0; i < 16384; i++) appendList("a", 1234567890); }); });`,
