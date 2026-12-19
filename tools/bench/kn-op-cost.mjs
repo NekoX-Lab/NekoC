@@ -81,6 +81,17 @@ export const CASES = {
     body: `warp(() => { let s = 0; for (let i = 0; i < 600; i++) { const items = content.split("-"); s += items.length; } total = s; });`, total: 22800 },
   // 列表读写（列表只建一次，循环里只做被测操作）。
   listItem: { globals: ["a: number[] = [1, 2, 3, 4]"], body: `${loop("if (a[1] < 0) { total = 1; }")} total = a[1];`, total: 2 },
+  arrayReverse: { globals: ["a: number[] = []"], body: `warp(() => {
+    for (let i = 0; i < 96; i++) a.push(i);
+    let s = 0;
+    for (let k = 0; k < 155; k++) { const b = a.reverse(); s += b[0] + a[3]; }
+    total = s;
+  });`, total: 14817 },
+  arrayFlat: { globals: ["rows = [[1, 2], [], [3], [4, 5, 6, 7, 8], [9, 10], [], [11, 12, 13, 14, 15]]"],
+    body: `warp(() => { let s = 0;
+      for (let k = 0; k < 500; k++) { const b = rows.flat(); s += b[7] + b.length; }
+      total = s;
+    });`, total: 11500 },
   arrayTail: { globals: ["a: number[] = []"], body: `warp(() => {
     let sum = 0;
     for (let i = 0; i < ${N}; i++) { a.push(i); sum += a[a.length - 1]; }
@@ -184,6 +195,16 @@ export const CASES = {
   // 计数 for 循环（变量边界 limit）：旧编法（并发事件迫使全局 limit 回退到 repeat_forever_until，循环体内无额外语句）与新编法（traverse_number）对照。
   forCountedOld: { globals: [`limit = ${N}`], functions: 'onMessage("__for_unused", () => {});', body: forCountedBody, total: forCountedSum },
   forCountedNew: { globals: [`limit = ${N}`], body: forCountedBody, total: forCountedSum },
+  localPolynomial: { body: `warp(() => {
+    let s = 17;
+    for (let i = 2; i < 1800; i++) s += i * i - 2 * i + 3;
+    total = s;
+  });`, total: 1939147512 },
+  localPairedSums: { body: `warp(() => {
+    let a = 0, b = -7;
+    for (let i = 36000; i > 0; i -= 3) { a += i % 31; b -= i / 8; }
+    total = a + b;
+  });`, total: -26822284 },
   listInitFraction: { body: `warp(() => {
     for (let i = 0; i < 4096; i++) {
       appendList("halves", i / 2 - 1024);

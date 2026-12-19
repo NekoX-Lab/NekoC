@@ -548,18 +548,15 @@ class WorkspaceCompiler {
       ts.forEachChild(node, validateAddition);
     };
     for (const file of this.typeSourceFiles.values()) validateAddition(file);
-    let sliceNameTaken = false;
-    this.walkRangeNames = new Set();
+    const arrayNames = new Set();
     const collectArrays = (node) => {
+      if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text.startsWith("__")) {
+        arrayNames.add(node.text);
+      }
       if (ts.isCallExpression(node)) {
         const name = calleeName(node.expression);
         if (["setVar", "changeVar"].includes(memberCallName(name) ?? name)
           || ["set", "change"].includes(selfVariableHandleCall(node)?.methodName)) this.writesNamedVariable = true;
-      }
-      if (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) {
-        if (Object.hasOwn(KN_SLICE_HELPERS, node.text)) sliceNameTaken = true;
-        // forRange/rangeValue also accept names supplied through const strings.
-        if (node.text.startsWith("__i")) this.walkRangeNames.add(node.text);
       }
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
         this.arrayDeclarations.set(node.name.text, node);
@@ -576,9 +573,28 @@ class WorkspaceCompiler {
     const fastText = singleScriptKN
       && !["splitText", "join", "contains", "length", "selectText", "__str_replaceIndex"].some(name => userFunctions.has(name));
     this.nativeCommaJoin = fastText;
-    const helpers = fastText ? KN_TEXT_HELPERS : SHARED_HELPERS;
-    const shared = singleScriptKN && !sliceNameTaken ? { ...helpers, ...KN_SLICE_HELPERS } : helpers;
+    // forRange/rangeValue also accept names supplied through const strings.
+    this.walkRangeNames = arrayNames;
     this.isolatedArrayWalks = singleScriptKN && !this.hasTimers;
+    const shared = { ...(fastText ? KN_TEXT_HELPERS : SHARED_HELPERS) };
+    const fastRanges = singleScriptKN && !Object.keys(KN_SLICE_HELPERS).some(name => arrayNames.has(name))
+      && !userFunctions.has("forRange") && !userFunctions.has("rangeValue");
+    if (fastRanges && !arrayNames.has("__sK")) Object.assign(shared, KN_SLICE_HELPERS);
+    this.arrayHelperAliases = new Map();
+    if (this.target.name === "kitten-n") {
+      for (const [name, helper] of Object.entries(KN_ARRAY_HELPERS)) {
+        if (arrayNames.has(name)) {
+          // A user function or named procedure can own the default name.
+          // Give the local-loop fallback its own name in every source file.
+          let alias = name + "_";
+          while (arrayNames.has(alias)) alias += "_";
+          this.arrayHelperAliases.set(name, alias);
+          shared[alias] = { source: SHARED_HELPERS[name].source.replace(name, alias) };
+        } else if (fastRanges && !helper.cursors.some(cursor => arrayNames.has(cursor))) {
+          shared[name] = helper;
+        }
+      }
+    }
     for (const file of this.objectSourceFiles) this.synthesizeHelpers(file, shared);
     for (const name of this.callbackCaptures.keys()) this.globalVariables.add(name);
     // Helpers are compiled before event bodies: preserve captured string types
@@ -2282,7 +2298,7 @@ class WorkspaceCompiler {
     };
     for (const method of used) {
       if (Object.hasOwn(METHOD_HELPERS, method)) {
-        for (const name of METHOD_HELPERS[method]) need(name);
+        for (const name of METHOD_HELPERS[method]) need(this.arrayHelperAliases.get(name) ?? name);
       }
     }
     for (const name of needed) {
@@ -2496,6 +2512,7 @@ class WorkspaceCompiler {
   }
 
   compileHelperCall(name, target, args, parentId, asExpression = true) {
+    name = this.arrayHelperAliases.get(name) ?? name;
     if (this.functionProcedures.has(name) && ts.isArrayLiteralExpression(stripParens(target))) {
       // Inline helpers alias the literal directly. The editor rejects an Array-only temporary_list in a procedure's
       // scalar parameter socket. Computed access has an untyped output while
@@ -5620,6 +5637,12 @@ class WorkspaceCompiler {
 
   compileExpressionCall(call, parentId) {
     const name = calleeName(call.expression);
+    // The guarded KN array loops already use 1-based, in-bounds positions.
+    if (name === "self.__listItemAt" && this.currentFunction?.sharedHelper) {
+      return this.compileBinaryExpressionCall(call, parentId, {
+        type: "list_item", fields: { item: "any" }, leftInput: "list", rightInput: "list_index",
+      });
+    }
     // Only generated KN helpers can request the raw 1-based position in a
     // local list. Public listIndexOf takes a list name, Array.indexOf is 0-based.
     if (name === "__listIndexOf" && this.currentFunction?.sharedHelper) {
@@ -7212,15 +7235,16 @@ class WorkspaceCompiler {
     switch (name) {
       case "self.__appendListItem": {
         if (!this.currentFunction?.sharedHelper) break;
-        // The slice helper owns the destination and already has a 1-based
-        // cursor. Append the reference itself, without a per-item procedure.
-        const [out, source, index] = call.arguments;
-        return listBlock("list_append", out, null, [["list_item_value", parent => {
-          const item = this.addBlock({ type: "list_item", parent_id: parent, fields: { item: "any" }, is_output: true });
-          this.connectInput(item, this.compileExpression(source, item), "list", "value");
-          this.connectInput(item, this.compileExpression(index, item), "list_index", "value");
-          return item;
-        }]]);
+        const [out, value] = call.arguments;
+        return listBlock("list_append", out, null, [["list_item_value", id => this.compileExpression(value, id)]]);
+      }
+      case "self.__replaceListItem": {
+        if (!this.currentFunction?.sharedHelper) break;
+        const [list, index, value] = call.arguments;
+        return listBlock("replace_list_item", list, { item: "any" }, [
+          ["list_index", id => this.compileExpression(index, id)],
+          ["list_item_value", id => this.compileExpression(value, id)],
+        ]);
       }
       case "__listDelete":
         return listBlock("delete_list_item", call.arguments[0], { item: "any" }, [["list_index", (id) => this.compileExpression(call.arguments[1], id)]]);
@@ -8693,14 +8717,46 @@ function stringSplitHelper(reuseParts) {
 }
 
 // KN traverse_number counts backwards for a reversed range and shares its
-// cursor across invocations. Guard empty slices and use it only in single-script
-// programs. The loop makes no calls back into user code. list_copy would also
+// cursor across invocations. Guard empty ranges and use it only in single-script
+// programs. These loops make no calls back into user code. list_copy would also
 // duplicate nested lists, breaking the shallow copy.
+const KN_ARRAY_HELPERS = {
+  __arr_reverse: { cursors: ["__rK"], source: `function __arr_reverse(__arrL) {
+    let __rRight = __arrL.length;
+    const __rPairs = Math.floor(__rRight / 2);
+    if (__rPairs > 0) {
+      self.forRange("__rK", 1, __rPairs, 1, () => {
+        const __rV = self.__listItemAt(__arrL, self.rangeValue("__rK"));
+        self.__replaceListItem(__arrL, self.rangeValue("__rK"), self.__listItemAt(__arrL, __rRight));
+        self.__replaceListItem(__arrL, __rRight, __rV);
+        __rRight--;
+      });
+    }
+    return __arrL;
+  }` },
+  __arr_flat: { cursors: ["__flatI", "__flatJ"], source: `function __arr_flat(__arrL) {
+    const __flatOut = [];
+    const __flatRows = __arrL.length;
+    if (__flatRows > 0) {
+      self.forRange("__flatI", 1, __flatRows, 1, () => {
+        const __arrFlatItem = self.__listItemAt(__arrL, self.rangeValue("__flatI"));
+        const __flatSize = __arrFlatItem.length;
+        if (__flatSize > 0) {
+          self.forRange("__flatJ", 1, __flatSize, 1, () => {
+            self.__appendListItem(__flatOut, self.__listItemAt(__arrFlatItem, self.rangeValue("__flatJ")));
+          });
+        }
+      });
+    }
+    return __flatOut;
+  }` },
+};
+
 const KN_SLICE_COPY = `
     const __sO = [];
     if (__sFirst <= __sEnd) {
       self.forRange("__sK", __sFirst, __sEnd, 1, () => {
-        self.__appendListItem(__sO, __arrL, self.rangeValue("__sK"));
+        self.__appendListItem(__sO, self.__listItemAt(__arrL, self.rangeValue("__sK")));
       });
     }
     return __sO;`;

@@ -4,6 +4,9 @@
 //! sets of in-bounds array positions, keep the values in script variables.
 mod buffer;
 mod slots;
+mod sums;
+
+pub(crate) use sums::fold_local_sums;
 
 use super::Graph;
 use super::cse::collect_used_names;
