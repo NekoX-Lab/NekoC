@@ -5523,6 +5523,13 @@ class WorkspaceCompiler {
 
   compileExpressionCall(call, parentId) {
     const name = calleeName(call.expression);
+    // Only generated KN helpers can request the raw 1-based position in a
+    // local list. Public listIndexOf takes a list name, Array.indexOf is 0-based.
+    if (name === "__listIndexOf" && this.currentFunction?.sharedHelper) {
+      return this.compileBinaryExpressionCall(call, parentId, {
+        type: "list_index_of", leftInput: "list", rightInput: "list_item_value",
+      });
+    }
     // 与 compileStatementCall 一致：用户声明的函数遮蔽同名内置 API（如 mod、abs）。
     // Number/String/parseInt/parseFloat 被遮蔽时仍走下面的专门报错。
     if (ts.isIdentifier(call.expression) && !["Number", "parseFloat", "String", "parseInt"].includes(name)) {
@@ -8543,11 +8550,31 @@ const SHARED_HELPERS = {
   __str_toLowerCase: { needs: ["__str_indexOf"], source: `function __str_toLowerCase(__s) { let __wO = ""; for (let __wK = 1; __wK <= length(__s); __wK++) { const __wC = selectText(__s, __wK, __wK); const __wI = __str_indexOf("ABCDEFGHIJKLMNOPQRSTUVWXYZ", __wC, 0); if (__wI >= 0) { __wO = join(__wO, selectText("abcdefghijklmnopqrstuvwxyz", __wI + 1, __wI + 1)); } else { __wO = join(__wO, __wC); } } return __wO; }` },
 };
 
+// Split only the fixed ASCII alphabet. KN can convert numeric fragments of
+// the input. A strict list_index_of hit is already a valid text_select index.
+const lowerAlphabet = "abcdefghijklmnopqrstuvwxyz";
+const upperAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+function knCaseHelper(name, from, to) {
+  return { source: `function ${name}(__s) {
+    const __letters = splitText("${from}", "");
+    let __out = "";
+    for (let __i = 1; __i <= (__s as string).length; __i++) {
+      const __ch = selectText(__s, __i);
+      const __index = __listIndexOf(__letters, __ch);
+      if (__index > 0) __out = join(__out, selectText("${to}", __index));
+      else __out = join(__out, __ch);
+    }
+    return __out;
+  }` };
+}
+
 // KN splitText creates a fresh list. Its numeric conversion makes the raw
 // length of the prefix unreliable, so share replace's guarded search. Keep the
 // original loops when another script can observe an iteration boundary.
 const KN_TEXT_HELPERS = {
   ...SHARED_HELPERS,
+  __str_toUpperCase: knCaseHelper("__str_toUpperCase", lowerAlphabet, upperAlphabet),
+  __str_toLowerCase: knCaseHelper("__str_toLowerCase", upperAlphabet, lowerAlphabet),
   // Seed with the first item so the counted loop needs just one text_join.
   // A nullish input stops KN text_join. Convert the separator separately so
   // a missing value cannot suppress the following item in the three inputs.

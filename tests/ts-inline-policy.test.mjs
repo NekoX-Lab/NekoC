@@ -244,11 +244,40 @@ onStart(() => {
 
 test("共享辅助过程按实际调用传递保留，用户同名函数始终保留", () => {
   const report = compile(`function __arr_includes(n: number): number { let v = n; return v + 1; }
-    let result = ""; onStart(() => { result = "abc".toUpperCase(); });`);
+    let text = "abc"; let result = ""; onStart(() => { result = text.toUpperCase(); });
+    onStart(() => { text = "def"; });`);
   const names = new Set(report.procedures.map(p => p.name));
   assert.ok(names.has("__str_toUpperCase") && names.has("__str_indexOf") && names.has("__str_range"));
   assert.ok(names.has("__arr_includes"));
 });
+
+test("KN 单脚本大小写转换只拆分固定字母表，按原生下标逐字查找", () => {
+  const report = compile(`let text = "aZ0中"; onStart(() => {
+    console.log(text.toUpperCase(), text.toLowerCase());
+  });`);
+  assert.ok(!report.procedures.some(p => p.name === "__str_indexOf"));
+  for (const [name, letters] of [
+    ["__str_toUpperCase", "abcdefghijklmnopqrstuvwxyz"],
+    ["__str_toLowerCase", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"],
+  ]) {
+    const ws = report.procedures.find(p => p.name === name).workspaceData;
+    const types = typesOf(ws);
+    assert.equal(types.filter(type => type === "text_split").length, 1);
+    assert.equal(types.filter(type => type === "list_index_of").length, 1);
+    assert.ok(!types.some(type => type.startsWith("String.")));
+    assert.ok(blocksOf(ws).some(b => b.type === "text" && b.fields.TEXT === letters));
+  }
+});
+
+vmTest("大小写转换保留前导零、非 ASCII 字符和空串，输入只求值一次", `
+let calls = 0; let upper = ""; let lower = ""; let empty = "x";
+function source(): string { calls++; return "00aZ1!中ßé"; }
+onStart(() => {
+  upper = source().toUpperCase();
+  lower = source().toLowerCase();
+  let s = "";
+  empty = s.toUpperCase();
+});`, { calls: 2, upper: "00AZ1!中ßé", lower: "00az1!中ßé", empty: "" });
 
 test("递归经回调重入与嵌套回调捕获外层局部时仍保留帧列表", () => {
   const rec = compile(`let total = 0;

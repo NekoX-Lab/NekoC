@@ -62,6 +62,11 @@ export const CASES = {
   },
   inlineTemp: { body: loop("const x = i; if (x < 0) { total += 0; } else { total += x * 2; }"), total: sum },
   listPush: { body: `const a: number[] = []; ${loop("a.push(i * 2);")} total = a.length;`, total: N },
+  textUpper: { globals: ['content = "...abcdeXYZ_1234!?"'], body: `warp(() => {
+    let s = 0;
+    for (let i = 0; i < 180; i++) if (content.toUpperCase() === "...ABCDEXYZ_1234!?") s++;
+    total = s;
+  });`, total: 180 },
   // 字符串查找和拆分，输入在循环外创建。
   textSearch: { globals: [`content = "127.001.008-${"abca".repeat(12)}--KN-世界"`],
     body: `warp(() => { let s = 0; for (let i = 0; i < 700; i++) s += content.indexOf("KN"); total = s; });`, total: 43400 },
