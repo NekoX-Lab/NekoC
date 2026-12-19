@@ -1,9 +1,63 @@
 import ts from "typescript";
 import { objectTypes } from "./share-objects.mjs";
 
-// Lower collections before nullable/classes: every link is an ordinary typed
-// object reference, and get's missing result uses the existing nullable pass.
-export function lowerTsCollections(input, sourceIdentity = input.fileName) {
+// A KN list_index_of compares strictly. A deleted key can therefore be
+// represented by NaN, which never matches. SameValueZero's one live NaN key
+// has its own index. Leave deleted positions in place so an active iterator
+// sees new insertions at the tail, even after clear() or a delete/reinsert.
+function listCollectionHelpers(r) {
+  const map = r.kind === "Map";
+  const used = r.used;
+  return `
+interface ${r.name} { keys: (string | number)[]; ${map ? `items: (${r.v})[];` : ""} nan: number; size: number; }
+function ${r.fn}_new(): ${r.name} { return { keys: [], ${map ? "items: []," : ""} nan: -1, size: 0 }; }
+function ${r.fn}_index(m: ${r.name}, k: ${r.k}): number {
+  if (!(k <= k)) return m.nan;
+  const keys: (string | number)[] = m.keys;
+  return keys.indexOf(k);
+}
+${used.has("set") ? `function ${r.fn}_set(m: ${r.name}, k: ${r.k}, v: ${r.v}): ${r.name} {
+  if (k === 0) k = 0;
+  const i = ${r.fn}_index(m, k);
+  ${map ? `const items: (${r.v})[] = m.items;` : ""}
+  if (i >= 0) { ${map ? "items[i] = v;" : ""} return m; }
+  const keys: (string | number)[] = m.keys;
+  if (!(k <= k)) m.nan = keys.length;
+  keys.push(k);
+  ${map ? "items.push(v);" : ""}
+  m.size += 1;
+  return m;
+}` : ""}
+${map && used.has("get") ? `function ${r.fn}_get(m: ${r.name}, k: ${r.k}): ${r.v} | undefined {
+  const i = ${r.fn}_index(m, k);
+  if (i >= 0) return m.items[i];
+  return undefined;
+}` : ""}
+${used.has("known") ? `function ${r.fn}_known(m: ${r.name}, k: ${r.k}): ${r.v} {
+  return ${r.fn}_get(m, k) as ${r.v};
+}` : ""}
+${used.has("has") ? `function ${r.fn}_has(m: ${r.name}, k: ${r.k}): boolean { return ${r.fn}_index(m, k) >= 0; }` : ""}
+${used.has("delete") ? `function ${r.fn}_delete(m: ${r.name}, k: ${r.k}): boolean {
+  const i = ${r.fn}_index(m, k);
+  if (i < 0) return false;
+  const keys: (string | number)[] = m.keys;
+  keys[i] = 0 / 0;
+  if (m.nan === i) m.nan = -1;
+  m.size -= 1;
+  return true;
+}` : ""}
+${used.has("clear") ? `function ${r.fn}_clear(m: ${r.name}): void {
+  const keys: (string | number)[] = m.keys;
+  for (let i = 0; i < keys.length; i++) keys[i] = 0 / 0;
+  m.nan = -1;
+  m.size = 0;
+}` : ""}
+`;
+}
+
+// Lower collections before nullable/classes so get's missing result can use
+// the existing nullable pass.
+export function lowerTsCollections(input, sourceIdentity = input.fileName, { listCollections = false } = {}) {
   if (!/\b(?:Map|Set|WeakMap|WeakSet)\b/.test(input.text)) return input;
   const file = ts.createSourceFile(input.fileName, input.text, ts.ScriptTarget.Latest, true);
   const { checker } = objectTypes([file]);
@@ -27,7 +81,9 @@ export function lowerTsCollections(input, sourceIdentity = input.fileName) {
   // JS's empty constructors default to any in TypeScript. Infer concrete
   // domains from direct writes, or use an empty scalar domain until a write.
   const inferred = [];
+  let mayRemove = false;
   const inferEmpty = n => {
+    if (ts.isPropertyAccessExpression(n) && (n.name.text === "delete" || n.name.text === "clear")) mayRemove = true;
     if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) && ["Map", "Set"].includes(n.expression.text)
       && !n.typeArguments?.length && !n.arguments?.length && ts.isVariableDeclaration(n.parent)
       && ts.isIdentifier(n.parent.name) && !n.parent.type) {
@@ -52,7 +108,7 @@ export function lowerTsCollections(input, sourceIdentity = input.fileName) {
   if (inferred.length) {
     let text = file.text;
     for (const edit of inferred.sort((a, b) => b.at - a.at)) text = text.slice(0, edit.at) + edit.text + text.slice(edit.at);
-    return lowerTsCollections(ts.createSourceFile(input.fileName, text, ts.ScriptTarget.Latest, true), sourceIdentity);
+    return lowerTsCollections(ts.createSourceFile(input.fileName, text, ts.ScriptTarget.Latest, true), sourceIdentity, { listCollections });
   }
   const record = (t, node) => {
     const kind = nameOf(t);
@@ -68,12 +124,20 @@ export function lowerTsCollections(input, sourceIdentity = input.fileName) {
     if (kind === "Map" && (domains.size !== 1 || domains.has("unsupported"))) fail(node, "Map values must have one concrete scalar or reference domain; wrap mixed values in a typed object");
     const id = typeText(t);
     if (records.has(id)) return records.get(id);
-    const r = { kind, key, value, name: fresh(kind), node: fresh("Entry"), fn: fresh("op") };
+    const r = { kind, key, value, name: fresh(kind), node: fresh("Entry"), fn: fresh("op"), used: new Set() };
     records.set(id, r);
     // Recursively lower collection-valued maps, while preserving user object /
     // class type names for the subsequent class and object passes.
     r.k = typeText(key);
     r.v = record(value, node)?.name ?? typeText(value);
+    // Linked entries retain the concrete type of reference values, including
+    // classes and nested collections, without synthesizing an untyped [].
+    r.indexed = listCollections && !domains.has("reference");
+    if (r.indexed) {
+      // Resolve this after walking constructors, direct calls and guarded get!.
+      additions.push(() => listCollectionHelpers(r));
+      return r;
+    }
     additions.push(`
 interface ${r.node} { key: ${r.k}; value: ${r.v}; next: ${r.node} | null; live: boolean; }
 interface ${r.name} { first: ${r.node} | null; last: ${r.node} | null; size: number; }
@@ -149,9 +213,21 @@ function ${r.fn}_clear(m: ${r.name}): void {
   };
   const loop = (v, bindings, body, receiverText) => {
     const m = fresh("iter"), n = fresh("cursor");
+    const init = `const ${m} = ${receiverText ?? out(v.receiver)};`;
+    if (v.r.indexed) {
+      // The backing lists stay the same even across clear(). Bind their
+      // references once, but keep the loop bound live across insertions.
+      const keys = fresh("keys"), items = fresh("items"), key = fresh("key");
+      const values = v.r.kind === "Map" && v.mode !== "keys" ? `const ${items}: (${v.r.v})[] = ${m}.items; ` : "";
+      const bind = bindings(`(${key} as ${v.r.k})`, `${items}[${n}]`);
+      const iteration = mayRemove ? `if (${key} <= ${key} || ${n} === ${m}.nan) { ${bind} ${body} }` : `${bind} ${body}`;
+      return `{ ${init} const ${keys}: (string | number)[] = ${m}.keys; ${values}`
+        + `for (let ${n} = 0; ${n} < ${keys}.length; ${n}++) { const ${key} = ${keys}[${n}]; ${iteration} } }`;
+    }
     // Advancing in the for increment preserves continue and observes links
     // appended by the body, including when visiting the previous tail.
-    return `{ const ${m} = ${receiverText ?? out(v.receiver)}; for (let ${n} = ${m}.first; ${n} !== null; ${n} = ${n}.next) { if (${n}.live) { ${bindings(n)} ${typeof body === "function" ? body(n) : body} } } }`;
+    const bind = bindings(`${n}.key`, `${n}.value`);
+    return `{ ${init} for (let ${n} = ${m}.first; ${n} !== null; ${n} = ${n}.next) { if (${n}.live) { ${bind} ${body} } } }`;
   };
   const splice = node => {
     let result = "", cursor = ts.isSourceFile(node) ? 0 : node.getStart(file);
@@ -221,6 +297,8 @@ function ${r.fn}_clear(m: ${r.name}): void {
             ts.forEachChild(n, scan);
           };
           scan(guard.thenStatement);
+          r.used.add("get");
+          r.used.add("known");
           return `${r.fn}_known(${out(call.expression.expression)}, ${out(call.arguments[0])})`;
         }
       }
@@ -235,6 +313,7 @@ function ${r.fn}_clear(m: ${r.name}): void {
       if (node.arguments?.length > 1) fail(node, "Collection constructors accept at most one argument");
       const init = node.arguments?.[0];
       if (!init) return `${r.fn}_new()`;
+      r.used.add("set");
       const h = fresh("init"), args = [], statements = [];
       if (r.kind === "Map") {
         if (!ts.isArrayLiteralExpression(init)) fail(init, "new Map expects a literal array of [key, value] pairs");
@@ -264,10 +343,10 @@ function ${r.fn}_clear(m: ${r.name}): void {
         const keyword = node.initializer.flags & ts.NodeFlags.Const ? "const" : "let";
         if (v.mode === "entries") {
           if (!ts.isArrayBindingPattern(binding) || binding.elements.length !== 2 || binding.elements.some(e => !ts.isBindingElement(e) || !ts.isIdentifier(e.name) || e.initializer || e.dotDotDotToken)) fail(binding, "Collection entries require for (const [key, value] of map)");
-          return loop(v, n => `${keyword} ${binding.elements[0].name.text} = ${n}.key; ${keyword} ${binding.elements[1].name.text} = ${n}.${v.r.kind === "Set" ? "key" : "value"};`, out(node.statement));
+          return loop(v, (key, value) => `${keyword} ${binding.elements[0].name.text} = ${key}; ${keyword} ${binding.elements[1].name.text} = ${v.r.kind === "Set" ? key : value};`, out(node.statement));
         }
         if (!ts.isIdentifier(binding)) fail(binding, "Collection keys/values require an identifier loop binding");
-        return loop(v, n => `${keyword} ${binding.text} = ${n}.${v.mode === "keys" || v.r.kind === "Set" ? "key" : "value"};`, out(node.statement));
+        return loop(v, (key, value) => `${keyword} ${binding.text} = ${v.mode === "keys" || v.r.kind === "Set" ? key : value};`, out(node.statement));
       }
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
@@ -303,7 +382,12 @@ function ${r.fn}_clear(m: ${r.name}): void {
           // A labeled callback block preserves return without propagating it
           // into the caller's script. Bind the receiver once outside the loop.
           if (!ts.isExpressionStatement(node.parent)) fail(node, "Collection forEach is supported as a separate statement");
-          return `{ const ${m} = ${out(receiver)}; ${loop(v, n => cb.parameters.map((p, i) => `let ${p.name.text}: ${i === 0 ? r.v : i === 1 ? r.k : r.name} = ${i === 2 ? m : `${n}.${i === 0 && r.kind === "Map" ? "value" : "key"}`};`).join(" "), `${label}: ${body}`, m)} }`;
+          const bindings = (key, value) => cb.parameters.map((p, i) => {
+            const type = i === 0 ? r.v : i === 1 ? r.k : r.name;
+            const input = i === 2 ? m : i === 0 && r.kind === "Map" ? value : key;
+            return `let ${p.name.text}: ${type} = ${input};`;
+          }).join(" ");
+          return `{ const ${m} = ${out(receiver)}; ${loop(v, bindings, `${label}: ${body}`, m)} }`;
         }
         if (["keys", "values", "entries"].includes(method)) fail(node, "Collection iterators are supported only directly in for-of; copy elements with an explicit loop instead of Array.from/spread/custom iterators");
         const arity = { set: 2, add: 1, get: 1, has: 1, delete: 1, clear: 0 }[method];
@@ -314,6 +398,7 @@ function ${r.fn}_clear(m: ${r.name}): void {
           const t = checker.getTypeAtLocation(arg);
           if (ts.isSpreadElement(arg) || t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || !checker.isTypeAssignableTo(t, target)) fail(arg, `${r.kind}.${method} argument has an unsupported or incompatible type; annotate it with the collection key/value type`);
         }
+        r.used.add(method === "add" ? "set" : method);
         if (method === "add") {
           const h = `${r.fn}_add`;
           if (!r.add) { r.add = true; additions.push(`function ${h}(m: ${r.name}, k: ${r.k}): ${r.name} { return ${r.fn}_set(m, k, k); }`); }
@@ -330,5 +415,6 @@ function ${r.fn}_clear(m: ${r.name}): void {
   }
   const result = out(file);
   if (!records.size) return input;
-  return ts.createSourceFile(input.fileName, `${result}\n${additions.join("\n")}\n`, ts.ScriptTarget.Latest, true);
+  const helpers = additions.map(h => typeof h === "function" ? h() : h);
+  return ts.createSourceFile(input.fileName, `${result}\n${helpers.join("\n")}\n`, ts.ScriptTarget.Latest, true);
 }

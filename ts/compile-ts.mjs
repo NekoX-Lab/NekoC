@@ -200,7 +200,7 @@ function rejectAsyncSyntax(node, scopes = new WeakMap()) {
   ts.forEachChild(node, child => rejectAsyncSyntax(child, scopes));
 }
 
-function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations) {
+function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations, entryTarget) {
   try {
     rejectAsyncSyntax(sourceFile);
     validateUnsupportedSyntax(sourceFile, (node, message) => fail(message, nodeLocation(node)));
@@ -248,7 +248,12 @@ function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations) {
     const destructured = lowerTsDestructuring(sourceFile, sourceIdentity);
     // Collections supply typed helpers for Map.get and its undefined result.
     // Check those facts before nullable lowering erases null/undefined types.
-    const collections = lowerTsCollections(destructured, sourceIdentity);
+    // A collection can cross a module boundary. Only change its representation
+    // in a standalone KN script, where removing search loops is also safe.
+    const listCollections = entryTarget === "kitten-n" && !ts.isExternalModule(sourceFile)
+      && /\b(?:Map|Set)\b/.test(sourceFile.text)
+      && !controlFlow.analyzeProgramConcurrency({ sourceFile }).hasConcurrentScripts;
+    const collections = lowerTsCollections(destructured, sourceIdentity, { listCollections });
     if (hasRegexTest) lowerTsMethods(collections, sourceIdentity, { declarations, validateRegexOnly: true });
     const nullable = lowerTsNullable(collections, sourceIdentity);
     const classes = lowerTsClasses(nullable, sourceIdentity);
@@ -9046,7 +9051,7 @@ export function compileFile(inputPath, host = defaultHost, { target = "kitten-n"
     rejectParseDiagnostics(sourceFile);
     sourceFile = lowerFrontendFeatures(sourceFile,
       sourceIdentity(inputPath, inputPath),
-      host.readFile(DECLARATIONS) ?? defaultHost.readFile(DECLARATIONS) ?? "");
+      host.readFile(DECLARATIONS) ?? defaultHost.readFile(DECLARATIONS) ?? "", target);
     compiler = new WorkspaceCompiler(inputPath, sourceFile, host, compileTarget(target));
     const report = compiler.compile(sourceFile);
     // Preserve target-independent source errors (including helper validation)

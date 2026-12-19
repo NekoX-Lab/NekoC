@@ -7,7 +7,66 @@ import { assertJsLogs } from "./ts-runtime.mjs";
 
 const entry = path.resolve("virtual/tsmap/main.ts");
 const compile = source => compileFile(entry, { readFile: name => name === entry ? source : undefined });
+
+test("single-script KN scalar collections use native lookup without entry objects", () => {
+  const report = compile(`const scores = new Map<string, number>(); scores.set("a", 1);
+    const seen = new Set<number>(); seen.add(3); console.log(scores.get("a"), seen.has(3));`);
+  const blocks = report.procedures.flatMap(p => Object.values(p.workspaceData.blocks));
+  assert.equal(blocks.filter(b => b.type === "list_index_of").length, 2);
+  assert.ok(!report.procedures.some(p => p.name.endsWith("_op_find")));
+  assert.ok(!report.procedures.some(p => /_op_(?:known|delete|clear)$/.test(p.name)));
+});
+
+test("other scripts, exported collections and reference values keep the linked representation", () => {
+  for (const source of [
+    `const m = new Map<string, number>(); onStart(() => { m.set("a", 1); }); onStart(() => { console.log(m.has("a")); });`,
+    `export function read(m: Map<number, number>): boolean { return m.has(2); }`,
+    `class Box { x = 1; } const m = new Map<number, Box>(); m.set(1, new Box()); console.log(m.has(1));`,
+  ]) {
+    const report = compile(source);
+    assert.ok(report.procedures.some(p => p.name.endsWith("_op_find")), source);
+    assert.ok(!report.procedures.some(p => p.name.endsWith("_op_index")), source);
+  }
+});
+
 const cases = [
+  ["an insertion-only iterator observes appended entries through a callee", `
+    const m = new Map<number, number>([[0, 10]]);
+    function grow(key: number): void { if (key < 4) m.set(key + 1, key + 11); }
+    for (const [key, value] of m) { console.log(key, value); grow(key); }
+    let steps = 0;
+    m.forEach((value, key, owner) => { steps++; if (key === 4) owner.set(5, 99); });
+    console.log(steps, m.size);
+  `],
+  ["deletion slots never mask a live NaN key or the string NaN", `
+    const n = Number("NaN"); const m = new Map<string | number, number>();
+    m.set(n, 1).set(0, 2).set("NaN", 3).set("0", 4);
+    console.log(m.delete(n), m.has(n), m.has("NaN"));
+    m.set(n, 5).set(n, 6); m.delete("0"); m.set(-0, 7);
+    for (const [k, v] of m) console.log(k, v);
+    console.log(m.size, m.get(n), m.get(0), m.get("NaN"));
+    m.clear(); m.set(n, 8); console.log(m.size, m.get(n), m.has("NaN"));
+  `],
+  ["nested live cursors skip removed keys and visit tail insertions", `
+    const seen = new Set<number>([1, 2, 3]);
+    for (const k of seen) {
+      for (const v of seen) {
+        if (v === 1 && k === 1) { seen.delete(2); seen.add(4); }
+        console.log(k, v);
+      }
+    }
+    for (const k of seen) { console.log(k); if (k === 4) { seen.clear(); seen.add(5); continue; } }
+  `],
+  ["keys and values keep their original owner through alias reassignment", `
+    let m = new Map<string, string>([["007", ""], ["7", "old"], ["Z", "last"]]);
+    const saved = m;
+    for (const k of m.keys()) {
+      console.log(k);
+      if (k === "007") { m = new Map<string, string>(); saved.delete("7"); saved.set("7", "new"); }
+    }
+    for (const v of saved.values()) console.log(v);
+    console.log(m.size, saved.size, saved.get("7"));
+  `],
   ["integrated fixture", readFileSync(new URL("./fixtures/tsmap.ts", import.meta.url), "utf8")],
   ["empty constructors infer direct writes and contextual types", `const m = new Map(); m.set("x",1); const s = new Set(); s.add(2); const typed:Map<string,number> = new Map(); console.log(m.get("x") ?? 0,s.has(2),typed.size);`],
   ["receiver, keys, values and constructor entries evaluate once in order", `let calls = 0; function key():string { calls++; return "x"; } function value():number { calls = calls * 10; return calls; } const m = new Map<string,number>([[key(),value()],[key(),value()]]); function receiver():Map<string,number> { calls++; return m; } console.log(calls,receiver().set(key(),value()) === m,calls); console.log(receiver().get(key()) ?? value(),calls);`],
