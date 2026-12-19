@@ -345,6 +345,7 @@ class WorkspaceCompiler {
     this.scriptCount = 0;
     this.procedureSpecs = new Map();
     this.procedures = [];
+    this.usedSharedProcedures = new Set();
     this.namedVariableBlocks = new WeakSet();
     this.inlineFunctions = new Map();
     // Functions that cannot be inlined (recursive, or with early/multiple
@@ -621,7 +622,9 @@ class WorkspaceCompiler {
       for (const owner of entry.fn.capturedEvents ?? []) compileProcedure(this.functionProcedures.get(owner));
       this.compileFunctionProcedure(entry);
     };
-    for (const entry of this.functionProcedures.values()) compileProcedure(entry);
+    for (const entry of this.functionProcedures.values()) {
+      if (!entry.fn.sharedHelper) compileProcedure(entry);
+    }
 
     sourceFile.statements.forEach((statement) => {
       if (this.isTypeOnlyStatement(statement)) return;
@@ -703,6 +706,11 @@ class WorkspaceCompiler {
     } else {
       for (const call of explicitStarts) this.compileTopLevelCall(call);
     }
+
+    // Helper discovery is conservative (e.g. includes may apply to a string
+    // or a list). Emit only actual calls. Iterating a Set also visits helpers
+    // requested transitively while compiling another helper's body.
+    for (const entry of this.usedSharedProcedures) compileProcedure(entry);
 
     return {
       source: this.source,
@@ -2235,6 +2243,9 @@ class WorkspaceCompiler {
       const origin = this.helperSourceOrigins.get(statement.name?.text);
       if (origin) this.mapHelperOrigin(statement, origin);
       this.registerInlineFunction(statement);
+      if (this.target.name === "kitten-n" && needed.has(statement.name.text)) {
+        this.inlineFunctions.get(statement.name.text).sharedHelper = true;
+      }
       // Keep user callback nodes bound to the original checker. Re-parsing a
       // string callback as an untyped helper loses contextual parameter and
       // return types (for example string[].map(x => x + x)).
@@ -2392,7 +2403,9 @@ class WorkspaceCompiler {
   }
 
   compileFunctionProcedureCall(call, parentId, asExpression) {
-    const { fn, spec, returnsValue } = this.functionProcedures.get(calleeName(call.expression));
+    const entry = this.functionProcedures.get(calleeName(call.expression));
+    const { fn, spec, returnsValue } = entry;
+    if (fn.sharedHelper) this.usedSharedProcedures.add(entry);
     // Captured event frames are appended after the declared parameters; they are
     // plain frame references, so they never take part in default-argument freezing.
     const frames = [];
@@ -6067,11 +6080,7 @@ class WorkspaceCompiler {
             this.connectInput(cmp, this.compileExpression(a, cmp), "A", "value");
             this.connectInput(cmp, this.compileExpression(b, cmp), "B", "value");
             if (!choice) return cmp;
-            const nan = this.addBlock({ type: "logic_compare", parent_id: choice, fields: { OP: "EQ" }, is_output: true });
-            const text = ts.factory.createCallExpression(ts.factory.createIdentifier("String"), undefined, [a]);
-            this.connectInput(nan, this.compileExpression(text, nan), "A", "value");
-            this.connectInput(nan, this.compileExpression(ts.factory.createStringLiteral("NaN"), nan), "B", "value");
-            this.connectInput(choice, nan, "A", "value");
+            this.connectInput(choice, this.compileNumberIsNaN(a, choice), "A", "value");
             this.connectInput(choice, cmp, "B", "value");
             // All original arguments have already run before this branch, even
             // when a is NaN. Return the original numeric NaN, never text "NaN".
@@ -7268,6 +7277,53 @@ class WorkspaceCompiler {
     }
   }
 
+  // KN's ordinary EQ treats NaN as equal to itself. For a numeric argument
+  // the original player's String conversion distinguishes NaN from infinities.
+  compileNumberIsNaN(value, parentId) {
+    const nan = this.addBlock({ type: "logic_compare", parent_id: parentId, fields: { OP: "EQ" }, is_output: true });
+    const text = ts.factory.createCallExpression(ts.factory.createIdentifier("String"), undefined, [value]);
+    this.connectInput(nan, this.compileExpression(text, nan), "A", "value");
+    this.connectInput(nan, this.compileExpression(ts.factory.createStringLiteral("NaN"), nan), "B", "value");
+    return nan;
+  }
+
+  // KN list searches compare by strict equality, return the first 1-based
+  // position (0 on a miss) or a boolean, and never yield. Retain the loop
+  // when another script could run between comparisons. In the VM a list
+  // operand can be evaluated after its needle, so do not reorder effects.
+  tryNativeArraySearch(call, parentId) {
+    const method = call.expression.name.text;
+    if (this.target.name !== "kitten-n" || (method !== "includes" && method !== "indexOf")) return null;
+    const target = call.expression.expression;
+    const [value, from] = call.arguments;
+    if (!value || (from && constantNumber(from) !== 0) || controlFlow.analyzeProgramConcurrency(this).hasConcurrentScripts) return null;
+    const needle = stripParens(value);
+    const literal = ts.isStringLiteral(needle) || ts.isNoSubstitutionTemplateLiteral(needle)
+      || ts.isNumericLiteral(needle) || needle.kind === ts.SyntaxKind.TrueKeyword || needle.kind === ts.SyntaxKind.FalseKeyword;
+    if (!literal && (this.expressionBindings.length || !ts.isIdentifier(stripParens(target)) || !sideEffectFree(needle))) return null;
+    if (method === "indexOf" || literal || this.expressionType?.(needle) === "string" || this.isKnownNonNaNNumber(needle)) {
+      return this.compileNativeArraySearch(target, value, method === "indexOf", parentId);
+    }
+    // SameValueZero in includes also matches NaN. Test an unknown numeric
+    // needle once, then only pay for the original loop on the NaN path.
+    if (this.expressionType?.(value) !== "number") return null;
+    return evaluatedChoice(this, [target, value], parentId, ([list, item], definition) =>
+      returnChoice(this, definition, p => this.compileNumberIsNaN(item, p),
+        p => this.compileHelperCall("__arr_includes", list, [item, ts.factory.createNumericLiteral(0), ts.factory.createNumericLiteral(1)], p),
+        p => this.compileNativeArraySearch(list, item, false, p)));
+  }
+
+  compileNativeArraySearch(target, value, index, parentId) {
+    const result = index ? this.addBlock({ type: "math_arithmetic", fields: { type: "minus" }, parent_id: parentId, is_output: true }) : parentId;
+    const find = this.addBlock({ type: index ? "list_index_of" : "list_is_exist", parent_id: result, is_output: true });
+    this.connectInput(find, this.compileExpression(target, find), "list", "value");
+    this.connectInput(find, this.compileExpression(value, find), "list_item_value", "value");
+    if (!index) return find;
+    this.connectInput(result, find, "A", "value");
+    this.connectInput(result, this.addBlock({ type: "math_number", fields: { NUM: "1" }, parent_id: result, is_output: true }), "B", "value");
+    return result;
+  }
+
   compileMethodCall(call, parentId) {
     if (!ts.isPropertyAccessExpression(call.expression)) return null;
     const target = call.expression.expression;
@@ -7283,6 +7339,8 @@ class WorkspaceCompiler {
       return this.compileHelperCall(synthesized.name, target, synthesized.extra, parentId);
     }
     if (this.isArrayExpression(target)) {
+      const native = this.tryNativeArraySearch(call, parentId);
+      if (native) return native;
       switch (method) {
         case "includes": return helper("__arr_includes", args[0], args[1] ?? literal(0), literal(this.expressionType?.(args[0]) === "number" ? 1 : 0));
         case "indexOf": return helper("__arr_indexOf", args[0], args[1] ?? literal(0), literal(this.expressionType?.(args[0]) === "number" ? 1 : 0));
