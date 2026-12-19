@@ -5,7 +5,7 @@ import { needsClassInheritance, lowerClassInheritance } from "./tsfeat-class-inh
 
 // Classes are statically bound functions plus ordinary share-object handles.
 // No prototype lookup, method values or host objects reach the block compiler.
-export function lowerTsClasses(input, sourceIdentity = input.fileName) {
+export function lowerTsClasses(input, sourceIdentity = input.fileName, { directFields = false, directFactories } = {}) {
   if (needsClassInheritance(input)) return lowerClassInheritance(input, sourceIdentity);
   const ambient = node => !!(node.flags & ts.NodeFlags.Ambient)
     || node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword);
@@ -511,6 +511,23 @@ export function lowerTsClasses(input, sourceIdentity = input.fileName) {
       f.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword)), field.type);
     return zero;
   };
+  // Only move scalar literals. In particular, an assertion could disguise a
+  // reference as a scalar and must still go through normal assignment checks.
+  const withoutParens = value => {
+    while (ts.isParenthesizedExpression(value)) value = value.expression;
+    return value;
+  };
+  const literalField = field => {
+    const value = withoutParens(field.initializer);
+    const type = checker.getTypeAtLocation(field.node.name);
+    if (ts.isStringLiteralLike(value)) return type.flags & ts.TypeFlags.StringLike;
+    if (value.kind === ts.SyntaxKind.TrueKeyword || value.kind === ts.SyntaxKind.FalseKeyword) {
+      return type.flags & ts.TypeFlags.BooleanLike;
+    }
+    const number = ts.isPrefixUnaryExpression(value) && value.operator === ts.SyntaxKind.MinusToken
+      ? withoutParens(value.operand) : value;
+    return (type.flags & ts.TypeFlags.NumberLike) && ts.isNumericLiteral(number);
+  };
   const result = ts.transform(sourceFile, [transformationContext => {
     context = transformationContext;
     const visit = node => {
@@ -556,19 +573,28 @@ export function lowerTsClasses(input, sourceIdentity = input.fileName) {
         if (!record.arities.size) record.arities.add(record.ctor?.parameters.length ?? 0);
         const instance = id(record.self);
         const constructor = record.ctor;
-        const allocation = f.createVariableStatement(undefined, f.createVariableDeclarationList([
-          f.createVariableDeclaration(instance, undefined, classType, f.createObjectLiteralExpression(
-            fields.map(field => f.createPropertyAssignment(f.createStringLiteral(field.name), placeholder(field))))),
-        ], ts.NodeFlags.Const));
         const initialization = [];
-        for (const field of fields) if (field.initializer) initialization.push(ts.setOriginalNode(
-          assign(property(instance, field.name), ts.visitNode(field.initializer, visitor(record.self))), field.initializer));
+        const literal = f.createObjectLiteralExpression(fields.map(field => {
+          // An earlier initializer can call a method that writes a later
+          // field. Keep every write after the first deferred one in order.
+          const direct = directFields && field.initializer && !initialization.length && literalField(field);
+          if (field.initializer && !direct) initialization.push(ts.setOriginalNode(
+            assign(property(instance, field.name), ts.visitNode(field.initializer, visitor(record.self))), field.initializer));
+          return f.createPropertyAssignment(f.createStringLiteral(field.name), direct ? field.initializer : placeholder(field));
+        }));
+        const allocation = f.createVariableStatement(undefined, f.createVariableDeclarationList([
+          f.createVariableDeclaration(instance, undefined, classType, literal),
+        ], ts.NodeFlags.Const));
         const constructorName = fresh(record.name + "_constructor");
+        const directReturn = directFields && !constructor && !initialization.length;
         for (const arity of record.arities) {
+          // A static method can also end in "_new_0". Only actual factories
+          // are candidates for replacing a wrapper with its heap allocator.
+          if (directReturn) directFactories?.add(record.factory + "_" + arity);
           origins.set(record.factory + "_" + arity, { file: input, offset: node.getStart(sourceFile) });
           origins.set(constructorName + "_" + arity, { file: input, offset: (constructor ?? node).getStart(sourceFile) });
           const forwarded = Array.from({ length: arity }, (_, i) => fresh(record.name + "_arg" + i));
-          const statements = [allocation, ...initialization];
+          const statements = directReturn ? [] : [allocation, ...initialization];
           if (constructor) {
             const body = [];
             for (const omitted of constructor.parameters.slice(arity)) {
@@ -590,7 +616,7 @@ export function lowerTsClasses(input, sourceIdentity = input.fileName) {
             statements.push(f.createExpressionStatement(f.createCallExpression(id(constructorName + "_" + arity), undefined,
               [instance, ...forwarded.map(id)])));
           }
-          statements.push(f.createReturnStatement(instance));
+          statements.push(f.createReturnStatement(directReturn ? literal : instance));
           helpers.push(makeFunction(record.factory + "_" + arity, forwarded.map((name, i) => f.createParameterDeclaration(undefined,
             undefined, name, undefined, constructor?.parameters[i]?.type ?? typeOf(constructor?.parameters[i]?.name ?? node.name))), classType, statements));
         }

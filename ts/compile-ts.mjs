@@ -47,6 +47,7 @@ function fail(message, location = null, code = "NEKOC") {
 }
 
 const helperOrigins = new WeakMap();
+const directClassFactories = new WeakSet();
 const frontendOriginals = new WeakMap();
 const methodBmpGuards = new WeakMap();
 const blockSourceNodes = new WeakMap();
@@ -257,7 +258,8 @@ function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations, entryTa
     const collections = lowerTsCollections(destructured, sourceIdentity, { listCollections });
     if (hasRegexTest) lowerTsMethods(collections, sourceIdentity, { declarations, validateRegexOnly: true });
     const nullable = lowerTsNullable(collections, sourceIdentity);
-    const classes = lowerTsClasses(nullable, sourceIdentity);
+    const directFactories = new Set();
+    const classes = lowerTsClasses(nullable, sourceIdentity, { directFields: entryTarget === "kitten-n", directFactories });
     const names = new Set(classes === sourceFile ? [] : classes.statements
       .filter(node => ts.isFunctionDeclaration(node) && node.name?.text.startsWith("__nekocClass_"))
       .map(node => node.name.text));
@@ -284,6 +286,7 @@ function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations, entryTa
       for (const statement of lowered.statements) {
         const origin = origins?.get(statement.name?.text);
         if (origin) mark(statement, origin);
+        if (directFactories.has(statement.name?.text)) directClassFactories.add(statement);
       }
     }
     frontendOriginals.set(lowered, sourceFile);
@@ -658,7 +661,7 @@ class WorkspaceCompiler {
       for (const owner of entry.fn.capturedEvents ?? []) compileProcedure(this.functionProcedures.get(owner));
       this.compileFunctionProcedure(entry);
     };
-    for (const entry of this.functionProcedures.values()) {
+    for (const entry of this.functionProceduresById.values()) {
       if (!entry.fn.sharedHelper) compileProcedure(entry);
     }
 
@@ -804,7 +807,7 @@ class WorkspaceCompiler {
       const originalModule = moduleSourceFile;
       moduleSourceFile = lowerFrontendFeatures(moduleSourceFile,
         sourceIdentity(this.entryPath, resolvedPath),
-        this.host.readFile(DECLARATIONS) ?? defaultHost.readFile(DECLARATIONS) ?? "");
+        this.host.readFile(DECLARATIONS) ?? defaultHost.readFile(DECLARATIONS) ?? "", this.target.name);
       const staticBindings = staticFunctionBindings.get(moduleSourceFile);
       // Modules only register functions; never silently omit initialization.
       for (const statement of originalModule.statements) {
@@ -1645,16 +1648,21 @@ class WorkspaceCompiler {
       visit(source);
     }
     this.planInlineBudget(required);
-    this.functionProceduresById = new Map();
+    // defineProc("fn-...") shares the generated procedure ID namespace.
+    // Disambiguate the whole stem so labels and parameter IDs follow it too.
+    const prefix = "kn-proc-fn-";
+    const usedIds = new Set(Array.from(this.procedureSpecs.values(), spec => spec.id));
     for (const [name, fn] of this.inlineFunctions) {
       if (!required.has(name)) continue;
       const returnsValue = returnValues.get(name);
       if (this.procedureSpecs.has(name)) {
         this.unsupported(fn.body, `Function ${name} clashes with a procedure of the same name`);
       }
-      const part = sanitizeIdPart(name);
+      const id = allocateResourceId(prefix + sanitizeIdPart(name), usedIds);
+      usedIds.add(id);
+      const part = id.slice(prefix.length);
       const spec = {
-        id: `kn-proc-fn-${part}`,
+        id,
         name,
         type: returnsValue ? "ROUND" : "NORMAL",
         params: [
@@ -1670,8 +1678,24 @@ class WorkspaceCompiler {
       for (const owner of fn.capturedEvents ?? []) {
         spec.params.push({ id: `${spec.id}-capture-${owner}`, type: "String", name: `__eventFrame_${owner}` });
       }
-      const entry = { fn, spec, returnsValue };
-      this.functionProcedures.set(name, entry);
+      this.functionProcedures.set(name, { fn, spec, returnsValue });
+    }
+    // Imported factories can precede their allocators. Resolve aliases only
+    // after registration, and emit each real definition once via the ID map.
+    this.functionProceduresById = new Map();
+    for (const [name, entry] of this.functionProcedures) {
+      const { fn, spec } = entry;
+      if (directClassFactories.has(fn.sourceNode) && spec.params.length === 1
+        && fn.body.statements?.length === 1 && ts.isReturnStatement(fn.body.statements[0])) {
+        const factory = this.objectFactoryFor(fn.body.statements[0].expression);
+        const allocator = factory && this.functionProcedures.get(factory.name);
+        // Only the label may remain on either side. Dynamic values, boxed
+        // booleans and captured frames still need their original call site.
+        if (allocator?.returnsValue && !factory.indices.length && allocator.spec.params.length === 1) {
+          this.functionProcedures.set(name, allocator);
+          continue;
+        }
+      }
       this.functionProceduresById.set(spec.id, entry);
     }
   }
@@ -5425,16 +5449,12 @@ class WorkspaceCompiler {
         is_output: true,
       });
     }
-    if (
-      ts.isPrefixUnaryExpression(expression) &&
-      expression.operator === ts.SyntaxKind.MinusToken &&
-      ts.isNumericLiteral(expression.operand) &&
-      Number.isFinite(Number(expression.operand.text))
-    ) {
+    const negative = negativeLiteralSource(expression);
+    if (negative !== null) {
       return this.addBlock({
         type: "math_number",
         parent_id: parentId,
-        fields: { NUM: `-${expression.operand.text}` },
+        fields: { NUM: negative },
         is_output: true,
       });
     }
@@ -6719,7 +6739,13 @@ class WorkspaceCompiler {
   prepareShareObjects() {
     // Include synthesized timer/callback bodies in the same type-query program.
     const files = new Set(this.objectSourceFiles);
-    for (const fn of this.inlineFunctions.values()) files.add(functionSourceFile(fn));
+    const unusedBodies = new Set();
+    for (const fn of this.inlineFunctions.values()) {
+      files.add(functionSourceFile(fn));
+      // Callback helpers compile the original body. Their printed copies
+      // still belong to the type program but need no second set of allocators.
+      if (ts.isFunctionDeclaration(fn.sourceNode) && fn.sourceNode.body !== fn.body) unusedBodies.add(fn.sourceNode.body);
+    }
     const typeFiles = [...new Set([...files].map(file => ts.getOriginalNode(file)))];
     // Type snapshots and validation walk the parsed trees; tsfeat lowering
     // re-parented their shared nodes, so restore parsed parents meanwhile.
@@ -6730,6 +6756,7 @@ class WorkspaceCompiler {
     const literals = [];
     const arrays = [];
     const visit = node => {
+      if (unusedBodies.has(node)) return;
       if (ts.isArrayLiteralExpression(node)) arrays.push(node);
       if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
         && this.objectTypes.object(node.expression)) {
@@ -6778,18 +6805,31 @@ class WorkspaceCompiler {
     this.globalVariables.add(STARTUP_READY);
     this.initialValues[STARTUP_READY] = 0;
     const parts = [];
+    const kn = this.target.name === "kitten-n";
+    const width = this.objectSlots.size;
+    const handle = kn ? (width === 1 ? `${this.objectHeap}.length` : `${this.objectHeap}.length - ${width - 1}`)
+      : `${this.objectHeap}.length - ${width} + 1`;
     literals.forEach((literal, n) => {
       const name = `__nekocObjectNew${n}`;
-      this.objectFactories.set(literal, name);
-      const params = literal.properties.map((_, i) => `__nekocObjectValue${n}_${i}`);
-      // Evaluate *all* property initializers as call arguments before allocating.
-      // An immutable numeric handle avoids list-reporter socket restrictions in
-      // the editor and preserves identity across variables/parameters/broadcasts.
-      const values = Array(this.objectSlots.size).fill("0");
-      literal.properties.forEach((property, i) => { values[this.objectSlots.get(property.name.text)] = params[i]; });
+      const params = [], indices = [];
+      this.objectFactories.set(literal, { name, indices });
+      // Evaluate dynamic values once in source order, before the atomic
+      // appends in slot order. Even a duplicate key can have side effects.
+      const values = Array(width).fill("0");
+      literal.properties.forEach((property, i) => {
+        const slot = this.objectSlots.get(property.name.text);
+        const value = kn && ts.isPropertyAssignment(property) ? heapLiteralSource(property.initializer) : null;
+        if (value !== null) {
+          values[slot] = value;
+        } else {
+          indices.push(i);
+          values[slot] = `__nekocObjectValue${n}_${i}`;
+          params.push(values[slot]);
+        }
+      });
       parts.push(`function ${name}(${params.join(",")}) {
         ${values.map(value => `${this.objectHeap}.push(${value});`).join("\n")}
-        return ${this.objectHeap}.length - ${this.objectSlots.size} + 1;
+        return ${handle};
       }`);
     });
     const helpers = ts.createSourceFile("__nekoc_object_heap.ts", parts.join("\n"), ts.ScriptTarget.Latest, true);
@@ -6813,13 +6853,23 @@ class WorkspaceCompiler {
     });
   }
 
-  compileObjectLiteral(expression, parentId) {
+  objectFactoryFor(expression) {
     // Successive lowering/loop-renaming passes can put the planned literal
     // between this node and the parsed root. Check every original link.
-    let name;
-    for (let node = expression; node && !name; node = node.original) name = this.objectFactories.get(node);
-    if (!name) this.unsupported(expression, "Object literal was not planned for the share player");
-    const args = expression.properties.map(property => ts.isShorthandPropertyAssignment(property) ? property.name : property.initializer);
+    for (let node = expression; node; node = node.original) {
+      const factory = this.objectFactories.get(node);
+      if (factory) return factory;
+    }
+  }
+
+  compileObjectLiteral(expression, parentId) {
+    const factory = this.objectFactoryFor(expression);
+    if (!factory) this.unsupported(expression, "Object literal was not planned for the share player");
+    const { name, indices } = factory;
+    const args = indices.map(i => {
+      const property = expression.properties[i];
+      return ts.isShorthandPropertyAssignment(property) ? property.name : property.initializer;
+    });
     return this.compileExpressionCall(ts.factory.createCallExpression(ts.factory.createIdentifier(name), undefined, args), parentId);
   }
 
@@ -6871,12 +6921,15 @@ class WorkspaceCompiler {
     };
     checkYield(left.expression);
     checkYield(expression.right);
-    // Cache the reference before the RHS (including any function calls).
-    const n = this.nextId;
-    const obj = ts.factory.createIdentifier(`__objectTarget${n}`);
+    // The procedure already captured the handle at call entry. An inline
+    // argument, on the other hand, can still be an unevaluated expression.
+    const receiver = stripParens(left.expression);
+    const parameter = this.target.name === "kitten-n" && ts.isIdentifier(receiver)
+      && this.functionParams?.has(receiver.text) && !this.lookupExpressionBinding(receiver.text);
+    const obj = parameter ? receiver : ts.factory.createIdentifier(`__objectTarget${this.nextId}`);
     const key = this.objectKey(left);
     const assign = (target, value) => this.compileAssignmentExpression(ts.factory.createBinaryExpression(target, ts.SyntaxKind.EqualsToken, value), parentId);
-    const first = assign(obj, left.expression);
+    const first = parameter ? null : assign(obj, left.expression);
     const id = this.addBlock({ type: "replace_list_item", parent_id: parentId, fields: { item: "any" } });
     this.connectInput(id, this.compileExpression(ts.factory.createIdentifier(this.objectHeap), id), "list", "value");
     const index = this.objectIndex(obj, key);
@@ -6898,9 +6951,10 @@ class WorkspaceCompiler {
       valueId = stringAdd ? this.compileTextJoin([{ expression: read }, { expression: expression.right }], id) : this.compileExpression(value, id);
     }
     this.connectInput(id, valueId, "list_item_value", "value");
-    this.connectNext(first, id);
+    if (first) this.connectNext(first, id);
     const atomic = this.addBlock({ type: "warp", parent_id: parentId });
-    this.connectInput(atomic, first, "DO", "statement");
+    if (parameter) this.blocks[id].parent_id = atomic;
+    this.connectInput(atomic, first ?? id, "DO", "statement");
     return atomic;
   }
 
@@ -7124,8 +7178,11 @@ class WorkspaceCompiler {
       case "push": case "unshift":
         // 接收者是普通变量、只有一个参数且参数没有副作用时，先算哪个都一样，
         // 直接生成列表积木，省掉冻结求值顺序的那层过程（官方运行时里每次约 2 µs）。
+        // The reserved heap receives only literals or already evaluated
+        // procedure parameters. Its appends need no second argument snapshot.
         if (call.arguments.length === 1 && ts.isIdentifier(target) && sideEffectFree(call.arguments[0])
-          && ["number", "string"].includes(this.expressionType?.(call.arguments[0]))) {
+          && (this.target.name === "kitten-n" && target.text === this.objectHeap
+            || ["number", "string"].includes(this.expressionType?.(call.arguments[0])))) {
           const id = this.addBlock({ type: method === "push" ? "list_append" : "list_insert_value", parent_id: parentId });
           this.connectInput(id, this.compileExpression(target, id), "list", "value");
           this.connectInput(id, this.compileExpression(call.arguments[0], id), "list_item_value", "value");
@@ -8475,6 +8532,22 @@ function selfVariableHandleCall(call) {
     methodName: call.expression.name.text,
     nameArg: receiver.arguments[0],
   };
+}
+
+// Subtraction from zero would turn -(0) into +0, including in deferred fields.
+function negativeLiteralSource(node) {
+  if (!ts.isPrefixUnaryExpression(node) || node.operator !== ts.SyntaxKind.MinusToken) return null;
+  const operand = stripParens(node.operand);
+  return ts.isNumericLiteral(operand) && Number.isFinite(Number(operand.text)) ? `-${operand.text}` : null;
+}
+
+// Only embed scalar literals with a round socket. Boolean and list reporters
+// still use the regular argument boxing path.
+function heapLiteralSource(node) {
+  node = stripParens(node);
+  if (ts.isStringLiteralLike(node)) return JSON.stringify(node.text);
+  if (ts.isNumericLiteral(node) && Number.isFinite(Number(node.text))) return node.text;
+  return negativeLiteralSource(node);
 }
 
 function constantInitialValue(node) {

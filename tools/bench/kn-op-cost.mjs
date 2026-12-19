@@ -214,6 +214,15 @@ export const CASES = {
     }
     total = (listItem("left", "last", 1) as number) + (listItem("right", "last", 1) as number);
   });`, total: 32767 },
+  classFields: {
+    functions: `class Vec { x = 3; y = 4; }`,
+    body: `warp(() => {
+      let s = 0;
+      for (let i = 0; i < 3500; i++) { const v = new Vec(); s += v.x + v.y; }
+      total = s;
+    });`,
+    total: 24500,
+  },
   listBufferBranch: { globals: ["acc", "bias = 37"], functions: `
     defineProc("rows", [], () => { warp(() => {
       deleteListItem("values", "all", 1);

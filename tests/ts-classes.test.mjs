@@ -39,6 +39,11 @@ function assertOfficialClassLowering(report, { emptyLayout = false } = {}) {
   }
   assert.ok([...types].some(type => /^(?:list_(?:append|insert|replace|set)|replace_list_item)/.test(type)),
     "fields allocate or update the shared list heap");
+  const definitions = new Set(report.procedures.map(p => p.id));
+  assert.equal(definitions.size, report.procedures.length, "each procedure is emitted once");
+  for (const block of blocks.filter(b => b.type.startsWith("procedures_2_call"))) {
+    assert.ok(definitions.has(block.fields.NAME), `missing procedure ${block.fields.NAME}`);
+  }
   for (const procedure of report.procedures) {
     const procedureBlocks = Object.values(procedure.workspaceData.blocks);
     for (const parameter of procedure.params.filter(parameter => parameter.type === "String")) {
@@ -95,6 +100,102 @@ test("classes, fields, constructors and methods emit share-player-supported bloc
 
 test("class fixture matches Node logs through the real compiler and VM", () => {
   assertJsLogs(fixture);
+});
+
+test("KN literal fields allocate directly in one atomic procedure on every new", () => {
+  const source = `class Vec { x = 3; y = 4; }
+    const first = new Vec(); let last = first; let sum = 0;
+    for (let i = 0; i < 3; i++) {
+      const v = new Vec(); sum += v.x + v.y; last = v;
+    }
+    const alias = last; alias.x += 10;
+    console.log(sum, first.x, last.x, alias === last, first === last);`;
+  const report = compileSource(source);
+  assertOfficialClassLowering(report);
+  const allocators = report.procedures.filter(p => p.name.startsWith("__nekocObjectNew"));
+  assert.equal(allocators.length, 1);
+  assert.ok(!report.procedures.some(p => p.name.endsWith("_new_0")));
+  const [allocator] = allocators;
+  const { blocks, connections } = allocator.workspaceData;
+  const input = (block, name) => blocks[Object.keys(connections[block.id]).find(id => connections[block.id][id].input_name === name)];
+  const ops = Object.values(blocks);
+  const appends = ops.filter(b => b.type === "list_append");
+  assert.equal(input(blocks[allocator.id], "STACK").type, "warp");
+  assert.deepEqual(appends.map(b => input(b, "list_item_value").fields.NUM), ["3", "4"]);
+  assert.ok(!ops.some(b => ["replace_list_item", "variables_set", "procedures_2_parameter", "procedures_2_callnoreturn"].includes(b.type)));
+  assert.equal(ops.filter(b => b.type === "math_arithmetic").length, 1);
+  const calls = Object.values(report.workspaceData.blocks).filter(b => b.type === "procedures_2_callreturn");
+  assert.deepEqual(calls.map(b => b.fields.NAME), [allocator.id, allocator.id]);
+  assertJsLogs(source);
+});
+
+test("KN imported and local classes resolve their own zero-argument allocators in either registration order", () => {
+  const report = compileSource(`import { read } from "./other";
+    class C { value = 2; } console.log(read(), new C().value);`, {
+    "other.ts": `class C { value = 1; } export function read() { return new C().value; }`,
+  });
+  const blocks = assertOfficialClassLowering(report);
+  const allocators = report.procedures.filter(p => p.name.startsWith("__nekocObjectNew"));
+  assert.equal(allocators.length, 2);
+  assert.ok(!report.procedures.some(p => p.name.endsWith("_new_0")));
+  for (const allocator of allocators) {
+    assert.deepEqual(allocator.params.map(p => p.type), ["Label"]);
+    const calls = blocks.filter(b => b.type === "procedures_2_callreturn" && b.fields.NAME === allocator.id);
+    assert.equal(calls.length, 1);
+    const values = Object.values(allocator.workspaceData.blocks).filter(b => b.type === "math_number");
+    assert.deepEqual(values.map(b => b.fields.NUM), [report.workspaceData.blocks[calls[0].id] ? "2" : "1"]);
+  }
+});
+
+test("KN static method names ending in _new_0 do not identify a class factory", () => {
+  const report = compileSource(`class C { static make_new_0() { return { x: 4 }; } }
+    console.log(C.make_new_0().x);`);
+  assertOfficialClassLowering(report);
+  const method = report.procedures.find(p => p.name.endsWith("_make_new_0"));
+  assert.ok(method);
+  assert.ok(Object.values(report.workspaceData.blocks).some(b => b.fields?.NAME === method.id));
+});
+
+test("KN field initialization preserves a later overwrite after a method and constructor defaults", () => {
+  const source = `let trace = "";
+    function mark(label: string, n: number) { trace += label; return n; }
+    class C {
+      first = 3;
+      copied = this.prepare();
+      last = 4;
+      zero = -(0);
+      prepare(): number { this.last = 99; return mark("f", this.first); }
+      constructor(public n = mark("d", this.last)) { trace += "b"; }
+    }
+    const a = new C(); const b = new C(mark("a", 7));
+    console.log(trace, a.copied, a.last, a.n, b.copied, b.last, b.n, 1 / a.zero);`;
+  assertJsLogs(source, { target: ts.ScriptTarget.ES2022 });
+});
+
+test("KN implicit derived constructors forward defaults before overriding literal fields and allocating references", () => {
+  assertJsLogs(`class Item { value = 1; }
+    class Base { x = 2; constructor(public seed = this.x) { this.x++; } }
+    class Derived extends Base { x = 8; item = new Item(); }
+    const a = new Derived(); const b = new Derived(5);
+    const alias = a.item; alias.value += a.seed;
+    console.log(a.x, a.seed, b.x, b.seed, alias === a.item, a.item === b.item, a.item.value, b.item.value);`,
+    { target: ts.ScriptTarget.ES2022 });
+});
+
+test("KN literal fields cannot smuggle a numeric handle through a reference assertion", () => {
+  assertRejected(`class Box { tag = 1; item = (0 as unknown as { x: number }); }
+    console.log(new Box().item.x);`, /shape|reference/i);
+});
+
+test("KN recursive constructions keep the current instance across nested allocations", () => {
+  assertJsLogs(`class Chain {
+    value = 1;
+    constructor(n: number) {
+      if (n > 0) { const child = new Chain(n - 1); this.value += child.value; }
+    }
+  }
+  const a = new Chain(3); const b = new Chain(1);
+  console.log(a.value, b.value, a === b);`);
 });
 
 test("nonrecursive methods share the object heap and keep invocation temporaries in script variables", () => {
