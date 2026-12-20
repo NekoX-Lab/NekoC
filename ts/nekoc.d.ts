@@ -222,7 +222,7 @@ declare namespace cloud {
   /** Device-local on KN; private cloud variable on Kitten 4. */
   function privateVariable<T extends number | string>(name: string, initial: T, options?: NekoCloudOptions): NekoCloudVariable<T extends number ? number : string>;
   /** Kitten N device-local list. Anonymous runs use session data only. */
-  function localList<T extends number | string = string>(name: string, initial?: T[]): NekoLocalList<T>;
+  function localList<T extends number | string = string>(name: string, initial?: T[]): NekoLocalList<[T] extends [never] ? string : T extends number ? number : string>;
   /** Shared text snapshot on KN; native public list on Kitten 4. */
   function list<T extends number | string = string>(name: string, options?: NekoSharedListOptions): NekoSharedList<T>;
 }

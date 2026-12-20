@@ -90,6 +90,22 @@ test("cloud lowering preserves user source locations and timer checks", () => {
     /timers cannot be combined/i);
 });
 
+test("list initializers infer a mutable primitive type and unrelated bindings remain in scope", t => {
+  const f = fixture(t, `const items = cloud.localList("bag", ["a"]);
+    const amounts = cloud.localList("totals", [1, 2]);
+    const note = cloud.list("feed");
+    const info = {length:3};
+    function twice(getVar: number) { return getVar + getVar; }
+    onStart(() => { items.push("b"); amounts.push(3); note.push("ok");
+      console.log(items.get(2), amounts.get(3), note.get(1), twice(info.length)); });`);
+  assert.equal(JSON.parse(f.cli(["check", f.entry, "--json"])).ok, true);
+  assert.deepEqual(f.run(f.build("inferred.bcmkn").out).logs, ["b 3 ok 6"]);
+  f.save("main.ts", `const cloud = {variable:4}; onStart(() => { console.log(cloud.variable); });`);
+  assert.deepEqual(JSON.parse(f.cli(["check", f.entry, "--json"])), {ok:true,diagnostics:[]});
+  assert.throws(() => compile(`const feed = cloud.list("items"); function getVar() { return ""; }
+    onStart(() => { feed.push("a"); });`), /builtin getVar/);
+});
+
 test("invalid bindings and unsupported calls fail before block generation", () => {
   for (const [source, pattern, target] of [
     ["let a = cloud.variable('x', 1);", /top-level const/],
@@ -288,6 +304,29 @@ test("KN shared lists reject malformed shards, allow explicit recovery, and eval
   for (const optimize of [false, true]) {
     const { out } = f.build(`invalid-${optimize}.bcmkn`, ...(optimize ? ["--optimize"] : []));
     assert.deepEqual(f.run(out).logs, ["false 0 103ab c 1", "false 000 2", "true false false 4", "1 a 0 true"]);
+  }
+});
+
+test("numeric snapshots accept finite records, reject corruption and preserve operation order", t => {
+  const f = fixture(t, `const rows = cloud.list<number>("rows", {shards:2});
+    let path = ""; let done = 0;
+    function index() { path += "i"; return 1; }
+    function value() { path += "v"; return -2.5; }
+    onStart(() => {
+      setVar("rows", "103bad");
+      console.log(rows.tryPush(1), rows.length(), getVar("rows"));
+      setVar("rows", ""); setVar("rows#2", "1018");
+      console.log(rows.tryPush(1), getVar("rows#2"));
+      rows.clear();
+      console.log(rows.tryInsert(index(),value()),path,rows.get(1));
+      console.log(rows.tryPush(0/0),rows.trySet(1,1/0),rows.tryPush(1e-8),rows.tryPush(0));
+      console.log(rows.length(), rows.get(1), rows.get(2), rows.get(3), rows.indexOf(0));
+      done = 1;
+    });`);
+  for (const optimize of [false, true]) {
+    const { out } = f.build(`number-${optimize}.bcmkn`, ...(optimize ? ["--optimize"] : []));
+    assert.deepEqual(f.run(out).logs, ["false 0 103bad", "false 1018", "true iv -2.5",
+      "false false true true", "3 -2.5 1e-8 0 3"]);
   }
 });
 

@@ -15,7 +15,7 @@ import * as controlFlow from "./control-flow.mjs";
 import { jsEquality } from "./js-equality.mjs";
 import { analyzeRecursiveLocals, rewriteRecursiveCalls, shouldOptimizeRecursiveLocals } from "./recursive-frames.mjs";
 import { compileTarget, checkTargetBlock } from "./compile-target.mjs";
-import { lowerCloudData } from "./cloud-data.mjs";
+import { lowerCloudData, shadowsCloud } from "./cloud-data.mjs";
 import { lowerTsValues } from "./tsfeat-values.mjs";
 import { lowerTsSequences } from "./tsfeat-sequences.mjs";
 import { lowerTsDestructuring } from "./ts-r2-destructure.mjs";
@@ -9575,6 +9575,7 @@ const DECLARATIONS = fileURLToPath(new URL("./nekoc.d.ts", import.meta.url));
 
 /** Type-checks an entry file against ts/nekoc.d.ts. Returns diagnostics for user files only. */
 export function checkTypes(inputPath, host) {
+  const entry = path.resolve(inputPath);
   const options = {
     noEmit: true,
     target: ts.ScriptTarget.ES2020,
@@ -9588,6 +9589,9 @@ export function checkTypes(inputPath, host) {
     skipLibCheck: true,
     strict: false,
   };
+  if (shadowsCloud(entry, (host ?? defaultHost).readFile(entry))) {
+    options.moduleDetection = ts.ModuleDetectionKind.Force;
+  }
   let compilerHost;
   if (host) {
     compilerHost = {
@@ -9603,7 +9607,7 @@ export function checkTypes(inputPath, host) {
       useCaseSensitiveFileNames: () => true, getNewLine: () => "\n",
     };
   }
-  const program = ts.createProgram([DECLARATIONS, path.resolve(inputPath)], options, compilerHost);
+  const program = ts.createProgram([DECLARATIONS, entry], options, compilerHost);
   const declarations = path.resolve(DECLARATIONS);
   const syntaxKey = d => JSON.stringify([d.file?.fileName, d.start, d.code]);
   const syntax = new Set(program.getSyntacticDiagnostics().map(syntaxKey));

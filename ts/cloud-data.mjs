@@ -22,6 +22,18 @@ const unwrap = node => {
   return node;
 };
 
+// Plain scripts may already use `cloud` as an ordinary variable. Give such
+// a script its own scope for the checker, just like an ES module. Its local
+// symbol then shadows the ambient namespace, without masking duplicates.
+export function shadowsCloud(entry, text) {
+  if (!text?.includes("cloud") && !text?.includes("\\u")) return false;
+  const file = ts.createSourceFile(entry, text, ts.ScriptTarget.Latest, true);
+  if (ts.isExternalModule(file)) return false;
+  return file.statements.some(stmt => ts.isVariableStatement(stmt)
+    ? stmt.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === "cloud")
+    : (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name?.text === "cloud");
+}
+
 export function lowerCloudData(input, target, resources, constant, origins, fail) {
   if (!input.text.includes("cloud") && !input.text.includes("\\u")) return input;
   const file = ts.createSourceFile(input.fileName, input.text, ts.ScriptTarget.Latest, true);
@@ -29,6 +41,12 @@ export function lowerCloudData(input, target, resources, constant, origins, fail
   const symbol = node => ts.isShorthandPropertyAssignment(node.parent)
     ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
   const handles = new Map(), names = new Set(), reserved = new Set(), edits = [];
+  const requireBuiltin = (name, location) => {
+    const binding = checker.resolveName(name, location, ts.SymbolFlags.Value, false);
+    if (binding?.declarations?.length && !handles.has(binding)) {
+      fail(binding.declarations[0], `Cloud operations need the builtin ${name}. Rename this binding`);
+    }
+  };
   const walk = (node, visit) => {
     if (ts.isTypeNode(node)) return;
     visit(node);
@@ -212,7 +230,7 @@ export function lowerCloudData(input, target, resources, constant, origins, fail
       edits.push([start, access.end, helper]);
       return;
     }
-    reserved.add(builtin);
+    requireBuiltin(builtin, call);
     const prefix = [JSON.stringify(name)];
     if (mode) prefix.push(JSON.stringify(mode));
     if (method === "clear") prefix.push("0");
@@ -223,12 +241,7 @@ export function lowerCloudData(input, target, resources, constant, origins, fail
     if (typed) edits.push([call.end, call.end, ` as ${element})`]);
   });
   const generated = sharedListHelpers(helpers, reserved);
-  if (reserved.size) walk(file, node => {
-    if (ts.isIdentifier(node) && reserved.has(node.text) && ts.isDeclaration(node.parent)
-      && node.parent.name === node && !handles.has(symbol(node))) {
-      fail(node, `Cloud operations need the builtin ${node.text}. Rename this binding`);
-    }
-  });
+  for (const name of reserved) requireBuiltin(name, file);
   // Keep user offsets for diagnostics, including calls nested inside method
   // arguments. Generated codec bodies refer to their resource declaration.
   let code = "", cursor = 0;
@@ -313,9 +326,9 @@ function sharedListHelpers(helpers, reserved) {
     else {
       const action = {
         push: "", length: "",
-        get: `if (count === i) return ${numeric ? "toNumber(current)" : "current"};`,
-        contains: `if (${numeric ? "toNumber(current)" : "current"} === v) return true;`,
-        indexOf: `if (${numeric ? "toNumber(current)" : "current"} === v) return count;`,
+        get: `if (count === i) return ${numeric ? "decoded" : "current"};`,
+        contains: `if (${numeric ? "decoded" : "current"} === v) return true;`,
+        indexOf: `if (${numeric ? "decoded" : "current"} === v) return count;`,
         insert: `if (count === i) out = join(out, packet); out = join(out, record);`,
         set: `if (count === i) out = join(out, packet); else out = join(out, record);`,
         delete: `if (count !== i) out = join(out, record);`,
@@ -326,7 +339,10 @@ function sharedListHelpers(helpers, reserved) {
         let raw = "";
         ${keys.map((key, i) => `const raw${i} = join("", getVar(${key}));
           if (length(raw${i}) > 128) { ${abort} }
-          if (raw${i} !== "0") raw = join(raw, raw${i});
+          if (and(raw${i} !== "0", length(raw${i}) > 0)) {
+            ${i > 0 ? `if (end${i-1} === ${i === 1 ? 0 : `end${i-2}`}) { ${abort} }` : ""}
+            raw = join(raw, raw${i});
+          }
           ${i + 1 < keys.length ? `const end${i} = length(raw);` : ""}`).join("\n")}
         ${writer && method !== "delete" ? add : ""}
         ${edits ? `let out = ""; if (or(i < 1, i % 1 !== 0)) { ${abort} }` : ""}
@@ -339,7 +355,9 @@ function sharedListHelpers(helpers, reserved) {
           ${keys.slice(1).map((_, i) => `if (and(pos <= end${i}, pos + 2 + size > end${i})) { ${abort} }`).join("\n")}
           count += 1;
           ${edits ? "const record = selectText(raw, pos, pos + 2 + size);" : ""}
-          ${!writer && method !== "length" ? 'let current = ""; if (size > 0) current = selectText(raw, pos + 3, pos + 2 + size);' : ""}
+          ${numeric || !writer && method !== "length" ? 'let current = ""; if (size > 0) current = selectText(raw, pos + 3, pos + 2 + size);' : ""}
+          ${numeric ? `const decoded = toNumber(current);
+            if (not(and(eq(decoded - decoded, 0), eq(current, join("", decoded))))) { ${abort} }` : ""}
           ${action}
           pos += size + 3;
         }

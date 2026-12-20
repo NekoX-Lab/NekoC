@@ -136,6 +136,7 @@ node tools/editor-compat.mjs dist-demo.bcmkn
 - **[JS / TS 支持契约](docs/js-support.md)**：原生语法、标准库边界、可编译替代示例与已知差异。
 - **[TS 写法支持情况（实测）](docs/ts-support-audit.md)**：逐条编译运行核对过的支持范围、限制和写法建议。
 - **[API 参考](docs/api.md)**：事件、变量、列表、运动、外观、特效、画笔、克隆、侦测等全部函数。
+- **[云变量与共享列表](docs/kitten-n-cloud.md)** 和 **[K4 原生云列表](docs/kitten4-cloud.md)** 介绍模板绑定、本地存档和联网限制。
 - **[Self API](docs/self-api.md)**：角色回调里的 API（`self.move()`、`self.say()` 等）。
 - **[运算符](docs/operators.md)**：算术、比较、逻辑、位运算和赋值运算符。
 - **[Web Studio 与优化引擎](docs/web-studio.md)**：当前界面、Kitten N / Kitten 4 导入导出、Rust 字节码虚拟机、增量 WebGL2 渲染和实测数据。
@@ -165,6 +166,21 @@ onClick(() => {
   say(`得分：${score}`);
 });
 ```
+
+### 云变量和列表
+
+```ts
+const visits = cloud.variable("总签到", 0);
+const records = cloud.list<string>("签到簿");
+
+onStart(() => {
+  visits.add(1);
+  records.push("签到");
+  console.log(visits.get(), records.length());
+});
+```
+
+KN 用公有变量存储短列表，K4 使用原生云列表。列表下标从 1 开始。无模板时可以离线试跑，官方绑定由保存过的作品模板提供。可直接编译 [KN 签到簿](samples/cloud-data.ts) 或 [K4 签到簿](samples/kitten4-cloud.ts)。
 
 ### 控制流
 
