@@ -61,7 +61,12 @@ pub struct Graph {
     blocks: HashMap<String, Map<String, Value>>,
     edge_order: Vec<String>,
     edges: HashMap<String, Vec<Edge>>,
+    external_accesses: BTreeSet<String>,
 }
+
+/// An opaque effect for optimization only. The original opcode and fields
+/// are kept intact in `blocks` and always serialized by `lower`.
+const EXTERNAL_ACCESS: &str = "nekoc_external_access";
 
 impl Graph {
     /// 从工作区（含 `blocks` 和 `connections`）抬升；格式不对时返回 None。
@@ -73,6 +78,7 @@ impl Graph {
             blocks: HashMap::with_capacity(blocks.len()),
             edge_order: Vec::with_capacity(connections.len()),
             edges: HashMap::with_capacity(connections.len()),
+            external_accesses: BTreeSet::new(),
         };
         for (id, block) in blocks {
             graph.order.push(id.clone());
@@ -143,6 +149,9 @@ impl Graph {
     }
 
     pub fn kind(&self, id: &str) -> &str {
+        if self.external_accesses.contains(id) {
+            return EXTERNAL_ACCESS;
+        }
         self.blocks
             .get(id)
             .and_then(|b| b.get("type"))

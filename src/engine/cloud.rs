@@ -1,6 +1,6 @@
 //! K4 cloud domain: independent implementation based on the official TL4g
 //! module (R, K.update_list_by_action, ct); evidence: docs/kitten4-cloud.md.
-use super::{Cell, Engine, Target};
+use super::{Cell, Engine, RuntimeSemantics, Target};
 use crate::cloud::{CloudBackend, CloudKey};
 use anyhow::{Result, ensure};
 use serde_json::Value;
@@ -18,8 +18,7 @@ pub(super) struct State {
     pub ranking: Option<usize>,
     pub ranking_value: Option<f64>,
     backend: Option<Arc<dyn CloudBackend>>,
-    namespace: String,
-    user: String,
+    keys: Vec<CloudKey>,
     saved: Vec<Value>,
 }
 
@@ -86,9 +85,22 @@ impl Engine {
             vec![]
         }
     }
-    /// Explicit local profile. Does not imply official authentication. Call before
-    /// start(); absent backend entries retain the official anonymous defaults.
+    /// Compatibility entry point for K4 data only. A legacy K4 profile must
+    /// never silently start persisting data from an anonymous KN project.
     pub fn set_cloud_backend(
+        &mut self,
+        backend: Arc<dyn CloudBackend>,
+        namespace: String,
+        user: String,
+    ) -> Result<()> {
+        if self.program.semantics == RuntimeSemantics::KnCurrent {
+            return Ok(());
+        }
+        self.set_local_data_backend(backend, namespace, user)
+    }
+    /// Explicit KN/K4 profile, selected by the host before start(). This
+    /// never authenticates a user or contacts the official cloud service.
+    pub fn set_local_data_backend(
         &mut self,
         backend: Arc<dyn CloudBackend>,
         namespace: String,
@@ -98,12 +110,23 @@ impl Engine {
             !namespace.is_empty(),
             "local cloud namespace must not be empty"
         );
+        if self.program.cloud.is_empty() {
+            return Ok(());
+        }
         let view = backend.lock_frame()?.unwrap_or_else(|| backend.clone());
-        let old_namespace = std::mem::replace(&mut self.cloud.namespace, namespace);
-        let old_user = std::mem::replace(&mut self.cloud.user, user);
+        let keys = self
+            .program
+            .cloud
+            .iter()
+            .map(|binding| CloudKey {
+                project: namespace.clone(),
+                variable: binding.remote.clone(),
+                user: binding.private.then(|| user.clone()),
+            })
+            .collect();
+        let old_keys = std::mem::replace(&mut self.cloud.keys, keys);
         if let Err(error) = self.load_cloud_values(&view, true) {
-            self.cloud.namespace = old_namespace;
-            self.cloud.user = old_user;
+            self.cloud.keys = old_keys;
             return Err(error);
         }
         self.cloud.backend = Some(backend);
@@ -111,29 +134,19 @@ impl Engine {
     }
     fn load_cloud_values(&mut self, backend: &Arc<dyn CloudBackend>, reset: bool) -> Result<()> {
         let current = self.capture_cloud();
-        let mut loaded = Vec::new();
-        for binding in &self.program.cloud {
-            let key = CloudKey {
-                project: self.cloud.namespace.clone(),
-                variable: binding.remote.clone(),
-                user: binding.private.then(|| self.cloud.user.clone()),
-            };
-            let value = backend.load(&key)?;
-            if let Some(value) = &value {
+        let loaded = backend.load_many(&self.cloud.keys)?;
+        ensure!(
+            loaded.len() == self.program.cloud.len(),
+            "incomplete cloud snapshot"
+        );
+        for (binding, value) in self.program.cloud.iter().zip(&loaded) {
+            if let Some(value) = value {
                 ensure!(
-                    if binding.list {
-                        value.as_array().is_some_and(|a| {
-                            a.iter()
-                                .all(|v| v.is_number() || v.is_string() || v.is_null())
-                        })
-                    } else {
-                        value.is_number() || value.is_string() || value.is_null()
-                    },
+                    self.valid_profile_value(binding, value),
                     "invalid local cloud value for {}",
                     binding.id
                 );
             }
-            loaded.push(value);
         }
         for (index, value) in loaded.into_iter().enumerate() {
             // Avoid replacing live list references when another frame has not
@@ -167,20 +180,58 @@ impl Engine {
                 };
                 self.restore_cloud_entry(index, cell);
             } else {
-                let cell = if self.program.cloud[index].list {
-                    Cell::List(std::rc::Rc::new(std::cell::RefCell::new(vec![])))
-                } else {
-                    Cell::Number(0.0)
-                };
-                self.restore_cloud_entry(index, cell);
+                self.restore_cloud_entry(index, self.profile_default(&self.program.cloud[index]));
             }
         }
         self.cloud.saved = self
             .capture_cloud()
             .iter()
-            .map(|v| serde_json::to_value(v).unwrap())
-            .collect();
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()?;
         Ok(())
+    }
+    fn valid_profile_value(&self, binding: &Binding, value: &Value) -> bool {
+        let scalar = |v: &Value| {
+            v.is_number()
+                || v.is_string()
+                || v.is_null()
+                || (self.program.semantics == RuntimeSemantics::KnCurrent && v.is_boolean())
+        };
+        if binding.list {
+            value.as_array().is_some_and(|a| a.iter().all(scalar))
+        } else {
+            scalar(value)
+        }
+    }
+    fn profile_default(&self, binding: &Binding) -> Cell {
+        // Always read the original project when switching profiles. K4's
+        // anonymous 0/[] is already supplied by the K4 importer.
+        if binding.list {
+            let items = self
+                .program
+                .list_names
+                .iter()
+                .position(|id| *id == binding.id)
+                .map(|i| {
+                    self.program.initial_lists[i]
+                        .iter()
+                        .map(Cell::deep_clone)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Cell::List(std::rc::Rc::new(std::cell::RefCell::new(items)))
+        } else {
+            self.program
+                .variable_names
+                .iter()
+                .position(|id| *id == binding.id)
+                .map(|i| {
+                    self.program.initial_values[i]
+                        .as_ref()
+                        .map_or_else(|| Cell::Number(self.program.initial[i]), Cell::deep_clone)
+                })
+                .unwrap_or(Cell::Number(0.0))
+        }
     }
     pub(super) fn capture_cloud(&self) -> Vec<Cell> {
         self.program
@@ -235,20 +286,27 @@ impl Engine {
         let Some(backend) = backend else {
             return Ok(());
         };
+        let mut changes = Vec::new();
+        let mut changed_indices = Vec::new();
         for (i, cell) in self.capture_cloud().iter().enumerate() {
             let value = serde_json::to_value(cell)?;
             if self.cloud.saved.get(i) == Some(&value) {
                 continue;
             }
             let b = &self.program.cloud[i];
-            backend.store(
-                &CloudKey {
-                    project: self.cloud.namespace.clone(),
-                    variable: b.remote.clone(),
-                    user: b.private.then(|| self.cloud.user.clone()),
-                },
-                &value,
-            )?;
+            ensure!(
+                self.valid_profile_value(b, &value),
+                "unsupported local cloud value for {}",
+                b.id
+            );
+            changes.push((self.cloud.keys[i].clone(), value));
+            changed_indices.push(i);
+        }
+        // A validation error must never publish the first half of a list.
+        if !changes.is_empty() {
+            backend.store_many(&changes)?;
+        }
+        for (i, (_, value)) in changed_indices.into_iter().zip(changes) {
             self.cloud.saved[i] = value;
         }
         Ok(())

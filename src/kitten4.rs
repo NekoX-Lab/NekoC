@@ -12,6 +12,7 @@ use std::{cell::RefCell, rc::Rc};
 mod aliases;
 use aliases::lower_legacy_alias;
 mod audio_aliases;
+mod cloud_export;
 mod common;
 mod devices;
 mod effects;
@@ -2458,8 +2459,13 @@ fn export_project(value: &Value, source: Option<&Value>) -> Result<Value> {
             .is_none_or(Map::is_empty),
         "Kitten 4 export does not yet support new canonical procedures"
     );
-    let scenes = export_owners(value.pointer("/scenes/scenesDict"), "scene", source)?;
-    let mut actors = export_owners(value.pointer("/actors/actorsDict"), "actor", source)?;
+    let mut variables = object_or_empty(
+        value.pointer("/variables/variablesDict"),
+        "variables.variablesDict",
+    )?;
+    let cloud = cloud_export::take_declarations(&mut variables)?;
+    let scenes = export_owners(value.pointer("/scenes/scenesDict"), "scene", source, &cloud)?;
+    let mut actors = export_owners(value.pointer("/actors/actorsDict"), "actor", source, &cloud)?;
     let mut groups = object_or_empty(
         source.and_then(|s| s.pointer("/theatre/groups")),
         "theatre.groups",
@@ -2508,10 +2514,6 @@ fn export_project(value: &Value, source: Option<&Value>) -> Result<Value> {
     for style in styles.values_mut() {
         rename(style, "centerPoint", "rotate_center");
     }
-    let mut variables = object_or_empty(
-        value.pointer("/variables/variablesDict"),
-        "variables.variablesDict",
-    )?;
     for variable in variables.values_mut() {
         rename(variable, "isGlobal", "is_global");
         rename(variable, "createTime", "create_time");
@@ -2562,7 +2564,7 @@ fn export_project(value: &Value, source: Option<&Value>) -> Result<Value> {
         "size":size,
         "theatre":{"scenes":scenes,"actors":actors,"styles":styles,"scenes_order":scene_order,
             "current_scene":current,"current_entity":current_entity,"groups":groups,"timer":{},"videos":{}},
-        "variables":variables,"variable_order":variable_order,"cloud_variables":{},
+        "variables":variables,"variable_order":variable_order,"cloud_variables":cloud,
         "broadcasts":value.pointer("/broadcasts/broadcastsDict").cloned().unwrap_or(json!({})),
         "audio":value.pointer("/audios/audiosDict").cloned().unwrap_or(json!({})),
         "audio_order":value.pointer("/audios/sortList").cloned().unwrap_or(json!([])),
@@ -2577,6 +2579,7 @@ fn export_owners(
     value: Option<&Value>,
     kind: &str,
     source: Option<&Value>,
+    cloud: &Map<String, Value>,
 ) -> Result<Map<String, Value>> {
     let owners = object_or_empty(value, &format!("{kind}s dictionary"))?;
     owners.iter().map(|(id,owner)| {
@@ -2589,7 +2592,7 @@ fn export_owners(
                 graph.reserve_ids(block, 0)?;
             }
             for block in scripts.as_array().context("nekoBlockJsonList must be an array")? {
-                let block=export_block(block, originals, 0).with_context(||format!("Kitten 4 export {kind} {id}"))?;
+                let block=export_block(block, originals, cloud, 0).with_context(||format!("Kitten 4 export {kind} {id}"))?;
                 graph.flatten(&block,None,0)?;
             }
         }
@@ -2612,7 +2615,12 @@ fn export_owners(
     }).collect()
 }
 
-fn export_block(block: &Value, originals: Option<&Value>, depth: usize) -> Result<Value> {
+fn export_block(
+    block: &Value,
+    originals: Option<&Value>,
+    cloud: &Map<String, Value>,
+    depth: usize,
+) -> Result<Value> {
     enum Work {
         Enter(crate::json::Json, usize),
         Exit(
@@ -2681,8 +2689,9 @@ fn export_block(block: &Value, originals: Option<&Value>, depth: usize) -> Resul
                     // fires once at Start and never on a later scene switch.
                 } else {
                     ensure!(
-                        translate(&mut result, true)
-                            .with_context(|| format!("block {kind} ({})", result["id"]))?
+                        cloud_export::translate_access(&mut result, cloud)?
+                            || translate(&mut result, true)
+                                .with_context(|| format!("block {kind} ({})", result["id"]))?
                             || kn_export::export_kn_only(&mut result),
                         "unsupported new KN block {kind} ({}) for Kitten 4 export",
                         result["id"]

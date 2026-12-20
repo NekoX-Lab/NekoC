@@ -24,6 +24,37 @@ function cargo(args) {
   return result.stdout;
 }
 
+test("cloud resources in memory use the same template and source diagnostics as the CLI", () => {
+  const entry = "/app/main.ts";
+  const source = `const history = cloud.list<string>("history");
+const stars = cloud.variable("stars", 3, {requireBinding:true});
+onStart(() => { stars.add(2); history.push("☁"); console.log(stars.get(), history.get(1)); });`;
+  const files = { [entry]: source };
+  const missing = check(entry, { files });
+  assert.equal(missing.ok, false);
+  const binding = missing.diagnostics.find(d => d.code === "NEKOC_CLOUD");
+  assert.equal(binding.line, 2);
+  assert.equal(binding.column, 15);
+  assert.equal(binding.snippet, source.split("\n")[1]);
+  assert.throws(() => compile(entry, { files }), /missing cvId/);
+  const template = JSON.parse(fs.readFileSync(path.join(root, "samples/kitten-n-0.27.4.bcmkn"), "utf8"));
+  template.variables.variablesDict.s = {
+    name:"stars", id:"s", value:0, type:"public", isGlobal:true, cvId:"memory-fixture",
+  };
+  const { bcmkn, report } = compile(entry, { files, template });
+  assert.equal(bcmkn.variables.variablesDict.s.cvId, "memory-fixture");
+  assert.equal(report.cloudData.length, 2);
+  const result = check(entry, { files, template });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.diagnostics.map(d => d.code), ["cloud_unbound"]);
+  const player = createPlayer(bcmkn);
+  try {
+    const logs = [];
+    for (let n = 0; n < 30; n++) logs.push(...decodeFrame(player.handle({ dt: 1 / 60, budget_ms: 16 })).logs);
+    assert.deepEqual(logs, ["5 ☁"]);
+  } finally { player.free(); }
+});
+
 test("memory files, relative imports and standard-library type checking", () => {
   const files = {
     "/main.ts": 'import { double } from "./lib"; onStart(() => { console.log(double(21)); });',

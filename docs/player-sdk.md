@@ -38,9 +38,9 @@ use nekoc::player::{FrameInput, Handshake, InputEvent, Player, Reply};
 let (project, _report) = nekoc::player::import(nekoc::project::load_project(path)?.value)?;
 
 // 2. 编译并开始运行；setup 在作品开始前调用，可以接云变量后端等宿主能力
+let backend = std::sync::Arc::new(nekoc::cloud::MemoryCloudBackend::default());
 let mut player = Player::load_with(Handshake::new(project), |engine| {
-    // engine.set_cloud_backend(…)
-    Ok(())
+    engine.set_local_data_backend(backend.clone(), "sign-in".into(), "alice".into())
 })?;
 
 // 3a. 线上协议：宿主只搬运消息
@@ -58,6 +58,8 @@ let frame = player.step(&FrameInput {
 println!("{:?}", frame.logs);
 player.recycle(frame); // 复用画笔线段缓冲区
 ```
+
+云数据后端可选。无需共享时使用 `Player::load`。多个播放器复用同一个 `Arc` 和作品命名空间即可共享公有资源，私有资源由宿主设置的用户标识隔离。`set_local_data_backend` 同时支持 KN 和 K4。旧接口 `set_cloud_backend` 只处理 K4。身份、文件路径和命名空间须由宿主选择，不要采信作品或页面提供的身份信息。详见[本机共享后端](k4cloud-local-backend.md)。
 
 | 入口 | 用途 |
 | --- | --- |

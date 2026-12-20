@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+mod cloud;
 mod graph;
+pub use cloud::{BindingError, unbound_names};
 
 struct CompiledProcedure {
     id: String,
@@ -183,10 +185,12 @@ fn assemble_workspace_inner(
     }
 
     let mut project = template;
+    let bindings = cloud::resolve(workspace_report, &project)?;
     clear_all_scripts(&mut project);
     if has_registered_resources {
         reset_template_for_registered_resources(&mut project)?;
     }
+    cloud::install(&mut project, bindings)?;
     ensure_variable_names(
         &mut project,
         workspace_report
@@ -867,13 +871,17 @@ fn ensure_lists(project: &mut Value, scripts: &mut [Value]) {
     rewrite_list_fields(scripts, &mapping);
 }
 
+fn is_list(variable: &Value) -> bool {
+    matches!(variable["type"].as_str(), Some("list" | "private_list"))
+}
+
 fn existing_reference_ids(project: &Value, lists: bool) -> BTreeSet<String> {
     project
         .pointer("/variables/variablesDict")
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .filter(|(_, variable)| (variable["type"] == "list") == lists)
+        .filter(|(_, variable)| is_list(variable) == lists)
         .map(|(id, _)| id.clone())
         .collect()
 }
@@ -957,7 +965,7 @@ fn collect_existing_variables(project: &Value) -> BTreeMap<String, String> {
 
     variables
         .iter()
-        .filter(|(_, variable)| variable["type"] != "list")
+        .filter(|(_, variable)| !is_list(variable))
         .filter_map(|(id, variable)| {
             variable
                 .get("name")
@@ -1011,7 +1019,7 @@ fn apply_initial_values(project: &mut Value, values: Option<&Value>) {
         return;
     };
     for variable in dict.values_mut() {
-        if variable["type"] == "list" {
+        if is_list(variable) {
             continue;
         }
         if let Some(value) = variable["name"].as_str().and_then(|name| values.get(name)) {
@@ -1054,9 +1062,8 @@ fn collect_existing_lists(project: &Value) -> BTreeMap<String, String> {
     variables
         .iter()
         .filter_map(|(id, variable)| {
-            let is_list = variable.get("type").and_then(Value::as_str) == Some("list");
             let name = variable.get("name").and_then(Value::as_str)?;
-            is_list.then(|| (name.to_owned(), id.to_owned()))
+            is_list(variable).then(|| (name.to_owned(), id.to_owned()))
         })
         .collect()
 }

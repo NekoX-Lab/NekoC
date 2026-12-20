@@ -1341,7 +1341,8 @@ impl Program {
                 if semantics == RuntimeSemantics::Kitten4 && var["cloud"].is_object() {
                     compiler.program.cloud.push(cloud::Binding {
                         id: id.clone(),
-                        remote: var["cloud"]["cvid"].as_str().unwrap_or(id).to_owned(),
+                        remote: crate::cloud::remote_id(&var["cloud"]["cvid"])
+                            .unwrap_or_else(|| id.clone()),
                         private: var["cloud"]["type"] == "private",
                         list: var["type"] == "list",
                     });
@@ -1369,6 +1370,23 @@ impl Program {
                     compiler.program.actor_variable_names.push(id.clone());
                     compiler.actor_variables.insert(id.clone(), slot);
                     continue;
+                }
+                if semantics == RuntimeSemantics::KnCurrent
+                    && matches!(
+                        var["type"].as_str(),
+                        Some("public" | "private" | "private_list")
+                    )
+                {
+                    // Only the opt-in host profile reads these bindings. Keep KN
+                    // keys separate from K4 and local IDs separate from cvIds.
+                    let key = crate::cloud::remote_id(&var["cvId"])
+                        .map_or_else(|| format!("id:{id}"), |s| format!("cv:{s}"));
+                    compiler.program.cloud.push(cloud::Binding {
+                        id: id.clone(),
+                        remote: format!("kn:{}:{key}", var["type"].as_str().unwrap()),
+                        private: var["type"] != "public",
+                        list: var["type"] == "private_list",
+                    });
                 }
                 // KN `private_list` is LocalList: a device-local list, not an online
                 // one (docs/tower-defense-cloud.md). A fresh run starts from its value.

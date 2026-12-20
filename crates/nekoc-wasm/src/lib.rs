@@ -43,9 +43,37 @@ pub fn assemble_bcmkn(
         Some(text) => json::from_str(&text).map_err(error)?,
         None => bcmkn_compiler::default_template(),
     };
+    let template = if report
+        .pointer("/cloudData/0/target")
+        .is_some_and(|v| v == "kitten4")
+        && nekoc::kitten4::is_kitten4(&template)
+    {
+        nekoc::kitten4::to_neko(&template).map_err(error)?
+    } else {
+        template
+    };
     let project =
         bcmkn_compiler::assemble_workspace_bcmkn(&report, name, template).map_err(error)?;
     to_text(&project)
+}
+
+/// Keep assembly errors source-located for in-memory `check` callers.
+#[wasm_bindgen(js_name = workspaceDiagnostics)]
+pub fn workspace_diagnostics(
+    report: &str,
+    file: &str,
+    template: Option<String>,
+    target: &str,
+) -> Result<String, JsValue> {
+    let report = json::from_str(report).map_err(error)?;
+    let template = match template {
+        Some(text) => json::from_str(&text).map_err(error)?,
+        None => bcmkn_compiler::default_template(),
+    };
+    let diagnostics =
+        check::workspace_diagnostics(&report, std::path::Path::new(file), template, target)
+            .map_err(error)?;
+    to_text(&diagnostics)
 }
 
 /// Structural diagnostics (`source: "project"`) in the same shape as

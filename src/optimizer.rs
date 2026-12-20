@@ -76,7 +76,41 @@ fn propagate_and_fold(report: &mut Value, total_stats: &mut Stats) -> usize {
 /// 最后把只在一个脚本里用的编译器临时变量改成官方脚本变量（见 `crate::mir::storage`）。
 /// 其他输出（工作区 JSON、Kitten 4）不认脚本变量，只用 [`optimize_report`]。
 pub fn optimize_report_for_kn(report: &Value) -> Value {
+    optimize_report_for_kn_template(report, &Value::Null)
+}
+
+/// Existing getVar/listItem calls can reference a template's cloud data by
+/// name or by ID without an explicit TS declaration. Include both forms in
+/// the MIR analysis, without re-declaring or copying any template values.
+pub fn optimize_report_for_kn_template(report: &Value, template: &Value) -> Value {
     let mut report = optimize_report(report);
+    let protected: Vec<_> = template
+        .pointer("/variables/variablesDict")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| {
+            matches!(
+                v["type"].as_str(),
+                Some("public" | "private" | "private_list")
+            )
+        })
+        .flat_map(|(id, v)| [Some(id.as_str()), v["name"].as_str()])
+        .flatten()
+        .map(|name| json!({"name":name}))
+        .collect();
+    let has_declarations = report.get("cloudData").is_some();
+    let mut added = 0;
+    if !protected.is_empty()
+        && let Some(obj) = report.as_object_mut()
+        && let Some(data) = obj
+            .entry("cloudData")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+    {
+        added = protected.len();
+        data.extend(protected);
+    }
     let mut total_stats = Stats {
         constant_folded: report["optimization"]["constantFolded"]
             .as_u64()
@@ -104,6 +138,14 @@ pub fn optimize_report_for_kn(report: &Value) -> Value {
     let cse = crate::mir::cse::eliminate_common_subexpressions(&mut report);
     hoisted += crate::mir::hoist::hoist_warp_reads(&mut report);
     let promoted = crate::mir::storage::promote_temporaries(&mut report);
+    if added > 0
+        && let Some(data) = report["cloudData"].as_array_mut()
+    {
+        data.truncate(data.len() - added);
+        if !has_declarations {
+            report.as_object_mut().unwrap().remove("cloudData");
+        }
+    }
     if let Some(stats) = report
         .get_mut("optimization")
         .and_then(Value::as_object_mut)

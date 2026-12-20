@@ -18,20 +18,18 @@ pub fn compile_ts_kitten4(
     template: Option<&Path>,
     output: impl AsRef<Path>,
 ) -> Result<()> {
-    let input = input.as_ref();
     let output = output.as_ref();
+    let native = compile_native_project(input.as_ref(), template)?;
+    let bytes = crate::json::to_vec(&native).context("failed to serialize Kitten 4 project")?;
+    std::fs::write(output, bytes)
+        .with_context(|| format!("failed to write Kitten 4 output {}", output.display()))?;
+    Ok(())
+}
 
-    // The existing compiler creates a workspace sidecar next to its output.
-    // Keep every intermediate in a unique RAII directory, including on errors.
-    let scratch = tempfile::Builder::new()
-        .prefix("nekoc-kitten4-")
-        .tempdir()
-        .context("failed to create Kitten 4 compiler temporary directory")?;
-    let canonical_template = scratch.path().join("template.bcmkn");
-    let canonical_output = scratch.path().join("compiled.bcmkn");
-
+/// As in `compile_ts_kitten4`, returning the native project for host inspection.
+pub fn compile_native_project(input: &Path, template: Option<&Path>) -> Result<crate::json::Json> {
     let mut native_template = None;
-    let template_bytes = if let Some(template) = template {
+    let canonical_template = if let Some(template) = template {
         let native = project::load_project(template)?.value;
         ensure!(
             kitten4::is_kitten4(&native),
@@ -42,36 +40,30 @@ pub fn compile_ts_kitten4(
             format!("failed to convert Kitten 4 template {}", template.display())
         })?;
         native_template = Some(native);
-        crate::json::to_vec(&canonical)?
+        canonical
     } else {
-        // Embed the small starter so compilation also works outside the repo cwd.
-        let mut starter =
-            crate::json::from_slice(include_bytes!("../samples/kitten-n-0.27.4.bcmkn"))?;
+        let mut starter = bcmkn_compiler::default_template();
         // K4 selects fixed native stage sizes by aspect ratio. The KN starter's
         // 900x562 ratio is not recognized, so choose K4 landscape before compiling.
         starter["stageSize"] = json!({"width": 1280, "height": 720});
-        crate::json::to_vec(&starter)?
+        starter
     };
-    std::fs::write(&canonical_template, template_bytes)
-        .context("failed to write canonical Kitten 4 compiler template")?;
 
-    let workspace = scratch.path().join("workspace.json");
+    let workspace = tempfile::NamedTempFile::new()?;
     crate::ts_frontend::compile_ts_for_target(
         input,
-        &workspace,
+        workspace.path(),
         None::<&Path>,
         None::<&Path>,
         "kitten4",
     )
     .with_context(|| format!("failed to compile TypeScript {}", input.display()))?;
-    let report = crate::json::from_slice(&std::fs::read(&workspace)?)?;
-    bcmkn_compiler::compile_workspace_bcmkn(
+    let report = crate::json::from_slice(&std::fs::read(workspace.path())?)?;
+    let canonical = bcmkn_compiler::assemble_workspace_bcmkn(
         &report,
-        input,
-        &canonical_template,
-        &canonical_output,
+        &bcmkn_compiler::project_name(input),
+        canonical_template,
     )?;
-    let canonical = project::load_project(&canonical_output)?.value;
     let mut native = kitten4::from_neko(&canonical)
         .context("compiled TypeScript cannot be represented as a native Kitten 4 project")?;
     ensure!(
@@ -85,10 +77,7 @@ pub fn compile_ts_kitten4(
         reconcile_replaced_owners(&mut native);
     }
 
-    let bytes = crate::json::to_vec(&native).context("failed to serialize Kitten 4 project")?;
-    std::fs::write(output, bytes)
-        .with_context(|| format!("failed to write Kitten 4 output {}", output.display()))?;
-    Ok(())
+    Ok(native)
 }
 
 fn owner_ids(value: &Value, kind: &str) -> BTreeSet<String> {

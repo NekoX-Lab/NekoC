@@ -99,7 +99,36 @@ fn collect_inner(value: &Value, procedure: bool, sprite: bool, out: &mut Vec<Wor
 
 /// 报告里所有工作区，按固定的遍历顺序；`procedure` 表示属于自制积木定义。
 pub(super) fn collect(value: &Value, procedure: bool, out: &mut Vec<Workspace>) {
+    let first = out.len();
     collect_inner(value, procedure, false, out);
+    // A named cloud read can see remote state, and even two equal writes
+    // have observable effects. Hide only those accesses from optimizations
+    // for ordinary variables/lists, including in procedures and sprites.
+    let protected: BTreeSet<_> = value
+        .get("cloudData")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v["name"].as_str())
+        .collect();
+    if !protected.is_empty() {
+        for workspace in &mut out[first..] {
+            let graph = &mut workspace.graph;
+            for (id, block) in &graph.blocks {
+                let Some(fields) = block.get("fields").and_then(Value::as_object) else {
+                    continue;
+                };
+                if ["variable", "list"].iter().any(|key| {
+                    fields
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| protected.contains(s))
+                }) {
+                    graph.external_accesses.insert(id.clone());
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn write_back(value: &mut Value, graphs: &mut std::slice::IterMut<'_, Workspace>) {

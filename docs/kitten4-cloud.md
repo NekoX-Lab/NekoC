@@ -1,5 +1,26 @@
 # K4 云变量、云列表和排行榜的本地模拟
 
+## TypeScript 编译
+
+[`samples/kitten4-cloud.ts`](../samples/kitten4-cloud.ts) 用 `cloud.variable`、
+`cloud.privateVariable` 和 `cloud.list<number>` 分别声明公有变量、私有变量和原生公有列表。
+列表下标从 1 开始。`show()` 和 `hide()` 控制云变量和列表面板。
+此目标不接受 KN 专用的 `cloud.localList`、`shards` 和 `tryPush` 等方法。
+
+```powershell
+nekoc check samples/kitten4-cloud.ts --target kitten4 --json
+nekoc compile-ts-kitten4 samples/kitten4-cloud.ts --out demo.bcm
+nekoc run demo.bcm --ticks 180
+```
+
+使用已保存的 K4 模板时，给前两个命令都加 `--template saved.bcm`。
+原生导出保留同名同类型资源的本地 ID 和 `cvid`，生成 `cloud_variables_*`、
+`change_cloud_variable` 及 `cloud_lists_*` 积木。匿名运行从 `0` 或 `[]` 开始。
+没有绑定的资源保留空 `cvid` 并提示 `cloud_unbound`。在本地原版离线播放器中，
+缺少整个 `cvid` 字段会导致标量写入后仍读到 0，保留空字段则能回读。
+在声明中指定 `{ requireBinding: true }` 可以阻止未绑定的构建。
+在线同步取决于官方账号、作品绑定和服务状态，以上命令不会登录或创建服务器资源。
+
 本轮账户401、数字作品号及“已连接无回包”分支的复验见
 [r2兼容缺口](kitten4-r2-gaps.md#云模式核查不应把-account-401-当作禁写依据)。
 账户401不等于连接标志为true；全新匿名未连接时的会话内写入仍生效。
@@ -58,7 +79,7 @@ namespace 完全由 host 指定，必须为不同作品分配不同值；不从�
 文件后端现在支持本机跨进程共享；帧级文件锁、自动刷新及限制见 [本机共享后端](k4cloud-local-backend.md)。
 
 后端在 attach 和每帧开始时读取、成功 frame 结束时保存变化，不逐积木访问网络/磁盘；
-运行报错的半帧不提交。文件模式提供帧级互斥以支持本机并发增减，无实时订阅、崩溃原子多键事务、在线排队与限速。
+运行报错的半帧不提交。文件模式提供帧级互斥和同帧多键一次替换，不提供跨帧事务、实时订阅、在线排队与限速。
 这些是本地模拟的明确边界；未来 HTTP 实现需要独立设计异步同步协议，不能把帧边界存储冒称在线一致性。
 JSON null 在模拟持久化协议表示 NaN（官方云 number/string 域没有合法 null）。
 UTF-16 截断遇到孤立代理项按现有 VM 用替换字符表示，精确 JS 孤立代理字符串**未验证**。
