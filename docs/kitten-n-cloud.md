@@ -1,4 +1,51 @@
-# Kitten N 匿名云变量与本地数据
+# Kitten N 云变量、共享列表与本地存档
+
+## 从 TypeScript 编译
+
+[`samples/cloud-data.ts`](../samples/cloud-data.ts) 是一个签到簿。开始运行时总签到和个人签到各加一，按空格查看最近记录。
+
+```powershell
+nekoc check samples/cloud-data.ts --json
+nekoc build samples/cloud-data.ts -o demo.bcmkn --optimize
+nekoc run demo.bcmkn --ticks 180 --cloud-file room.json --cloud-namespace sign-in --cloud-user alice
+nekoc run demo.bcmkn --ticks 180 --cloud-file room.json --cloud-namespace sign-in --cloud-user bob
+```
+
+首次使用空档案时，Alice 的总数和个人次数都为 1。Bob 的总数为 2，个人次数为 1。省略云参数即可每次从作品保存值开始。详见[本机共享后端](k4cloud-local-backend.md)。
+
+| 入口文件顶层声明 | 对应变量 | 适合保存 |
+| --- | --- | --- |
+| `const visits = cloud.variable("总签到", 0)` | `public` | 多人可见的计数或短文本 |
+| `const mine = cloud.privateVariable("我的签到", 0)` | `private` | 当前设备上的个人进度 |
+| `const history = cloud.localList<number>("我的记录")` | `private_list` | 当前设备上的个人列表 |
+| `const book = cloud.list<string>("签到簿", { shards: 2 })` | 两个 `public` 文本变量 | 低频更新的短列表 |
+
+每个声明单独使用 `const`。标量支持 `get`、`set`、数值 `add` 和显示隐藏。列表下标从 **1** 开始，支持 `length()`、`get`、`push`、`insert`、`set`、`delete`、`clear`、`contains` 和 `indexOf`。本地列表还支持 `show` 和 `hide`。类型、参数和范围见 [API](api.md#cloud-data)。
+
+### 绑定官方模板
+
+1. 在自己的官方编辑器作品中创建同名全局资源。示例需要公有云变量 `总签到`、`签到簿`、`签到簿#2`。签到簿的两个变量请留空或初始化为 `0`。不要复用已有业务数据。
+2. 保存并导出作品作为 `saved.bcmkn`。在源代码中给需要官方绑定的声明加上 `{ requireBinding: true }`，已有分片参数时写成 `{ shards: 2, requireBinding: true }`。
+3. 用同一个模板执行检查和编译。用独立输出文件保留原模板。
+
+```powershell
+nekoc check samples/cloud-data.ts --template saved.bcmkn --json
+nekoc build samples/cloud-data.ts --template saved.bcmkn -o bound.bcmkn --optimize
+```
+
+编译器匹配名称、作用域与存储类型，复用原有积木 ID、`cvId` 和面板属性。源代码声明的初值作为离线回退值。不会在启动脚本里重置已加载的数据。模板同名冲突、类型错误或两个分片复用同一绑定会导致编译失败。新声明没有官方绑定时，`check` 发出 `cloud_unbound` 警告，`requireBinding` 会将缺少绑定升级为错误。
+
+绑定检查只验证文件内容。NekoC 不创建服务器资源、不登录账号、不发布作品。正式联机仍依赖官方登录、作品归属、编辑器保存与服务器权限。导入后请在原作品里复核绑定。
+
+### 共享列表的容量与一致性
+
+KN 没有原生 `public_list`。`cloud.list` 用原生字符串积木读写公有变量。`shards` 默认为 1，分片依次使用原名、`#2` 至 `#10`。所有公开标量和分片总计最多使用 10 个公有变量。每片 128 个 UTF-16 单元，每条记录前 3 位为十进制的 `100 + 内容长度`。例如 `103007100` 表示两项 `"007"` 和 `""`。普通汉字通常占 1 个单元，`😀` 占 2 个。单项最多 125 个单元，记录不会跨片。两条 80 字符的记录各占一片，即使两片总空余空间超过 80，第三条同长度记录仍放不下。
+
+`tryPush`、`tryInsert`、`trySet` 在本地计算整份新记录是否能写入。下标无效、编码损坏或容量不足时返回 `false`，保留旧值。`push`、`insert`、`set` 会丢弃返回值。可用 `clear()` 主动清空并重新初始化。按需调用这些方法，避免在每帧反复解析或重写列表。
+
+返回 `true` 只代表本地检查通过。在线写入可能排队，立即读取可能仍是旧值。多个客户端同时读改写、跨分片更新或断线可能导致覆盖或暂时不一致。建议由单个写入方维护，重要账目不要使用这种列表。尚未实测官方已登录的联网同步、限流和断线恢复。
+
+## 官方匿名行为
 
 2026-11-19 核对官方源码及匿名分享播放器后，NekoC 的 KN 默认行为应继续允许
 会话内读写。匿名用户不建立云变量连接；初始化结束后，`public` 变量走普通变量
@@ -6,9 +53,9 @@
 LocalVariable、LocalList，匿名时不会加载或保存用户设备存储，仍可在运行中修改。
 因此不能把 K4 的云服务失败规则直接用于 KN。
 
-本次补充独立的 [Rust 回归测试](../tests/r2_kncloud.rs)，固定现有匿名语义。
-没有引入 KN 网络连接、登录状态或新的持久化选项。现有 `set_cloud_backend` /
-`--cloud-memory` / `--cloud-file` 针对 K4 云绑定，不会让 KN 实例变为已登录状态。
+[Rust 回归测试](../tests/r2_kncloud.rs) 覆盖匿名语义和可选本地档案。
+`set_cloud_backend` 保留 K4 专用行为。KN 和 K4 都可以显式使用 `set_local_data_backend`、
+`--cloud-memory` 或 `--cloud-file`，这些选项不会改变官方登录状态。
 
 ## 类型与行为
 

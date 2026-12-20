@@ -337,7 +337,7 @@ fn lint_variables(project: &Value, k4: bool, blocks: &[Block<'_>], out: &mut Vec
         {
             continue;
         }
-        let list = variable["type"] == "list";
+        let list = matches!(variable["type"].as_str(), Some("list" | "private_list"));
         let mut loc = location(pointer(path, id));
         let owner_id = variable
             .get("current_entity")

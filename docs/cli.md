@@ -35,6 +35,7 @@ nekoc run game.bcmkn --input-script recording.json --json
 
 - `check` 和 `build --check` 保留 `{"ok":true,"diagnostics":[]}` 格式；诊断包含 severity/source/code/message，以及可用时的 file/line/column。
 - `validate` 输出原始验证报告 `{"ok":true,"issues":[]}`（部分目标带 format）。
+- `check` 用 `cloud_unbound` 警告缺少官方绑定的云资源。`build`、`compile-ts-bcmkn` 和 `compile-ts-kitten4` 在有未绑定资源时额外返回名称数组 `result.unboundCloud`。`requireBinding: true` 缺少绑定会阻止构建。示例见[云变量与列表](kitten-n-cloud.md)。
 - 其他有限命令成功时输出 `{"ok":true,"command":"build","result":{"out":"game.bcmkn"}}`；result 依命令包含 out、report、snapshot、differences、reports 或测试进程 stdout/stderr。
 - 文件/依赖/编译等异常输出 `{"ok":false,"command":"...","error":{"kind":"...","message":"...","hint":"..."},"diagnostics":[...]}`。参数解析失败的 error.kind 为 usage，尚无 command/diagnostics；解析成功、读入复现包后才识别的参数冲突也为 usage，并携带 command/diagnostics。
 - 差异、预期、场景、单元测试以及导入基准失败也携带 `ok:false`、error 和 result。检查/验证正常完成但发现问题时仍使用原 diagnostics/issues，不额外包装。

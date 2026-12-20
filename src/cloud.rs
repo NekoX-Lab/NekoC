@@ -2,7 +2,20 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+};
+
+/// KN uses `cvId`, K4 uses `cvid`. An empty field must never collapse
+/// unrelated offline resources onto one backend key.
+pub(crate) fn remote_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Number(n) if n.as_u64().is_some_and(|id| id > 0) => Some(n.to_string()),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CloudKey {
@@ -12,12 +25,22 @@ pub struct CloudKey {
     pub user: Option<String>,
 }
 
-/// A missing value keeps the official offline default (0 / []). Errors propagate.
+/// A missing value keeps the offline default (KN project value, K4 0 / []).
 /// An optional HTTP adapter can implement this boundary; no HTTP client, credentials,
 /// invented rankings or implicit network access are supplied by NekoC.
 pub trait CloudBackend: Send + Sync {
     fn load(&self, key: &CloudKey) -> Result<Option<Value>>;
     fn store(&self, key: &CloudKey, value: &Value) -> Result<()>;
+    /// One entry per key in input order. Backends may batch a whole frame.
+    fn load_many(&self, keys: &[CloudKey]) -> Result<Vec<Option<Value>>> {
+        keys.iter().map(|key| self.load(key)).collect()
+    }
+    fn store_many(&self, changes: &[(CloudKey, Value)]) -> Result<()> {
+        for (key, value) in changes {
+            self.store(key, value)?;
+        }
+        Ok(())
+    }
     /// Optional frame-scoped exclusive view. Hosts hold it from refresh through
     /// commit, so read/modify/write blocks cannot lose concurrent process writes.
     /// Adapters without this facility use last-commit-wins frame snapshots.
@@ -28,23 +51,76 @@ pub trait CloudBackend: Send + Sync {
 
 #[derive(Default)]
 pub struct MemoryCloudBackend {
-    values: Mutex<BTreeMap<String, Value>>,
+    state: Arc<MemoryState>,
+    frame: bool,
+}
+#[derive(Default)]
+struct MemoryState {
+    data: Mutex<MemoryData>,
+    released: Condvar,
+}
+#[derive(Default)]
+struct MemoryData {
+    values: BTreeMap<String, Value>,
+    busy: bool,
+}
+impl MemoryCloudBackend {
+    // The view is Send + Sync, so a borrowed std::sync::MutexGuard cannot be
+    // held for the whole frame. Reserve it until the last view is dropped.
+    fn data(&self) -> MutexGuard<'_, MemoryData> {
+        self.state
+            .released
+            .wait_while(self.state.data.lock().unwrap(), |data| {
+                data.busy && !self.frame
+            })
+            .unwrap()
+    }
+}
+impl Drop for MemoryCloudBackend {
+    fn drop(&mut self) {
+        if self.frame {
+            self.state.data.lock().unwrap().busy = false;
+            self.state.released.notify_all();
+        }
+    }
 }
 impl CloudBackend for MemoryCloudBackend {
     fn load(&self, key: &CloudKey) -> Result<Option<Value>> {
         Ok(self
+            .data()
             .values
-            .lock()
-            .unwrap()
             .get(&serde_json::to_string(key)?)
             .cloned())
     }
     fn store(&self, key: &CloudKey, value: &Value) -> Result<()> {
-        self.values
-            .lock()
-            .unwrap()
+        self.data()
+            .values
             .insert(serde_json::to_string(key)?, value.clone());
         Ok(())
+    }
+    fn load_many(&self, keys: &[CloudKey]) -> Result<Vec<Option<Value>>> {
+        let data = self.data();
+        keys.iter()
+            .map(|key| Ok(data.values.get(&serde_json::to_string(key)?).cloned()))
+            .collect()
+    }
+    fn store_many(&self, changes: &[(CloudKey, Value)]) -> Result<()> {
+        let mut data = self.data();
+        for (key, value) in changes {
+            data.values
+                .insert(serde_json::to_string(key)?, value.clone());
+        }
+        Ok(())
+    }
+    fn lock_frame(&self) -> Result<Option<Arc<dyn CloudBackend>>> {
+        if self.frame {
+            return Ok(None);
+        }
+        self.data().busy = true;
+        Ok(Some(Arc::new(Self {
+            state: self.state.clone(),
+            frame: true,
+        })))
     }
 }
 
@@ -89,11 +165,13 @@ mod native {
                 Err(e) => Err(e).context("reading local cloud file"),
             }
         }
-        fn write(&self, key: &CloudKey, value: &Value) -> Result<()> {
+        fn write(&self, changes: &[(CloudKey, Value)]) -> Result<()> {
             use std::io::Write;
             let mut data = self.read()?;
-            data.values
-                .insert(serde_json::to_string(key)?, value.clone());
+            for (key, value) in changes {
+                data.values
+                    .insert(serde_json::to_string(key)?, value.clone());
+            }
             let parent = self
                 .path
                 .parent()
@@ -123,7 +201,16 @@ mod native {
                 .remove(&serde_json::to_string(key)?))
         }
         fn store(&self, key: &CloudKey, value: &Value) -> Result<()> {
-            self.backend.write(key, value)
+            self.backend.write(&[(key.clone(), value.clone())])
+        }
+        fn load_many(&self, keys: &[CloudKey]) -> Result<Vec<Option<Value>>> {
+            let data = self.backend.read()?;
+            keys.iter()
+                .map(|key| Ok(data.values.get(&serde_json::to_string(key)?).cloned()))
+                .collect()
+        }
+        fn store_many(&self, changes: &[(CloudKey, Value)]) -> Result<()> {
+            self.backend.write(changes)
         }
     }
     impl CloudBackend for FileCloudBackend {
@@ -132,6 +219,12 @@ mod native {
         }
         fn store(&self, key: &CloudKey, value: &Value) -> Result<()> {
             self.lock_frame()?.unwrap().store(key, value)
+        }
+        fn load_many(&self, keys: &[CloudKey]) -> Result<Vec<Option<Value>>> {
+            self.lock_frame()?.unwrap().load_many(keys)
+        }
+        fn store_many(&self, changes: &[(CloudKey, Value)]) -> Result<()> {
+            self.lock_frame()?.unwrap().store_many(changes)
         }
         fn lock_frame(&self) -> Result<Option<std::sync::Arc<dyn CloudBackend>>> {
             let mut path = self.path.as_os_str().to_os_string();
@@ -155,10 +248,10 @@ mod native {
     /// never from a project or a browser request.
     #[derive(Clone, Debug, Default, clap::Args)]
     pub struct CloudOptions {
-        /// 本地云变量存储文件（不连接官方云服务；需指定命名空间）
+        /// KN/K4 本地云变量及列表存储文件（不连接官方云服务；需指定命名空间）
         #[arg(long, requires = "cloud_namespace", conflicts_with = "cloud_memory")]
         pub cloud_file: Option<PathBuf>,
-        /// 仅在内存中模拟云变量（需指定命名空间）
+        /// 在宿主内存中共享 KN/K4 云变量及列表（需指定命名空间）
         #[arg(long, requires = "cloud_namespace")]
         pub cloud_memory: bool,
         /// 隔离本地云变量的作品命名空间

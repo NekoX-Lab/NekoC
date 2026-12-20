@@ -28,6 +28,8 @@ export function compileTarget(target = "kitten-n") {
 
 export function checkTargetBlock(c, block, node) {
   if (c.target.name !== "kitten4") return;
+  if (block.type === "show_hide_variables" && c.cloudNames?.has(block.fields.variable)
+    || block.type === "show_hide_list" && c.cloudListNames?.has(block.fields.list)) return;
   let hint;
   if (!kitten4Blocks.has(block.type)) {
     hint = block.type.startsWith("traverse_number")

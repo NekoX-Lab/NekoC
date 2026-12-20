@@ -531,6 +531,37 @@ fn main() -> ExitCode {
     }
 }
 
+fn compile_kn_project(
+    input: &std::path::Path,
+    template: Option<&std::path::Path>,
+    optimize: bool,
+    pessimize: Option<u32>,
+    json: bool,
+) -> Result<(nekoc::json::Json, Option<serde_json::Value>)> {
+    let workspace = tempfile::NamedTempFile::new()?;
+    nekoc::ts_frontend::compile_ts(input, workspace.path())?;
+    let mut report = nekoc::json::from_slice(&std::fs::read(workspace.path())?)?;
+    let template = match template {
+        Some(path) => nekoc::project::load_project(path)?.value,
+        None => nekoc::bcmkn_compiler::default_template(),
+    };
+    if optimize {
+        report = nekoc::optimizer::optimize_report_for_kn_template(&report, &template).into();
+    }
+    if let Some(level) = pessimize {
+        let n = nekoc::mir::pessimize::pessimize_report(&mut report, level);
+        if !json {
+            eprintln!("Pessimized: inserted {n} useless global writes");
+        }
+    }
+    let project = nekoc::bcmkn_compiler::assemble_workspace_bcmkn(
+        &report,
+        &nekoc::bcmkn_compiler::project_name(input),
+        template,
+    )?;
+    Ok((project, report.get("optimization").cloned()))
+}
+
 fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
     let json = cli.json;
 
@@ -697,28 +728,8 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
                     nekoc::bcmkn_compiler::project_name(&input)
                 ))
             });
-            let workspace_file = tempfile::NamedTempFile::new()?;
-            nekoc::ts_frontend::compile_ts(&input, workspace_file.path())?;
-            let mut report: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(workspace_file.path())?)?;
-            if optimize {
-                report = nekoc::optimizer::optimize_report_for_kn(&report);
-            }
-            if let Some(level) = pessimize {
-                let n = nekoc::mir::pessimize::pessimize_report(&mut report, level);
-                if !json {
-                    eprintln!("Pessimized: inserted {n} useless global writes");
-                }
-            }
-            let template = match template {
-                Some(path) => nekoc::project::load_project(path)?.value,
-                None => nekoc::bcmkn_compiler::default_template(),
-            };
-            let project = nekoc::bcmkn_compiler::assemble_workspace_bcmkn(
-                &report,
-                &nekoc::bcmkn_compiler::project_name(&input),
-                template,
-            )?;
+            let (project, _) =
+                compile_kn_project(&input, template.as_deref(), optimize, pessimize, json)?;
             let validation = nekoc::validate::build_report(&project)?;
             if validation["ok"] != true {
                 bail!(
@@ -727,9 +738,8 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
                 );
             }
             std::fs::write(&out, nekoc::json::to_vec(&project)?)?;
-            if json {
-                cli_output::success("build", json!({"out": out}))?;
-            } else {
+            cli_output::compiled("build", &out, json, &project)?;
+            if !json {
                 eprintln!("Built {} -> {}", input.display(), out.display());
             }
         }
@@ -740,72 +750,54 @@ fn execute(cli: Cli, explicit_cloud: bool) -> Result<()> {
             optimize,
             pessimize,
         } => {
-            if optimize || pessimize.is_some() {
-                let workspace_file = tempfile::NamedTempFile::new()?;
-                let workspace_path = workspace_file.path();
-                nekoc::ts_frontend::compile_ts(&input, workspace_path)?;
-                let report = std::fs::read_to_string(workspace_path)?;
-                let report: serde_json::Value = serde_json::from_str(&report)?;
-                let mut optimized = if optimize {
-                    nekoc::optimizer::optimize_report_for_kn(&report)
-                } else {
-                    report
-                };
-                if let Some(level) = pessimize {
-                    let n = nekoc::mir::pessimize::pessimize_report(&mut optimized, level);
-                    if !json {
-                        eprintln!("Pessimized: inserted {n} useless global writes");
-                    }
+            let (project, stats) =
+                compile_kn_project(&input, Some(&template), optimize, pessimize, json)?;
+            std::fs::write(&out, nekoc::json::to_vec(&project)?)
+                .with_context(|| format!("failed to write output {}", out.display()))?;
+            nekoc::project::load_project(&out)?;
+            if let Some(stats) = stats.filter(|_| optimize && !json) {
+                eprintln!(
+                    "Optimized: folded={}, removed={}, simplified={}, forwarded={}, propagated={}, dead stores={}, cse={}, sunk={}, hoisted={}, script variables={}",
+                    stats["constantFolded"],
+                    stats["deadRemoved"],
+                    stats["simplified"],
+                    stats["forwarded"],
+                    stats["propagated"],
+                    stats["deadStores"],
+                    stats["cse"],
+                    stats["sunk"],
+                    stats["hoisted"],
+                    stats["scriptVariables"]
+                );
+                if let Some(count) = stats.get("localSums") {
+                    eprintln!("KN precomputed local sums: {count}");
                 }
-                nekoc::bcmkn_compiler::compile_workspace_bcmkn(
-                    &optimized, &input, &template, &out,
-                )?;
-                if let Some(stats) = optimized.get("optimization").filter(|_| optimize && !json) {
-                    eprintln!(
-                        "Optimized: folded={}, removed={}, simplified={}, forwarded={}, propagated={}, dead stores={}, cse={}, sunk={}, hoisted={}, script variables={}",
-                        stats["constantFolded"],
-                        stats["deadRemoved"],
-                        stats["simplified"],
-                        stats["forwarded"],
-                        stats["propagated"],
-                        stats["deadStores"],
-                        stats["cse"],
-                        stats["sunk"],
-                        stats["hoisted"],
-                        stats["scriptVariables"]
-                    );
-                    if let Some(count) = stats.get("localSums") {
-                        eprintln!("KN precomputed local sums: {count}");
-                    }
-                    if let Some(count) = stats.get("indexReductions") {
-                        eprintln!("KN integer index reductions: {count}");
-                    }
-                    if let Some(count) = stats.get("bulkFills") {
-                        eprintln!("KN bulk list initializers: {count}");
-                    }
-                    if let Some(count) = stats.get("bufferedLists") {
-                        eprintln!("KN buffered list loops: {count}");
-                    }
-                    if let Some(count) = stats.get("scalarSlots") {
-                        eprintln!("KN scalarized list slots: {count}");
-                    }
+                if let Some(count) = stats.get("indexReductions") {
+                    eprintln!("KN integer index reductions: {count}");
                 }
-            } else {
-                nekoc::bcmkn_compiler::compile_ts_bcmkn(input, template, &out)?;
+                if let Some(count) = stats.get("bulkFills") {
+                    eprintln!("KN bulk list initializers: {count}");
+                }
+                if let Some(count) = stats.get("bufferedLists") {
+                    eprintln!("KN buffered list loops: {count}");
+                }
+                if let Some(count) = stats.get("scalarSlots") {
+                    eprintln!("KN scalarized list slots: {count}");
+                }
             }
-            if json {
-                cli_output::success("compile-ts-bcmkn", json!({"out": out}))?;
-            }
+            cli_output::compiled("compile-ts-bcmkn", &out, json, &project)?;
         }
         Command::CompileTsKitten4 {
             input,
             template,
             out,
         } => {
-            nekoc::kitten4_compiler::compile_ts_kitten4(&input, template.as_deref(), &out)?;
-            if json {
-                cli_output::success("compile-ts-kitten4", json!({"out": out}))?;
-            } else {
+            let native =
+                nekoc::kitten4_compiler::compile_native_project(&input, template.as_deref())?;
+            std::fs::write(&out, nekoc::json::to_vec(&native)?)
+                .with_context(|| format!("failed to write Kitten 4 output {}", out.display()))?;
+            cli_output::compiled("compile-ts-kitten4", &out, json, &native)?;
+            if !json {
                 eprintln!("Compiled {} -> {}", input.display(), out.display());
             }
         }

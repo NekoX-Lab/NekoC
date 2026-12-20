@@ -15,6 +15,7 @@ import * as controlFlow from "./control-flow.mjs";
 import { jsEquality } from "./js-equality.mjs";
 import { analyzeRecursiveLocals, rewriteRecursiveCalls, shouldOptimizeRecursiveLocals } from "./recursive-frames.mjs";
 import { compileTarget, checkTargetBlock } from "./compile-target.mjs";
+import { lowerCloudData } from "./cloud-data.mjs";
 import { lowerTsValues } from "./tsfeat-values.mjs";
 import { lowerTsSequences } from "./tsfeat-sequences.mjs";
 import { lowerTsDestructuring } from "./ts-r2-destructure.mjs";
@@ -202,7 +203,8 @@ function rejectAsyncSyntax(node, scopes = new WeakMap()) {
   ts.forEachChild(node, child => rejectAsyncSyntax(child, scopes));
 }
 
-function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations, entryTarget) {
+function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations, entryTarget, cloudData) {
+  const original = sourceFile;
   try {
     rejectAsyncSyntax(sourceFile);
     validateUnsupportedSyntax(sourceFile, (node, message) => fail(message, nodeLocation(node)));
@@ -242,6 +244,8 @@ function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations, entryTa
       ts.forEachChild(node, validateRawSyntax);
     };
     validateRawSyntax(sourceFile);
+    sourceFile = lowerCloudData(sourceFile, entryTarget, cloudData, constantInitialValue, helperOrigins,
+      (node, message) => fail(message, nodeLocation(node), "NEKOC_CLOUD"));
     // Sequence errors must refer to the user's AST, not reparsed class/nullable
     // helpers whose virtual lines and columns do not exist in the input.
     lowerTsSequences(sourceFile, { validateOnly: true });
@@ -289,7 +293,7 @@ function lowerFrontendFeatures(sourceFile, sourceIdentity, declarations, entryTa
         if (directFactories.has(statement.name?.text)) directClassFactories.add(statement);
       }
     }
-    frontendOriginals.set(lowered, sourceFile);
+    frontendOriginals.set(lowered, original);
     return lowered;
   } catch (error) {
     if (error instanceof CompileError) throw error;
@@ -1838,7 +1842,8 @@ class WorkspaceCompiler {
         firstChild = this.compileReturn(fn.body, defId);
       }
       if (firstChild) {
-        if (fn.atomicForEach || fn.name.startsWith("__nekocObjectNew") || fn.name.startsWith("__nekocBit_")) {
+        if (fn.atomicForEach || fn.name.startsWith("__nekocObjectNew") || fn.name.startsWith("__nekocBit_")
+          || this.cloudNames?.size && fn.name.startsWith("__nekocCloud_")) {
           const atomic = this.addBlock({ type: "warp", parent_id: defId });
           this.connectInput(atomic, firstChild, "DO", "statement");
           firstChild = atomic;
@@ -8419,6 +8424,8 @@ class WorkspaceCompiler {
       if (this.helperCalls.get(node)) return true;
       const called = calleeName(node.expression);
       if (this.globalHelpers?.has(called) || nilIntrinsic(called)) return true;
+      if (this.cloudNames?.size && ["getVar", "listItem", "listLength", "listContains", "listIndexOf", "getList"].includes(selfApiName(called))
+        && this.cloudNames.has(node.arguments[0]?.text)) return true;
       if (isMemberCallName(called, "getVar")) return node.arguments.some(arg => recur(arg));
       const varHandle = selfVariableHandleCall(node);
       if (varHandle?.methodName === "get") return node.arguments.some(arg => recur(arg));
@@ -9541,11 +9548,15 @@ export function compileFile(inputPath, host = defaultHost, { target = "kitten-n"
       ts.ScriptKind.TS,
     );
     rejectParseDiagnostics(sourceFile);
+    const cloudData = [];
     sourceFile = lowerFrontendFeatures(sourceFile,
       sourceIdentity(inputPath, inputPath),
-      host.readFile(DECLARATIONS) ?? defaultHost.readFile(DECLARATIONS) ?? "", target);
+      host.readFile(DECLARATIONS) ?? defaultHost.readFile(DECLARATIONS) ?? "", target, cloudData);
     compiler = new WorkspaceCompiler(inputPath, sourceFile, host, compileTarget(target));
+    compiler.cloudNames = new Set(cloudData.map(v => v.name));
+    compiler.cloudListNames = new Set(cloudData.filter(v => v.type.endsWith("_list")).map(v => v.name));
     const report = compiler.compile(sourceFile);
+    if (cloudData.length) report.cloudData = cloudData;
     // Preserve target-independent source errors (including helper validation)
     // before reporting target availability of the completed graph.
     for (const [block, node] of compiler.targetBlocks) checkTargetBlock(compiler, block, node);

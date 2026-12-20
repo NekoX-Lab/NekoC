@@ -11,6 +11,8 @@ cargo build --bin nekoc
 
 自定义原生模板可加 `--template my-template.bcm`。不指定模板时使用内置资源建立原生 Kitten 4 项目，默认舞台为横屏 **1280×720**。源代码语法沿用现有 TypeScript 前端；当前目标不支持的积木会报告错误，并保留已有输出文件。
 
+云变量和原生公有列表可分别用 `cloud.variable`、`cloud.privateVariable`、`cloud.list` 声明。详见[绑定与匿名运行](kitten4-cloud.md#typescript-编译)和[签到簿示例](../samples/kitten4-cloud.ts)。
+
 示例 [`kitten4-demo.ts`](../samples/kitten4-demo.ts) 绘制一个80步的蓝色正方形：方向键移动，空格画一段绿色线，C清屏。原生文件：[`kitten4-demo.bcm`](../samples/kitten4-demo.bcm)。
 
 ### 普通 TypeScript `for` 与目标预检

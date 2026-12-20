@@ -32,8 +32,20 @@ export function api(wasm) {
     /** Same diagnostics as `nekoc check --json`: types, compat and project checks. */
     check(entry, { files, template, types = true, target = "kitten-n" } = {}) {
       const file = path.resolve(entry);
-      const { diagnostics, report } = checkFile(file, { types, host: memoryHost(files), target });
-      if (report) diagnostics.push(...JSON.parse(wasm.projectDiagnostics(assemble(report, entry, template), file)));
+      const host = memoryHost(files);
+      const { diagnostics, report } = checkFile(file, { types, host, target });
+      if (report?.cloudData) {
+        const items = JSON.parse(wasm.workspaceDiagnostics(JSON.stringify(report), file,
+          template === undefined ? undefined : json(template), target));
+        for (const diagnostic of items) {
+          if (diagnostic.line && diagnostic.file && diagnostic.snippet == null) {
+            diagnostic.snippet = host.readFile(diagnostic.file)?.split(/\r\n|[\n\r\u2028\u2029]/)[diagnostic.line - 1] ?? null;
+          }
+          diagnostics.push(diagnostic);
+        }
+      } else if (report) {
+        diagnostics.push(...JSON.parse(wasm.projectDiagnostics(assemble(report, entry, template), file)));
+      }
       return { ok: !diagnostics.some(d => d.severity === "error"), diagnostics };
     },
     importProject: project => JSON.parse(wasm.importProject(json(project))),

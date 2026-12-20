@@ -146,51 +146,28 @@ fn is_project_file(input: &Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn check_file(input: &Path, options: &CheckOptions) -> Result<CheckReport> {
     let mut diagnostics = Vec::new();
-    let project = if is_project_file(input) {
-        Some(crate::project::load_project(input)?.value)
-    } else {
-        let frontend =
-            crate::ts_frontend::check_ts_for_target(input, options.types, options.target)?;
-        diagnostics.extend(frontend.diagnostics.iter().map(Diagnostic::from_frontend));
-        match frontend.report {
-            Some(report) => {
-                let template = match options.template {
-                    Some(path) => {
-                        let template = crate::project::load_project(path)?.value;
-                        if options.target == "kitten4" && crate::kitten4::is_kitten4(&template) {
-                            crate::kitten4::to_neko(&template)?
-                        } else {
-                            template
-                        }
-                    }
-                    None => crate::bcmkn_compiler::default_template(),
-                };
-                match crate::bcmkn_compiler::assemble_workspace_bcmkn(
-                    &report,
-                    &crate::bcmkn_compiler::project_name(input),
-                    template,
-                ) {
-                    Ok(project) => Some(project),
-                    Err(error) => {
-                        if let Some(errors) =
-                            error.downcast_ref::<crate::bcmkn_compiler::ActorTargetErrors>()
-                        {
-                            diagnostics.extend(errors.diagnostics());
-                            None
-                        } else {
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-            None => None,
-        }
-    };
-    if let Some(project) = project {
+    if is_project_file(input) {
+        let project = crate::project::load_project(input)?.value;
         diagnostics.extend(project_diagnostics(
             &project,
             Some(&input.display().to_string()),
         )?);
+    } else {
+        let frontend =
+            crate::ts_frontend::check_ts_for_target(input, options.types, options.target)?;
+        diagnostics.extend(frontend.diagnostics.iter().map(Diagnostic::from_frontend));
+        if let Some(report) = frontend.report {
+            let template = match options.template {
+                Some(path) => crate::project::load_project(path)?.value,
+                None => crate::bcmkn_compiler::default_template(),
+            };
+            diagnostics.extend(workspace_diagnostics(
+                &report,
+                input,
+                template,
+                options.target,
+            )?);
+        }
     }
     Ok(CheckReport {
         ok: !diagnostics.iter().any(|d| d.severity == "error"),
@@ -198,10 +175,64 @@ pub fn check_file(input: &Path, options: &CheckOptions) -> Result<CheckReport> {
     })
 }
 
+/// Check the same bindings and source positions in CLI and in-memory hosts.
+pub fn workspace_diagnostics(
+    report: &Value,
+    input: &Path,
+    template: crate::json::Json,
+    target: &str,
+) -> Result<Vec<Diagnostic>> {
+    let template = if target == "kitten4" && crate::kitten4::is_kitten4(&template) {
+        crate::kitten4::to_neko(&template)?
+    } else {
+        template
+    };
+    let file = input.display().to_string();
+    let name = crate::bcmkn_compiler::project_name(input);
+    match crate::bcmkn_compiler::assemble_workspace_bcmkn(report, &name, template) {
+        Ok(project) => project_diagnostics(&project, Some(&file)),
+        Err(error) => {
+            if let Some(errors) = error.downcast_ref::<crate::bcmkn_compiler::ActorTargetErrors>() {
+                return Ok(errors.diagnostics().collect());
+            }
+            let Some(binding) = error.downcast_ref::<crate::bcmkn_compiler::BindingError>() else {
+                return Err(error);
+            };
+            let diagnostic = Diagnostic {
+                severity: "error".into(),
+                source: "project".into(),
+                code: "NEKOC_CLOUD".into(),
+                message: binding.message.clone(),
+                file: Some(file),
+                line: binding.line,
+                column: binding.column,
+                snippet: None,
+                suggestion: "Check the cloud data declaration against the saved editor template (name, type, binding).".into(),
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let diagnostic = diagnostic.with_source_snippet();
+            Ok(vec![diagnostic])
+        }
+    }
+}
+
 /// Structural problems the official editor or runtime would reject, as
 /// `project` diagnostics. Shared by `nekoc check` and the wasm package.
 pub fn project_diagnostics(project: &Value, file: Option<&str>) -> Result<Vec<Diagnostic>> {
     let mut out = Vec::new();
+    for name in crate::bcmkn_compiler::unbound_names(project) {
+        out.push(Diagnostic {
+            severity: "warning".into(),
+            source: "project".into(),
+            code: "cloud_unbound".into(),
+            message: format!("Cloud resource {name:?} has no editor-issued binding. Only local behavior is available."),
+            file: file.map(str::to_owned),
+            line: None,
+            column: None,
+            snippet: None,
+            suggestion: "Supply a template saved in the official editor. Use requireBinding: true to reject missing bindings.".into(),
+        });
+    }
     let report = crate::validate::build_report(project)?;
     for issue in report["issues"].as_array().into_iter().flatten() {
         let kind = issue["kind"].as_str().unwrap_or("project_issue");

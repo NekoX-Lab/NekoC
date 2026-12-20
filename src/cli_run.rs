@@ -47,7 +47,7 @@ pub fn run_with_input(
     // unless its caller chooses this profile. No AI result is synthesized.
     engine.set_kn_offline_anonymous(true);
     if let Some(backend) = cloud.backend() {
-        engine.set_cloud_backend(
+        engine.set_local_data_backend(
             backend,
             cloud
                 .cloud_namespace

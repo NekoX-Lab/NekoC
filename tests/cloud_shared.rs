@@ -1,6 +1,6 @@
 //! Original local multiplayer probes; no official online service is involved.
 use nekoc::{
-    cloud::FileCloudBackend,
+    cloud::{CloudBackend, CloudKey, FileCloudBackend},
     engine::{Engine, Program},
 };
 use serde_json::{Value, json};
@@ -139,4 +139,42 @@ fn failed_frame_releases_lock_without_publishing_partial_changes() {
     tick(&mut reader);
     assert_eq!(reader.variable_text("shared"), "0");
     assert!(!path.exists());
+}
+
+#[test]
+fn batch_profile_preserves_unrelated_keys_and_never_overwrites_corrupt_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multi.json");
+    let backend = FileCloudBackend::new(path.clone());
+    let key = |name: &str| CloudKey {
+        project: "room".into(),
+        variable: name.into(),
+        user: None,
+    };
+    let keys = [key("second"), key("absent"), key("first"), key("old")];
+    backend.store(&key("old"), &json!(18)).unwrap();
+    let changes = [
+        (key("first"), json!("103abc")),
+        (key("second"), json!("101猫")),
+    ];
+    backend.store_many(&changes).unwrap();
+    assert_eq!(
+        backend.load_many(&keys).unwrap(),
+        vec![
+            Some(json!("101猫")),
+            None,
+            Some(json!("103abc")),
+            Some(json!(18))
+        ]
+    );
+    for bad in [
+        "{",
+        r#"{"version":2,"values":{}}"#,
+        r#"{"version":1,"values":[]}"#,
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(backend.load_many(&keys).is_err());
+        assert!(backend.store_many(&changes).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+    }
 }

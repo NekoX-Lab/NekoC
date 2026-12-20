@@ -170,6 +170,63 @@ interface ScreenOptions {
 
 type ListItemMode = "any" | "last" | string;
 
+/** Match an existing, editor-issued binding in the supplied template. */
+interface NekoCloudOptions {
+  requireBinding?: boolean;
+}
+
+interface NekoSharedListOptions extends NekoCloudOptions {
+  /** KN only. Reserve 1–10 public variables, including the first one. */
+  shards?: number;
+}
+
+interface NekoCloudVariable<T extends number | string> {
+  get(): T;
+  set(value: T): void;
+  add(delta: T extends number ? number : never): void;
+  show(): void;
+  hide(): void;
+}
+
+/** Indices follow the native list blocks, starting at 1. */
+interface NekoCloudList<T extends number | string> {
+  length(): number;
+  get(index: number): T;
+  push(value: T): void;
+  insert(index: number, value: T): void;
+  set(index: number, value: T): void;
+  delete(index: number): void;
+  clear(): void;
+  contains(value: T): boolean;
+  indexOf(value: T): number;
+}
+
+interface NekoLocalList<T extends number | string> extends NekoCloudList<T> {
+  show(): void;
+  hide(): void;
+}
+
+interface NekoSharedList<T extends number | string> extends NekoCloudList<T> {
+  /** Native list monitor, Kitten 4 only. */
+  show(): void;
+  hide(): void;
+  /** KN only. False if the encoded snapshot cannot fit. Not a server acknowledgement. */
+  tryPush(value: T): boolean;
+  trySet(index: number, value: T): boolean;
+  tryInsert(index: number, value: T): boolean;
+}
+
+/** Declare each handle with a top-level const in the entry file. See docs/api.md. */
+declare namespace cloud {
+  function variable<T extends number | string>(name: string, initial: T, options?: NekoCloudOptions): NekoCloudVariable<T extends number ? number : string>;
+  /** Device-local on KN; private cloud variable on Kitten 4. */
+  function privateVariable<T extends number | string>(name: string, initial: T, options?: NekoCloudOptions): NekoCloudVariable<T extends number ? number : string>;
+  /** Kitten N device-local list. Anonymous runs use session data only. */
+  function localList<T extends number | string = string>(name: string, initial?: T[]): NekoLocalList<T>;
+  /** Shared text snapshot on KN; native public list on Kitten 4. */
+  function list<T extends number | string = string>(name: string, options?: NekoSharedListOptions): NekoSharedList<T>;
+}
+
 interface NekoVariableHandle<T = any> {
   get(): NekoExpression<T>;
   set(value: NekoValue): void;

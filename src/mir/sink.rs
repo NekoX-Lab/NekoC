@@ -128,7 +128,8 @@ fn is_terminating_stmt(graph: &Graph, id: &str) -> bool {
 fn is_async_or_call_leaf(kind: &str) -> bool {
     matches!(
         kind,
-        "procedures_2_callreturn"
+        super::EXTERNAL_ACCESS
+            | "procedures_2_callreturn"
             | "nekoc_extension_reporter"
             | "nekoc_extension_boolean"
             | "get_voice_volume"
@@ -164,7 +165,8 @@ fn expr_has_call_or_async(graph: &Graph, root: &str) -> bool {
 }
 
 fn is_yield_or_call_stmt_kind(kind: &str) -> bool {
-    kind.starts_with("microbit_")
+    kind == super::EXTERNAL_ACCESS
+        || kind.starts_with("microbit_")
         || matches!(
             kind,
             "wait"

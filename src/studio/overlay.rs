@@ -154,7 +154,8 @@ fn value_text(value: &Value) -> String {
 fn widget(project: &Value, id: &str, variable: &Value, cloud: Option<&Value>) -> NativeMonitor {
     let cloud = cloud.or_else(|| variable.get("cloud").filter(|v| v.is_object()));
     let style = cloud.unwrap_or(variable);
-    let list = variable["type"] == "list" || style["type"] == "public_list";
+    let list = matches!(variable["type"].as_str(), Some("list" | "private_list"))
+        || style["type"] == "public_list";
     let position = style.get("position").and_then(|p| {
         let [x, y] = [p["x"].as_f64()?, p["y"].as_f64()?];
         (x.is_finite() && y.is_finite() && x.abs() <= 1e9 && y.abs() <= 1e9).then_some([x, y])

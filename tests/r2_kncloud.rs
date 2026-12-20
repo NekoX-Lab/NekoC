@@ -224,3 +224,127 @@ fn k4_local_cloud_backend_does_not_authenticate_or_override_kn_session_data() {
     assert_eq!(value(&vm, "public"), json!(7.0));
     assert_eq!(value(&vm, "private"), json!(8.0));
 }
+
+fn profiles() -> Value {
+    project(
+        vec![
+            change("shared", "increase", 1.0),
+            change("coins", "increase", 2.0),
+            json!({"type":"list_append","inputs":{"list":list("bag"),
+                "list_item_value":get("shared")}}),
+        ],
+        json!({
+            "shared":{"id":"shared","type":"public","value":7,"cvId":"server","isGlobal":true},
+            "coins":{"id":"coins","type":"private","value":4,"isGlobal":true},
+            "bag":{"id":"bag","type":"private_list","value":["init",true],"isGlobal":true}
+        }),
+    )
+}
+
+#[test]
+fn local_profiles_switch_users_without_inheriting_private_state() {
+    let backend = Arc::new(MemoryCloudBackend::default());
+    let mut vm = engine(&profiles(), true);
+    let switch = |vm: &mut Engine, name: &str| {
+        vm.set_local_data_backend(backend.clone(), "room".into(), name.into())
+            .unwrap();
+        vm.start();
+    };
+    switch(&mut vm, "alice");
+    advance(&mut vm);
+    assert_eq!(value(&vm, "bag"), json!(["init", true, 8.0]));
+    switch(&mut vm, "bob");
+    assert_eq!(value(&vm, "shared"), json!(8.0));
+    assert_eq!(value(&vm, "coins"), json!(4.0));
+    assert_eq!(value(&vm, "bag"), json!(["init", true]));
+    advance(&mut vm);
+    switch(&mut vm, "alice");
+    assert_eq!(value(&vm, "shared"), json!(9.0));
+    assert_eq!(value(&vm, "coins"), json!(6.0));
+    assert_eq!(value(&vm, "bag"), json!(["init", true, 8.0]));
+    advance(&mut vm);
+    assert_eq!(value(&vm, "bag"), json!(["init", true, 8.0, 10.0]));
+    assert!(vm.cloud_ui().lists.is_empty());
+}
+
+#[test]
+fn invalid_local_snapshot_leaves_previous_profile_intact() {
+    let backend = Arc::new(MemoryCloudBackend::default());
+    let mut vm = engine(&profiles(), false);
+    vm.set_local_data_backend(backend.clone(), "good".into(), "alice".into())
+        .unwrap();
+    advance(&mut vm);
+    let bad_key = |variable: &str, private: bool| CloudKey {
+        project: "bad".into(),
+        variable: variable.into(),
+        user: private.then(|| "other".into()),
+    };
+    backend
+        .store_many(&[
+            (bad_key("kn:public:cv:server", false), json!(81)),
+            (bad_key("kn:private_list:id:bag", true), json!([{}])),
+        ])
+        .unwrap();
+    assert!(
+        vm.set_local_data_backend(backend, "bad".into(), "other".into())
+            .is_err()
+    );
+    assert_eq!(value(&vm, "shared"), json!(8.0));
+    assert_eq!(value(&vm, "bag"), json!(["init", true, 8.0]));
+    vm.start();
+    advance(&mut vm);
+    assert_eq!(value(&vm, "shared"), json!(9.0));
+    assert_eq!(value(&vm, "bag"), json!(["init", true, 8.0, 9.0]));
+}
+
+#[test]
+fn invalid_write_never_publishes_a_partial_frame() {
+    let backend = Arc::new(MemoryCloudBackend::default());
+    let p = project(
+        vec![set("shared", num(99.0)), set("coins", list("bag"))],
+        profiles()["variables"]["variablesDict"].clone(),
+    );
+    let mut vm = engine(&p, false);
+    vm.set_local_data_backend(backend.clone(), "room".into(), "alice".into())
+        .unwrap();
+    assert!(
+        vm.advance(1.0 / 60.0, 100_000, Duration::from_secs(2))
+            .is_err()
+    );
+    let key = CloudKey {
+        project: "room".into(),
+        variable: "kn:public:cv:server".into(),
+        user: None,
+    };
+    assert_eq!(backend.load(&key).unwrap(), None);
+}
+
+#[test]
+fn memory_sessions_serialize_frame_updates_and_refresh_running_readers() {
+    let backend = Arc::new(MemoryCloudBackend::default());
+    let new_vm = |backend: Arc<MemoryCloudBackend>, user: &str| {
+        let mut vm = engine(&profiles(), true);
+        vm.set_local_data_backend(backend, "room".into(), user.into())
+            .unwrap();
+        vm
+    };
+    let mut reader = new_vm(backend.clone(), "reader");
+    advance(&mut reader);
+    std::thread::scope(|scope| {
+        for user in ["alice", "bob"] {
+            let shared = backend.clone();
+            scope.spawn(move || {
+                let mut vm = new_vm(shared, user);
+                for _ in 0..12 {
+                    vm.start();
+                    advance(&mut vm);
+                }
+                assert_eq!(value(&vm, "coins"), json!(28.0));
+            });
+        }
+    });
+    advance(&mut reader);
+    assert_eq!(value(&reader, "shared"), json!(32.0));
+    assert_eq!(value(&reader, "coins"), json!(6.0));
+    assert_eq!(value(&reader, "bag"), json!(["init", true, 8.0]));
+}

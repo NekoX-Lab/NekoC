@@ -23,6 +23,10 @@ impl Engine {
     }
 
     pub fn cloud_ui(&self) -> CloudUi {
+        // KN device-local lists retain their normal KN monitor skin.
+        if self.program.semantics == super::RuntimeSemantics::KnCurrent {
+            return CloudUi::default();
+        }
         let lists = self
             .program
             .cloud

@@ -14,11 +14,12 @@ export const docs = [
   "operators.md", "web-studio.md", "cli-run.md", "pack.md", "extensions.md",
   "kitten-n-compatibility.md", "kitten4.md", "kitten4-block-coverage.md",
   "kn-block-coverage.md", "player-sdk.md", "ts-diagnostics.md", "ts-r3-string.md",
-  "ts-r4-spread.md",
+  "ts-r4-spread.md", "kitten-n-cloud.md", "kitten4-cloud.md", "k4cloud-local-backend.md",
 
 ];
 export const samples = [
   "stage_demo.nk.ts", "basic.ts", "unit_tests.ts", "typed_self_api.ts", "kitten4-demo.ts",
+  "cloud-data.ts", "kitten4-cloud.ts",
   "kitten-n-0.27.4.bcmkn", "native-studio.bcmkn", "web-pen-stress.bcmkn",
   "pen_display.bcmkn", "pen_display_fast.bcmkn", "pen_display_columns.bcmkn",
   "three_body.bcmkn", "kitten4-demo.bcm",
@@ -70,7 +71,7 @@ export async function checksums(directory) {
 // package it loads at runtime: no bundler, no npm install for users.
 export const frontendFiles = ["compile-ts.mjs", "diagnostics.mjs", "compile-target.mjs", "runtime-source-map.mjs", "bitwise.mjs", "control-flow.mjs", "control-expressions.mjs", "js-equality.mjs", "share-objects.mjs", "class-metadata.mjs", "test-ts.mjs", "kitten-n.mjs", "portable-path.mjs", "tsstr-types.mjs", "nullable-reads.mjs", "tsstr-numeric.mjs", "tsstr-regex.mjs", "tsfeat-values.mjs", "tsfeat-sequences.mjs", "ts-r2-destructure.mjs", "tsfeat-lowering.mjs", "tsfeat-methods.mjs", "tsfeat-classes.mjs", "tsfeat-class-inherit.mjs", "tsfeat-nullable.mjs", "nil-intrinsics.mjs", "tsmap.mjs", "tsmap-types.mjs", "recursive-frames.mjs", "nekoc.d.ts"];
 const typescriptFiles = ["package.json", "LICENSE.txt", "ThirdPartyNoticeText.txt", "lib/typescript.js"];
-frontendFiles.push("js-support.mjs");
+frontendFiles.push("js-support.mjs", "cloud-data.mjs");
 
 async function copyFrontend(copy) {
   for (const file of frontendFiles) await copy(`ts/${file}`, `frontend/${file}`);

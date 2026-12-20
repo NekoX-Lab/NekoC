@@ -656,6 +656,76 @@ Sends a broadcast and waits for all listeners to finish.
 await broadcastAndWait("save");
 ```
 
+## Cloud data
+
+Declare one handle per top-level `const` in the entry file. Use a literal name
+or an earlier string constant, unique across variables and lists. Keep handles
+in place and call their methods directly. Names beginning with `__` are reserved.
+
+```ts
+const visits = cloud.variable("Visits", 0);
+const coins = cloud.privateVariable("Coins", 7);
+const bag = cloud.localList<string>("Bag", ["seed"]);
+const feed = cloud.list<string>("Feed", { shards: 2 });
+onStart(() => {
+  visits.add(1);
+  bag.push("cat");
+  const fits = feed.tryPush("hello 🐈");
+  console.log(coins.get(), bag.get(1), feed.length(), fits);
+});
+```
+
+| Declaration | Kitten N | Kitten 4 |
+| --- | --- | --- |
+| `cloud.variable(name, initial, options?)` | `public` | `public` |
+| `cloud.privateVariable(name, initial, options?)` | `private`, device-local | `private`, per user |
+| `cloud.localList<T>(name, initial?)` | `private_list`, device-local | unsupported |
+| `cloud.list<T>(name, options?)` | encoded public string(s) | native `public_list` |
+
+Scalar values and list entries are numbers or strings. Use one type throughout.
+Use a finite constant for the scalar initial value and a literal array for a
+local list. Empty lists default to `string`. Write `cloud.list<number>("Scores")`
+for numbers. A declaration sets the offline project default without emitting a
+startup assignment. On KN the declared initial value replaces the template's
+saved fallback. K4 anonymous playback starts with `0` and `[]` regardless of
+the saved values. Connected playback may supply existing server values.
+
+* Variables have `get()`, `set(value)`, `add(delta)` (numbers only), `show()`
+  and `hide()`. Keep KN public strings within 128 UTF-16 code units, including
+  dynamically computed values.
+* Lists have `length()`, `get(i)`, `push(v)`, `insert(i, v)`, `set(i, v)`,
+  `delete(i)`, `clear()`, `contains(v)` and `indexOf(v)`. Indices start at
+  **1**, as on the native blocks. `indexOf` returns 0 on a miss. Check bounds
+  before reading or replacing. Native list operations retain the target's own
+  handling of invalid indices. KN local lists and K4 native lists also have
+  `show()` and `hide()`.
+* A KN shared list uses `name`, `name#2`, … up to `shards` (default 1).
+  All shared lists and public scalars together may use up to ten KN public
+  variables. A record uses three header units plus at most 125 UTF-16 units
+  of data. Each complete record must fit in a single 128-unit shard. Unused
+  space at the end of a shard cannot hold part of the next record.
+* On KN, `tryPush`, `tryInsert` and `trySet` return `false` for an invalid
+  position, malformed snapshot or capacity failure and leave the previous
+  snapshot intact. The corresponding statement methods discard this result.
+  `get` on a missing encoded record returns `""` or `0`. `clear()` explicitly
+  resets all shards. Reserve the underlying variables exclusively for this
+  list. A `true` result means the local operation fit. It cannot confirm server
+  acknowledgement, atomic updates across shards or concurrent edits by other
+  players. Prefer a single writer. Avoid storing balances or other critical
+  state in the encoded list.
+
+Use `--template` with a saved work containing global resources of the same
+name and storage type. KN shared lists require one bound public variable per
+shard. The compiler reuses editor IDs and metadata. With no binding, the CLI
+emits `cloud_unbound` and supports local testing. To make a missing binding a
+build error, pass `{ requireBinding: true }` for a public variable, a shared
+list or a K4 private variable. Binding checks validate the template only.
+Publishing, authentication and service permissions remain with the official
+editor and player.
+
+See the [KN example](../samples/cloud-data.ts), [K4 example](../samples/kitten4-cloud.ts),
+[KN binding guide](kitten-n-cloud.md) and [local player profiles](k4cloud-local-backend.md).
+
 ## Variables
 
 ### `setVar(name, value)`

@@ -27,6 +27,24 @@ pub fn success(command: &str, result: Value) -> Result<()> {
     print_json(&json!({"ok": true, "command": command, "result": result}))
 }
 
+pub fn compiled(command: &str, out: &std::path::Path, json: bool, project: &Value) -> Result<()> {
+    let unbound = nekoc::bcmkn_compiler::unbound_names(project);
+    if json {
+        let mut result = json!({"out": out});
+        if !unbound.is_empty() {
+            result["unboundCloud"] = json!(unbound);
+        }
+        success(command, result)?;
+    } else {
+        for name in unbound {
+            eprintln!(
+                "warning cloud_unbound: {name:?} 缺少官方云绑定，当前仅在本地读写。请通过 --template 提供同名已绑定资源。"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn failure(command: &str, message: &str, hint: &str, result: Value) -> Result<()> {
     print_json(&json!({
         "ok": false, "command": command, "result": result,
@@ -54,6 +72,11 @@ pub fn error_report(command: Option<&str>, error: &anyhow::Error) -> Value {
         (
             "node_unavailable",
             "安装 Node.js 18 或更新版本，并确认 node --version 可用。",
+        )
+    } else if error.is::<nekoc::bcmkn_compiler::BindingError>() {
+        (
+            "cloud_binding",
+            "检查 --template 中同名资源的类型、作用域和官方绑定。",
         )
     } else if let Some(io) = error.downcast_ref::<io::Error>() {
         match io.kind() {

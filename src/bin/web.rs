@@ -440,7 +440,7 @@ impl CloudSession {
     }
     fn attach(&self, engine: &mut Engine) -> Result<()> {
         if let Some(backend) = &self.backend {
-            engine.set_cloud_backend(
+            engine.set_local_data_backend(
                 backend.clone(),
                 self.options
                     .cloud_namespace

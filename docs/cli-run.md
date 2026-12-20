@@ -59,7 +59,10 @@ Engine 输出的 `schema` 是 **`nekoc-engine-run-v1`**，基于完整、非消�
 ```powershell
 nekoc run project.bcm --cloud-memory --cloud-namespace example
 nekoc run project.bcm --cloud-file local-cloud.json --cloud-namespace example --cloud-user tester
+nekoc run demo.bcmkn --ticks 180 --cloud-file sign-in.json --cloud-namespace visits --cloud-user alice
 ```
+
+KN 的 `public` 跨用户共享，`private` 和 `private_list` 按 `--cloud-user` 隔离。K4 的公有标量和公有列表跨用户共享。`--cloud-memory` 只保留本进程的状态，独立调用间复用数据请指定相同的 `--cloud-file` 和命名空间。详见[本机共享后端](k4cloud-local-backend.md)。
 
 文件 backend 会创建数据文件和旁路锁文件；错误传播为失败退出。选项复用 Web/trace 的 `CloudOptions`，不是官方云认证。
 
