@@ -184,6 +184,7 @@ test('r4-pwa: streaming, per-project and total byte limits preserve saved works'
 test('r4-pwa: Pages build includes the complete module graph without enabling other hosts',async t=>{
   const fixture=await mkdtemp(path.join(os.tmpdir(),'nekoc-r4-pwa-pages-'));t.after(()=>rm(fixture,{recursive:true,force:true}));
   for(const folder of ['web','site','samples','packages/nekoc'])await cp(path.join(root,folder),path.join(fixture,folder),{recursive:true,filter:source=>!source.includes(path.sep+'dist')});
+  await cp(path.join(root,'LICENSE'),path.join(fixture,'LICENSE'));
   await mkdir(path.join(fixture,'tools'));
   for(const file of ['build-pages.mjs','player-offline.mjs'])await cp(path.join(root,'tools',file),path.join(fixture,'tools',file));
   // Resolve the existing compiler without installing or starting any compiler.
@@ -208,6 +209,7 @@ test('r4-pwa: Pages build includes the complete module graph without enabling ot
   }
   for(const file of build.files)assert.equal(sha(await readFile(path.join(output,'play',file))),build.digests[file],file);
   assert.ok(build.files.includes('wasm/nekoc_wasm_bg.wasm'));
+  assert.ok(build.files.includes('LICENSE.txt'));
   for(const file of ['web/play.html','extension/manifest.json'])assert.ok(!(await readFile(path.join(root,file),'utf8')).includes('name="nekoc-offline"'));
 });
 

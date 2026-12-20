@@ -52,6 +52,8 @@ test("r2-entry: npm pack installs, checks and exports without Rust or checkout d
   const installed = path.join(temp, "node_modules/@fttawa/nekoc");
   assert.equal((await fs.lstat(installed)).isSymbolicLink(), false);
   const manifest = JSON.parse(await fs.readFile(path.join(installed, "package.json"), "utf8"));
+  assert.equal(manifest.license, "SEE LICENSE IN dist/LICENSE");
+  assert.deepEqual(await fs.readFile(path.join(installed, "dist/LICENSE")), await fs.readFile(path.join(root, "LICENSE")));
   assert.equal(manifest.bin.nekoc, "bin/nekoc.mjs");
   assert.deepEqual(Object.keys(manifest.dependencies), ["typescript"]);
   for (const hook of ["preinstall", "install", "postinstall", "prepare"]) assert.equal(manifest.scripts?.[hook], undefined, hook);

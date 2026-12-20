@@ -5,6 +5,8 @@
 运行时 npm 依赖只有 TypeScript。官方编辑器兼容检查另需开发环境提供 Playwright
 及可用浏览器，不是本包的运行时依赖。
 
+本包采用 [MIT + NO CLAUDE（MITNC-1.0）](../../LICENSE)。完整条款随包附在 `dist/LICENSE` 中。
+
 ## 只用编译器
 
 准备 Node.js **22+**（含 npm），保存自己的 `hello.ts`，无需克隆源码：

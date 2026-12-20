@@ -1,6 +1,7 @@
 {
   "name": "nekoc-ts-frontend",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit --strict --lib es2020 ts/nekoc.d.ts samples/typed_self_api.ts",

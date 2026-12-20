@@ -2,6 +2,7 @@
 name = "nekoc-wasm"
 version = "0.7.0"
 edition = "2024"
+license-file = "../../LICENSE"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

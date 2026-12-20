@@ -52,6 +52,7 @@ test('r3-a11y: extension build ships bilingual, recorder and touch dependencies 
   const root=fileURLToPath(new URL('../',import.meta.url)),fixture=await mkdtemp(path.join(os.tmpdir(),'nekoc-r3-a11y-extension-'));
   t.after(()=>rm(fixture,{recursive:true,force:true}));
   for(const folder of ['web','extension'])await cp(path.join(root,folder),path.join(fixture,folder),{recursive:true});
+  await cp(path.join(root,'LICENSE'),path.join(fixture,'LICENSE'));
   await mkdir(path.join(fixture,'tools'));
   await cp(path.join(root,'tools/build-extension.mjs'),path.join(fixture,'tools/build-extension.mjs'));
   const wasm=path.join(fixture,'packages/nekoc/dist/web');await mkdir(wasm,{recursive:true});
@@ -60,6 +61,7 @@ test('r3-a11y: extension build ships bilingual, recorder and touch dependencies 
   const output=path.join(fixture,'output');
   const result=spawnSync(process.execPath,['tools/build-extension.mjs',output],{cwd:fixture,encoding:'utf8'});
   assert.ifError(result.error);assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.deepEqual(await readFile(path.join(output,'LICENSE')),await readFile(path.join(root,'LICENSE')));
   for(const file of ['i18n.js','repro.js','input.js','play.js','play.css','player-feedback.js']){
     assert.equal(await readFile(path.join(output,file),'utf8'),await readFile(path.join(root,'web',file),'utf8'),`extension dependency: ${file}`);
   }
