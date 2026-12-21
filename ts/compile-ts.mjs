@@ -577,6 +577,9 @@ class WorkspaceCompiler {
     const fastText = singleScriptKN
       && !["splitText", "join", "contains", "length", "selectText", "__str_replaceIndex"].some(name => userFunctions.has(name));
     this.nativeCommaJoin = fastText;
+    // forRange/rangeValue also accept names supplied through const strings.
+    this.walkRangeNames = arrayNames;
+    this.isolatedArrayWalks = singleScriptKN && !this.hasTimers;
     const shared = { ...(fastText ? KN_TEXT_HELPERS : SHARED_HELPERS) };
     const fastRanges = singleScriptKN && !Object.keys(KN_SLICE_HELPERS).some(name => arrayNames.has(name))
       && !userFunctions.has("forRange") && !userFunctions.has("rangeValue");
@@ -1611,6 +1614,9 @@ class WorkspaceCompiler {
         && !fn.event && !fn.capturedEvents?.size
         && !fn.classGenerated && !arrayHelper && !reachesDeep(name, name);
       returnValues.set(name, fn.statementEvent ? false : returnsValue);
+      // A closed expression over the walk's arguments has no invocation
+      // storage of its own. Keep the original typed AST for substitution.
+      if (fn.walkCallback?.inline && !fn.recursive && !fn.capturedEvents?.size && !this.objectSlots.size) continue;
       if (!fn.event && !fn.capturedEvents?.size
         && !this.objectSlots.size && !fn.classGenerated && !arrayHelper
         && !reaches(name, name) && !preferScriptLocalProc && (simpleExpression || simpleStatement)) {
@@ -1628,12 +1634,12 @@ class WorkspaceCompiler {
       // （按解释器隔离、读写不发事件），不必每次调用都新建帧列表。
       // 非递归且未被嵌套回调捕获的数组/字符串辅助函数（含 __cb*）同样适用。
       const isUncapturedCallback = /^__cb\d+$/.test(name) && !capturedOwners.has(name);
-      // Class lowering makes the receiver an explicit parameter. Only the
-      // method's private temporaries move to script storage. A named procedure
-      // or dispatch outside the call graph could re-enter the same method.
+      // A named procedure or dispatch outside the call graph could re-enter
+      // the same class method, walk or callback. A frame for just the walk
+      // would still let the inner callback overwrite the outer one's locals.
       fn.scriptLocals = this.target.name !== "kitten4"
         && (!fn.event || isUncapturedCallback) && !fn.capturedEvents?.size
-        && !fn.recursive && (!fn.classGenerated || !unsafeRec.has(name));
+        && !fn.recursive && (!(fn.classGenerated || fn.arrayWalk || fn.walkCallback) || !unsafeRec.has(name));
       const arrayHelper = name.startsWith("__arr") || name.startsWith("__str_") || /^__(cb|map|filter|forEach|reduce|find|findIndex|some|every)\d+$/.test(name);
       let callbackRecursive = false;
       if (fn.recursive) {
@@ -2328,14 +2334,17 @@ class WorkspaceCompiler {
       const origin = this.helperSourceOrigins.get(statement.name?.text);
       if (origin) this.mapHelperOrigin(statement, origin);
       this.registerInlineFunction(statement);
+      const fn = this.inlineFunctions.get(statement.name.text);
+      if (origin?.arrayWalk) fn.arrayWalk = origin.arrayWalk;
+      if (origin?.walkCallback) fn.walkCallback = origin.walkCallback;
       if (this.target.name === "kitten-n" && needed.has(statement.name.text)) {
-        this.inlineFunctions.get(statement.name.text).sharedHelper = true;
+        fn.sharedHelper = true;
       }
       // Keep user callback nodes bound to the original checker. Re-parsing a
       // string callback as an untyped helper loses contextual parameter and
       // return types (for example string[].map(x => x + x)).
       const originalBody = callbackBodies.get(statement.name?.text);
-      if (originalBody) this.inlineFunctions.get(statement.name.text).body = originalBody;
+      if (originalBody) fn.body = originalBody;
     }
   }
 
@@ -2408,36 +2417,73 @@ class WorkspaceCompiler {
     callbackBodies.set(cb, statementBody && !ts.isBlock(callback.body)
       ? ts.factory.createBlock([ts.factory.createExpressionStatement(callback.body)]) : callback.body);
     const name = `__${method}${n}`;
-    this.helperSourceOrigins.set(cb, { callback, call });
-    this.helperSourceOrigins.set(name, { call });
     const args = (...names) => names.slice(0, params.length).join(", ");
     const x = `__x${n}`;
-    const i = `__i${n}`;
+    let i = `__i${n}`;
     // JS callbacks snapshot length, but fetch the value at the current index.
     // Dense arrays can lose trailing positions via pop/splice/clear. map would
     // need holes, and find visits missing positions with undefined; reject those
     // shapes separately rather than leaking the list block's NaN placeholder.
     if (["map", "find", "findIndex"].includes(method)) this.checkCallbackShrink(call, method);
-    const limit = `__limit${n}`;
-    const loop = (inner) => `const ${limit} = __arrL.length; let ${i} = 0;
-      while (${i} < ${limit}) { if (${i} < __arrL.length) { const ${x} = __arrL[${i}]; ${inner} } ${i}++; }`;
+    const walk = this.target.name === "kitten-n" && ["map", "filter", "reduce", "some", "every"].includes(method);
+    while (walk && this.walkRangeNames.has(i)) i += "_";
+    // Only substitute one read-only expression over the supplied parameters.
+    // Keep a round reporter for values that don't match the destination socket.
+    const analysis = walk && this.analyzeInlineExpressionBody(callback);
+    const resultType = analysis && this.expressionType?.(analysis.result);
+    const inlineWalk = analysis && !analysis.hasBodyLocals && !callback.parameters.some(p => p.initializer)
+      && sideEffectFree(analysis.result) && [...analysis.readCounts.keys()].every(key => params.includes(key))
+      && (method === "map" || method === "reduce" ? ["number", "string"].includes(resultType) : resultType === "boolean");
+    this.helperSourceOrigins.set(cb, { callback, call, walkCallback: walk && { inline: inlineWalk } });
+    this.helperSourceOrigins.set(name, { call, arrayWalk: walk && { cursor: i, output: `__out${n}`, callback: cb } });
+    const reduce = method === "reduce";
+    const noInitial = reduce && call.arguments.length < 2;
+    const [itemParam, indexParam, arrayParam] = params.slice(reduce ? 1 : 0);
+    const reads = param => inlineWalk ? analysis.readCounts.get(param) ?? 0 : 0;
+    // If the expression reads only the JS index (and possibly the accumulator),
+    // there is no list position to convert. Count directly from 0 (or 1).
+    const indexOnly = method !== "filter" && reads(indexParam) > 0 && !reads(itemParam) && !reads(arrayParam);
+    const oneBased = walk && !indexOnly;
+    const offset = oneBased ? `${i} - 1` : i;
+    // filter must append the value seen *before* the predicate can mutate the
+    // list. Otherwise feed the read straight into its sole consumer.
+    const saveItem = !walk ? !noInitial : method === "filter" || reads(itemParam) > 1;
+    const saveIndex = oneBased && reads(indexParam) > 1;
+    const item = `__arrL[${offset}]`;
+    const value = saveItem ? x : item;
+    const needsIndex = !walk || indexParam && runtimeContainsIdentifier(callback, indexParam);
+    const index = saveIndex ? `__index${n}` : needsIndex ? offset : "0";
+    const invoke = `${cb}(${reduce ? args(`__acc${n}`, value, index, "__arrL") : args(value, index, "__arrL")})`;
+    const loop = inner => {
+      const seed = noInitial ? `let __acc${n} = __arrL[0];` : "";
+      const body = `${saveItem ? `const ${x} = ${item};` : ""} ${saveIndex ? `const ${index} = ${offset};` : ""} ${inner}`;
+      if (!walk) return `const __limit${n} = __arrL.length; ${seed} let ${i} = ${noInitial ? 1 : 0};
+        while (${i} < __limit${n}) { if (${i} < __arrL.length) { ${body} } ${i}++; }`;
+      // Use a private lexical bound so the counted-for proof can distinguish
+      // the snapshot from the mutable receiver, even across opaque calls.
+      // It guards reversed ranges and uses a local counter on re-entry.
+      const limit = `__nekoc_ts_${n}_walkLimit`;
+      const start = Number(oneBased) + Number(noInitial);
+      const op = oneBased ? "<=" : "<";
+      const visit = this.isolatedArrayWalks && inlineWalk ? body : `if (${i} ${op} __arrL.length) { ${body} }`;
+      return `const ${limit} = __arrL.length; ${seed}
+        for (let ${i} = ${start}; ${i} ${op} ${limit}; ${i}++) { ${visit} }`;
+    };
     let helper;
     switch (method) {
       case "map":
-        helper = `function ${name}(__arrL) { const __out${n} = []; ${loop(`__out${n}.push(${cb}(${args(x, i, "__arrL")}));`)} return __out${n}; }`;
+        helper = `function ${name}(__arrL) { const __out${n} = []; ${loop(`__out${n}.push(${invoke});`)} return __out${n}; }`;
         break;
       case "filter":
-        helper = `function ${name}(__arrL) { const __out${n} = []; ${loop(`if (${cb}(${args(x, i, "__arrL")})) { __out${n}.push(${x}); }`)} return __out${n}; }`;
+        helper = `function ${name}(__arrL) { const __out${n} = []; ${loop(`if (${invoke}) { __out${n}.push(${x}); }`)} return __out${n}; }`;
         break;
       case "forEach":
         helper = `function ${name}(__arrL) { ${loop(`${cb}(${args(x, i, "__arrL")});`)} }`;
         break;
       case "reduce":
-        if (call.arguments.length < 2) {
-          helper = `function ${name}(__arrL) { const ${limit} = __arrL.length; let __acc${n} = __arrL[0]; let ${i} = 1; while (${i} < ${limit}) { if (${i} < __arrL.length) { __acc${n} = ${cb}(${args(`__acc${n}`, `__arrL[${i}]`, i, "__arrL")}); } ${i}++; } return __acc${n}; }`;
-        } else {
-          helper = `function ${name}(__arrL, __init${n}) { let __acc${n} = __init${n}; ${loop(`__acc${n} = ${cb}(${args(`__acc${n}`, x, i, "__arrL")});`)} return __acc${n}; }`;
-        }
+        helper = `function ${name}(__arrL${noInitial ? "" : `, __init${n}`}) {
+          ${noInitial ? "" : `let __acc${n} = __init${n};`}
+          ${loop(`__acc${n} = ${invoke};`)} return __acc${n}; }`;
         break;
       case "find":
         helper = `function ${name}(__arrL) { ${loop(`if (${cb}(${args(x, i, "__arrL")})) { return ${x}; }`)} return ""; }`;
@@ -2446,10 +2492,10 @@ class WorkspaceCompiler {
         helper = `function ${name}(__arrL) { ${loop(`if (${cb}(${args(x, i, "__arrL")})) { return ${i}; }`)} return -1; }`;
         break;
       case "some":
-        helper = `function ${name}(__arrL) { ${loop(`if (${cb}(${args(x, i, "__arrL")})) { return true; }`)} return false; }`;
+        helper = `function ${name}(__arrL) { ${loop(`if (${invoke}) { return true; }`)} return false; }`;
         break;
       case "every":
-        helper = `function ${name}(__arrL) { ${loop(`if (!(${cb}(${args(x, i, "__arrL")}))) { return false; }`)} return true; }`;
+        helper = `function ${name}(__arrL) { ${loop(`if (!(${invoke})) { return false; }`)} return true; }`;
         break;
       case "sort":
         helper = sortHelper(name, `${cb}(__arrL[__b${n}], __v${n}) > 0`, n);
@@ -2457,7 +2503,7 @@ class WorkspaceCompiler {
       default:
         this.unsupported(call, `Unsupported callback method ${method}`);
     }
-    this.helperCalls.set(call, { name, extra: method === "reduce" && call.arguments.length > 1 ? [call.arguments[1]] : [], reduceNoInitial: method === "reduce" && call.arguments.length < 2 });
+    this.helperCalls.set(call, { name, extra: reduce && !noInitial ? [call.arguments[1]] : [], reduceNoInitial: noInitial });
     // Preserve explicit object shapes when reparsing the callback: losing them
     // turns string property += into numeric arithmetic and hides optional keys.
     const declarations = callback.parameters.map(param => param.getText(sourceFile));
@@ -6249,6 +6295,12 @@ class WorkspaceCompiler {
   compileInlineExpressionArguments(call, parentId, name, args) {
     const fn = this.inlineFunctions.get(name);
     const analysis = this.analyzeInlineExpressionBody(fn);
+    // The walk already snapshots repeated reads. Its other arguments are
+    // private and the closed expression cannot change them, even across a
+    // short-circuit branch. Don't wrap each argument in an evaluatedValue.
+    if (fn.walkCallback?.inline && this.currentFunction?.arrayWalk?.callback === name) {
+      return this.withInlineFunctionCall(call, name, () => this.compileExpression(analysis.result, parentId), args);
+    }
     const bodyHasEval = this.expressionHasEvaluation(fn.body, { depth: 0 });
     const capturedNames = new Set(fn.params.slice(call.arguments.length));
     for (const local of analysis?.locals ?? []) capturedNames.add(local.name);
@@ -7095,8 +7147,23 @@ class WorkspaceCompiler {
       && !this.lookupExpressionBinding(receiver.text) && this.isArrayExpression(target);
   }
 
+  // Only the generated cursor minus one is guaranteed to be a finite integer
+  // here. A concurrent counted for renames the cursor but keeps its origin.
+  isWalkIndex(node) {
+    const walk = this.currentFunction?.arrayWalk;
+    return walk && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.MinusToken
+      && ts.isIdentifier(node.left) && ts.getOriginalNode(node.left).text === walk.cursor
+      && ts.isNumericLiteral(node.right) && Number(node.right.text) === 1;
+  }
+
   // JS index (0-based) -> block position (1-based).
   compilePlusOne(node, parentId) {
+    if (this.currentFunction?.arrayWalk) {
+      const { node: index, depth } = this.resolveBindingWithDepth(node);
+      if (this.isWalkIndex(index)) {
+        return this.withBindingDepth(depth, () => this.compileExpression(index.left, parentId));
+      }
+    }
     // Object handles already point to their first 1-based heap position.
     // Emit a raw numeric addition here, bypassing JS string concatenation.
     const position = this.heapPositions?.get(node);
@@ -7210,9 +7277,12 @@ class WorkspaceCompiler {
         // 直接生成列表积木，省掉冻结求值顺序的那层过程（官方运行时里每次约 2 µs）。
         // The reserved heap receives only literals or already evaluated
         // procedure parameters. Its appends need no second argument snapshot.
-        if (call.arguments.length === 1 && ts.isIdentifier(target) && sideEffectFree(call.arguments[0])
-          && (this.target.name === "kitten-n" && target.text === this.objectHeap
-            || ["number", "string"].includes(this.expressionType?.(call.arguments[0])))) {
+        // A walk's fresh output is private to this invocation. Neither a
+        // predicate nor a recursive mapper can rebind it while evaluating x.
+        if (call.arguments.length === 1 && ts.isIdentifier(target)
+          && (method === "push" && target.text === this.currentFunction?.arrayWalk?.output
+            || sideEffectFree(call.arguments[0]) && (this.target.name === "kitten-n" && target.text === this.objectHeap
+              || ["number", "string"].includes(this.expressionType?.(call.arguments[0]))))) {
           const id = this.addBlock({ type: method === "push" ? "list_append" : "list_insert_value", parent_id: parentId });
           this.connectInput(id, this.compileExpression(target, id), "list", "value");
           this.connectInput(id, this.compileExpression(call.arguments[0], id), "list_item_value", "value");
@@ -8313,6 +8383,7 @@ class WorkspaceCompiler {
     }
     const value = constantNumber(node);
     if (value !== null && !Number.isNaN(value)) return true;
+    if (this.isWalkIndex(node)) return true;
     if (ts.isIdentifier(node) && this.lookupRangeBinding(node.text)) return true;
     if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.TildeToken) return true;
     if (ts.isBinaryExpression(node) && BITWISE_OPERATORS.has(node.operatorToken.kind)) return true;
