@@ -25,6 +25,7 @@ test("r2-entry: README browser entry resolves to the built Pages player", async 
   const fixture = await fs.mkdtemp(path.join(os.tmpdir(), "nekoc-pages-entry-"));
   t.after(() => fs.rm(fixture, { recursive: true, force: true }));
   await fs.mkdir(path.join(fixture, "tools"));
+  await fs.copyFile(path.join(root, "LICENSE"), path.join(fixture, "LICENSE"));
   await fs.copyFile(path.join(root, "tools/build-pages.mjs"), path.join(fixture, "tools/build-pages.mjs"));
   await fs.copyFile(path.join(root, "tools/player-offline.mjs"), path.join(fixture, "tools/player-offline.mjs"));
   for (const directory of ["site", "web"]) {
@@ -51,6 +52,9 @@ test("r2-entry: README browser entry resolves to the built Pages player", async 
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const site = await fs.readFile(path.join(output, "index.html"), "utf8");
+  const license = site.match(/<a href="([^"]+)" rel="license"/)?.[1];
+  assert.ok(license, "online compiler must link to the license");
+  assert.deepEqual(await fs.readFile(path.join(output, license)), await fs.readFile(path.join(root, "LICENSE")));
   const iframe = site.match(/<iframe\b[^>]*\bsrc="([^"]+)"/)?.[1];
   assert.ok(iframe, "built online compiler must embed the player");
   assert.equal(new URL(iframe, base).pathname, url.pathname);

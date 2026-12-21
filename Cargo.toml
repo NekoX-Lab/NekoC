@@ -2,6 +2,7 @@
 name = "nekoc"
 version = "0.7.0"
 edition = "2024"
+license-file = "LICENSE"
 default-run = "nekoc"
 
 [workspace]

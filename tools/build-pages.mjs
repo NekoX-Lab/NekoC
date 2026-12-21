@@ -26,7 +26,8 @@ for(const file of ['nekoc_wasm.js','nekoc_wasm_bg.wasm'])await copyFile(path.joi
 const play=(await readFile(path.join(root,'web/play.html'),'utf8')).replaceAll('href="/','href="./').replaceAll('src="/','src="./')
   .replace('<head>','<head><meta name="nekoc-engine" content="wasm"><meta name="nekoc-offline" content="enabled">');
 await writeFile(path.join(output,'play/play.html'),play);
-await writeOfflineWorker(path.join(output,'play'),['play.html',...playerFiles,'wasm/nekoc_wasm.js','wasm/nekoc_wasm_bg.wasm']);
+await copyFile(path.join(root,'LICENSE'),path.join(output,'play/LICENSE.txt'));
+await writeOfflineWorker(path.join(output,'play'),['play.html','LICENSE.txt',...playerFiles,'wasm/nekoc_wasm.js','wasm/nekoc_wasm_bg.wasm']);
 
 // 编译器：npm 包的浏览器入口原样复制（不含 nodejs 绑定）。
 for(const file of ['browser.mjs','api.mjs'])await copyFile(path.join(pkg,file),path.join(output,'nekoc',file));
