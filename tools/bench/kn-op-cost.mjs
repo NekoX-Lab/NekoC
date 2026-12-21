@@ -60,6 +60,16 @@ export const CASES = {
     body: `warp(() => { for (let j = 0; j < 4800; j++) { callProc("iterate"); total += val; } });`,
     total: 34567200,
   },
+  warpPipeline: {
+    globals: ["x", "y", "z"],
+    functions: `
+      defineProc("a", [], () => { warp(() => { for (let i = 0; i < 3; i++) { x += i; y = x - 1; } }); });
+      defineProc("b", [], () => { warp(() => { for (let i = 0; i < 2; i++) { z += i + x; y += z; } }); });
+      defineProc("stage", [], () => { warp(() => { callProc("a"); callProc("b"); total += y; }); });
+      defineProc("frame", [], () => { warp(() => { ${'callProc("stage");'.repeat(96)} }); });`,
+    body: `repeatTimes(15, () => { callProc("frame"); });`,
+    total: 5986487520,
+  },
   inlineTemp: { body: loop("const x = i; if (x < 0) { total += 0; } else { total += x * 2; }"), total: sum },
   listPush: { body: `const a: number[] = []; ${loop("a.push(i * 2);")} total = a.length;`, total: N },
   textUpper: { globals: ['content = "...abcdeXYZ_1234!?"'], body: `warp(() => {

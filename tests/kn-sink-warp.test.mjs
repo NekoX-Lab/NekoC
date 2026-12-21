@@ -77,6 +77,62 @@ test("one outside call or an ordinary loop keeps the procedure writeback", () =>
   }
 });
 
+function batch(middle = "", before = "", procedure = inner) {
+  return `${procedure}
+    defineProc("batch", [], () => { warp(() => {
+      callProc("inner"); total += x; ${middle} callProc("inner"); total += x;
+    }); });
+    onStart(() => { ${before} repeatTimes(3, () => { callProc("batch"); }); });`;
+}
+
+function procStores(project, procedure, variable) {
+  const owner = Object.values(project.procedures.proceduresDict).find(p => p.name === procedure);
+  assert.ok(owner, procedure);
+  return writes([owner], variable);
+}
+
+test("a private warp publishes a sequence of counted calls together on each ordinary iteration", () => {
+  const p = check(batch(), { x: 18, total: 63 });
+  for (const variable of ["x", "total"]) {
+    assert.equal(procStores(p, "inner", variable).length, 0);
+    const stores = procStores(p, "batch", variable);
+    assert.equal(stores.length, 1);
+    assert.equal(stores[0].inputs.value.type, "script_variables_value");
+    assert.equal(writes(p.actors.actorsDict, variable).length, 0);
+  }
+});
+
+test("a wait, another call site or a dynamic inner loop keeps its earlier publication", () => {
+  const dynamic = `let x = 0; let total = 0;
+    defineProc("inner", [], () => { warp(() => {
+      let stop = x + 3; while (x < stop) x++;
+    }); });`;
+  for (const [source, x, total] of [
+    [batch("wait(0.01);"), 18, 63],
+    [batch("", 'callProc("inner");'), 21, 81],
+    [batch("", "", dynamic), 18, 63],
+  ]) {
+    const p = check(source, { x, total });
+    assert.equal(procStores(p, "inner", "x").length, 1);
+  }
+});
+
+test("nested private batches write once before returning to the frame loop", () => {
+  const p = check(`${inner}
+    defineProc("pair", [], () => { warp(() => {
+      callProc("inner"); callProc("inner"); total += x;
+    }); });
+    defineProc("frame", [], () => { warp(() => {
+      callProc("pair"); callProc("pair");
+    }); });
+    onStart(() => { repeatTimes(3, () => { callProc("frame"); }); });`, { x: 36, total: 126 });
+  for (const variable of ["x", "total"]) {
+    assert.equal(procStores(p, "inner", variable).length, 0);
+    assert.equal(procStores(p, "pair", variable).length, 0);
+    assert.equal(procStores(p, "frame", variable).length, 1);
+  }
+});
+
 test("explicit waits still flush inside a nested procedure", () => {
   const p = check(`let x = 0;
     defineProc("step", [], () => { warp(() => {
