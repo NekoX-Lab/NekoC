@@ -175,6 +175,16 @@ export const CASES = {
     for (let j = 0; j < 60; j++) for (const [k, v] of m) sum += k + v;
     total = sum;
   });`, total: 600000 },
+  listenerReads: {
+    globals: ["width", "rows", "scale"],
+    functions: `onMessage("paint", () => { warp(() => {
+      for (let i = 0; i < 2500; i++) total += width * i + rows + scale;
+    }); });`,
+    body: `repeatTimes(6, () => {
+      width += 10; rows = width + 1; scale = width - 1; broadcastAndWait("paint");
+    });`,
+    total: 657037500,
+  },
   // 每轮重新声明一次脚本变量（声明会把值重置为 0），再写一次。
   scriptDecl: { body: loop('scriptVars("y"); setVar("LOCAL_y", i); total += i * 2;'), total: sum, script: true },
   // 编译成自制积木的函数（多处 return），过程内有一个局部变量。
