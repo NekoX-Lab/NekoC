@@ -406,6 +406,7 @@ class WorkspaceCompiler {
     this.loopDepth = 0;
     this.tryStack = [];
     this.rangeBindings = [];
+    this.countedRanges = new Map();
     this.resources = {
       stage: null,
       sprites: [],
@@ -4190,8 +4191,8 @@ class WorkspaceCompiler {
       || controlFlow.analyzeProgramConcurrency(this).hasConcurrentScripts) return false;
     // lookupRangeBinding ensures this for was lowered to traverse_number:
     // bounds are evaluated only on entry and the counter cannot be mutated.
-    const { from, step, down } = this.nativeForLoopSpec(loop);
-    return !down && step === 1 && constantNumber(from) === 0;
+    const spec = this.countedRanges.get(index.text);
+    return Boolean(spec && !spec.down && spec.step === 1 && constantNumber(spec.from) === 0);
   }
 
   // These values belong to one execution of the assignment. Give them the
@@ -4749,7 +4750,7 @@ class WorkspaceCompiler {
     this.connectInput(id, paramId, "value", "value");
 
     const fromId = this.compileExpression(spec.from, id);
-    const toId = this.compileForLoopLimit(spec.to, id, spec.exclusiveEnd, spec.down);
+    const toId = this.compileForLoopLimit(spec, id);
     const byId = this.addBlock({
       type: "math_number",
       parent_id: id,
@@ -4762,12 +4763,14 @@ class WorkspaceCompiler {
 
     this.loopDepth += 1;
     this.rangeBindings.push(spec.variable);
+    this.countedRanges.set(spec.variable, spec);
     try {
       const firstChild = this.compileLoopBody(this.statementBodyStatements(statement.statement), id);
       if (firstChild) {
         this.connectInput(id, firstChild, "DO", "statement");
       }
     } finally {
+      this.countedRanges.delete(spec.variable);
       this.rangeBindings.pop();
       this.loopDepth -= 1;
     }
@@ -4776,55 +4779,53 @@ class WorkspaceCompiler {
   }
 
   nativeForLoopSpec(statement) {
-    if (!statement.initializer || !ts.isVariableDeclarationList(statement.initializer)) {
-      this.unsupported(statement, "Only for loops with a let initializer are supported");
-    }
-    if (statement.initializer.declarations.length !== 1) {
-      this.unsupported(statement.initializer, "Only one for loop variable is supported");
-    }
-    const declaration = statement.initializer.declarations[0];
-    if (!ts.isIdentifier(declaration.name) || !declaration.initializer) {
-      this.unsupported(declaration, "For loop variable must be initialized");
-    }
+    const [declaration] = statement.initializer.declarations;
+    const condition = stripParens(statement.condition);
+    if (!declaration.initializer || !ts.isIdentifier(declaration.name) || this.isStringExpression(declaration.name)
+      || !condition || !ts.isBinaryExpression(condition)) return null;
     const variable = declaration.name.text;
-    const condition = statement.condition;
-    if (
-      !condition ||
-      !ts.isBinaryExpression(condition) ||
-      !ts.isIdentifier(condition.left) ||
-      condition.left.text !== variable
-    ) {
-      this.unsupported(statement, "For loop condition must compare the loop variable");
-    }
-    const { step, down } = this.nativeForLoopStep(statement.incrementor, variable);
+    const stride = this.nativeForLoopStep(statement.incrementor, variable);
+    if (!stride) return null;
     const kind = condition.operatorToken.kind;
-    const allowed = down
-      ? [ts.SyntaxKind.GreaterThanToken, ts.SyntaxKind.GreaterThanEqualsToken]
-      : [ts.SyntaxKind.LessThanToken, ts.SyntaxKind.LessThanEqualsToken];
-    if (!allowed.includes(kind)) {
-      this.unsupported(condition.operatorToken, down
-        ? "Counting-down for loops need a > or >= condition"
-        : "Counting-up for loops need a < or <= condition");
+    const greater = kind === ts.SyntaxKind.GreaterThanToken || kind === ts.SyntaxKind.GreaterThanEqualsToken;
+    if (!greater && kind !== ts.SyntaxKind.LessThanToken && kind !== ts.SyntaxKind.LessThanEqualsToken) return null;
+    // A rising counter is on the smaller side, a falling one on the larger.
+    const reversed = stride.down !== greater;
+    const index = stripParens(reversed ? condition.right : condition.left);
+    let to = reversed ? condition.left : condition.right;
+    let exclusiveEnd = kind === ts.SyntaxKind.LessThanToken || kind === ts.SyntaxKind.GreaterThanToken;
+    if (!ts.isIdentifier(index) || index.text !== variable) {
+      // A complete group fits iff i + width <= xs.length. Only move a
+      // constant offset across a bounded integer length, never a float.
+      const length = stripParens(to);
+      const base = ts.isBinaryExpression(index) && index.operatorToken.kind === ts.SyntaxKind.PlusToken
+        ? stripParens(index.left) : null;
+      const offset = base && ts.isIdentifier(base) && base.text === variable
+        ? controlFlow.countedInteger(this, index.right, variable) : null;
+      if (stride.down || offset === null || offset < 0 || offset > 0xffffffff
+        || !ts.isPropertyAccessExpression(length) || length.name.text !== "length"
+        || !this.isArrayExpression(length.expression)) return null;
+      // Combine the strict endpoint and the offset in one subtraction.
+      to = ts.factory.createBinaryExpression(to, ts.SyntaxKind.MinusToken,
+        ts.factory.createNumericLiteral(offset + Number(exclusiveEnd)));
+      exclusiveEnd = false;
     }
-    return {
-      variable,
-      from: declaration.initializer,
-      to: condition.right,
-      exclusiveEnd: kind === ts.SyntaxKind.LessThanToken || kind === ts.SyntaxKind.GreaterThanToken,
-      step,
-      down,
-    };
+    return { variable, from: declaration.initializer, to, exclusiveEnd, ...stride };
   }
 
-  // i++, ++i, i += k, i = i + k count up; i--, --i, i -= k, i = i - k count down.
+  // KN infers direction from the endpoints. Its `by` input must stay positive.
   nativeForLoopStep(incrementor, variable) {
-    const isVar = (node) => node && ts.isIdentifier(node) && node.text === variable;
-    const positive = (node) => {
-      const step = numericLiteralValue(node, this);
-      if (step <= 0) {
-        this.unsupported(node, "For loop step must be a positive number");
-      }
-      return step;
+    incrementor = stripParens(incrementor);
+    const isVar = node => {
+      node = stripParens(node);
+      return ts.isIdentifier(node) && node.text === variable;
+    };
+    const signed = (node, subtract) => {
+      const value = controlFlow.countedInteger(this, node, variable);
+      // KN rounds the interval with floor(by + 0.5). At 2^52 and above
+      // that addition can change an already integral stride.
+      if (!value || Math.abs(value) >= 2 ** 52) return null;
+      return { step: Math.abs(value), down: (value < 0) !== subtract };
     };
     if (incrementor && (ts.isPostfixUnaryExpression(incrementor) || ts.isPrefixUnaryExpression(incrementor)) && isVar(incrementor.operand)) {
       if (incrementor.operator === ts.SyntaxKind.PlusPlusToken) return { step: 1, down: false };
@@ -4832,37 +4833,39 @@ class WorkspaceCompiler {
     }
     if (incrementor && ts.isBinaryExpression(incrementor) && isVar(incrementor.left)) {
       const op = incrementor.operatorToken.kind;
-      if (op === ts.SyntaxKind.PlusEqualsToken) return { step: positive(incrementor.right), down: false };
-      if (op === ts.SyntaxKind.MinusEqualsToken) return { step: positive(incrementor.right), down: true };
-      const right = incrementor.right;
-      if (op === ts.SyntaxKind.EqualsToken && ts.isBinaryExpression(right) && isVar(right.left)) {
-        if (right.operatorToken.kind === ts.SyntaxKind.PlusToken) return { step: positive(right.right), down: false };
-        if (right.operatorToken.kind === ts.SyntaxKind.MinusToken) return { step: positive(right.right), down: true };
+      if (op === ts.SyntaxKind.PlusEqualsToken) return signed(incrementor.right, false);
+      if (op === ts.SyntaxKind.MinusEqualsToken) return signed(incrementor.right, true);
+      const right = stripParens(incrementor.right);
+      if (op === ts.SyntaxKind.EqualsToken && ts.isBinaryExpression(right)) {
+        if (right.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+          if (isVar(right.left)) return signed(right.right, false);
+          if (isVar(right.right)) return signed(right.left, false);
+        }
+        if (right.operatorToken.kind === ts.SyntaxKind.MinusToken && isVar(right.left)) return signed(right.right, true);
       }
     }
-    this.unsupported(incrementor, "For loop step must be i++, i--, i += k, i -= k, i = i + k or i = i - k");
+    return null;
   }
 
-  compileForLoopLimit(expression, parentId, exclusiveEnd, down = false) {
-    if (!exclusiveEnd) {
-      return this.compileExpression(expression, parentId);
-    }
-    const value = constantNumber(expression);
-    if (value !== null) {
-      return this.addBlock({
-        type: "math_number",
-        parent_id: parentId,
-        fields: { NUM: String(down ? value + 1 : value - 1) },
-        is_output: true,
-      });
-    }
+  compileForLoopLimit({ to, integerTo, exclusiveEnd, down }, parentId) {
+    // For integral i, i < x means i <= ceil(x) - 1 and i > x means
+    // i >= floor(x) + 1. Inclusive comparisons round the other way.
+    const rounded = parent => {
+      if (integerTo) return this.compileExpression(to, parent);
+      const id = this.addBlock({ type: "math_round", parent_id: parent,
+        fields: { type: down !== exclusiveEnd ? "round_up" : "round_down" }, is_output: true });
+      this.connectInput(id, this.compileExpression(to, id), "num", "value");
+      this.foldPureNumber(id);
+      return id;
+    };
+    if (!exclusiveEnd) return rounded(parentId);
     const id = this.addBlock({
       type: "math_arithmetic",
       parent_id: parentId,
       fields: { type: down ? "add" : "minus" },
       is_output: true,
     });
-    const leftId = this.compileExpression(expression, id);
+    const leftId = rounded(id);
     const rightId = this.addBlock({
       type: "math_number",
       parent_id: id,
@@ -4871,6 +4874,7 @@ class WorkspaceCompiler {
     });
     this.connectInput(id, leftId, "A", "value");
     this.connectInput(id, rightId, "B", "value");
+    this.foldPureNumber(id);
     return id;
   }
 

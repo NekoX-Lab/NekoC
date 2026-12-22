@@ -8421,17 +8421,24 @@ onStart(() => {
                 .as_str()
                 .is_some_and(|name| name.ends_with("_total"))
     }));
-    assert!(blocks.values().any(|block| {
-        block["type"] == "traverse_number_value"
-            && block["fields"]["TEXT"]
-                .as_str()
-                .is_some_and(|name| name.ends_with("_i"))
-    }));
-    assert!(
-        blocks.values().any(|block| {
-            block["type"] == "math_arithmetic" && block["fields"]["type"] == "add"
+    // The bounded integer update uses KN's native change block. Check that
+    // its operand is the loop cursor and that it updates the local total.
+    let cursor = blocks
+        .values()
+        .find(|block| {
+            block["type"] == "traverse_number_value"
+                && block["fields"]["TEXT"]
+                    .as_str()
+                    .is_some_and(|name| name.ends_with("_i"))
         })
-    );
+        .unwrap();
+    let update = &blocks[cursor["parent_id"].as_str().unwrap()];
+    assert_eq!(update["type"], "change_variables");
+    assert_eq!(update["fields"]["method"], "increase");
+    assert!(blocks.values().any(|block| {
+        block["type"] == "variables_set"
+            && block["fields"]["variable"] == update["fields"]["variable"]
+    }));
 }
 
 #[test]

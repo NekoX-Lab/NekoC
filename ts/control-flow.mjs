@@ -54,7 +54,90 @@ function guard(c, parent, compile, continuing = null) {
 }
 
 export function statementList(c, statements, parent) {
-  return chain(c, Array.from(statements, statement => guard(c, parent, p => c.compileStatement(statement, p))));
+  const ids = Array.from(statements, statement => guard(c, parent, p => c.compileStatement(statement, p)));
+  for (let i = 1; i < ids.length; i++) {
+    if (ts.isVariableStatement(statements[i - 1]) && (ts.isForStatement(statements[i]) || c.blocks[ids[i]]?.type === "warp")
+      && c.target.name === "kitten-n" && !c.runtimeInitializers.size && !c.objectHeap) {
+      const { hasConcurrentScripts, hasTell } = analyzeProgramConcurrency(c);
+      if (!hasConcurrentScripts && !hasTell) lowerIntegerUpdates(c, statements, ids, i);
+    }
+  }
+  return chain(c, ids);
+}
+
+// Match the emitted numeric path before procedure locals are rebound to KN
+// script variables. This keeps JS string +=, diagnostics and frame lowering
+// intact. Require an uninterrupted run of literal local initializers.
+function lowerIntegerUpdates(c, statements, ids, index) {
+  const child = (id, slot) => c.blocks[Object.entries(c.connections[id] ?? {})
+    .find(([, edge]) => (edge.input_name ?? edge.type) === slot)?.[0]];
+  const integer = block => {
+    const text = block?.type === "math_number" ? block.fields.NUM : null;
+    const n = Number(text);
+    // Require a canonical numeric field. In particular String(-0) is "0".
+    return Number.isSafeInteger(n) && String(n) === text ? n : NaN;
+  };
+  // A warp executes its body once. Cross only its entry and a pure range
+  // guard, never a preceding call or an enclosing loop back edge.
+  const head = c.blocks[ids[index]];
+  const guard = head?.type === "warp" ? child(head.id, "DO") : head;
+  if (guard?.type !== "controls_if") return;
+  const check = child(guard.id, "IF0"), loop = child(guard.id, "DO0");
+  if (loop?.type !== "traverse_number" || check?.type !== "logic_compare"
+    || !Number.isFinite(integer(child(check.id, "A"))) || !Number.isFinite(integer(child(check.id, "B")))) return;
+  const from = integer(child(loop.id, "from")), to = integer(child(loop.id, "to"));
+  const step = integer(child(loop.id, "by"));
+  const peak = Math.max(Math.abs(from), Math.abs(to));
+  // Keep counter rounding, the final step and the inclusive span exact.
+  if (!(step > 0 && peak + step <= 0xffff_ffff)) return;
+  const count = Math.floor(Math.abs(to - from) / step) + 1;
+  const counter = child(loop.id, "value");
+  if (counter?.type !== "traverse_number_param" || !counter.fields.TEXT.startsWith("__nekoc_ts_")) return;
+
+  // No calls, branches, other writes or RHS reads of mutable values. By the
+  // triangle inequality |initial| + count * sum(max |delta|) bounds every
+  // prefix, including intermediate values when updates cancel within a turn.
+  const changes = [], growth = new Map();
+  for (let set = child(loop.id, "DO"); set; set = child(set.id, "next")) {
+    if (set.type !== "variables_set" || c.namedVariableBlocks.has(set)) return;
+    const name = set.fields.variable;
+    const op = child(set.id, "value");
+    if (op?.type !== "math_arithmetic" || !["add", "minus"].includes(op.fields.type)) return;
+    const old = child(op.id, "A"), rhs = child(op.id, "B");
+    if (old?.type !== "variables_get" || old.fields.variable !== name || c.namedVariableBlocks.has(old)) return;
+    const delta = rhs?.type === "traverse_number_value" && rhs.fields.TEXT === counter.fields.TEXT
+      ? peak : Math.abs(integer(rhs));
+    if (!Number.isFinite(delta)) return;
+    growth.set(name, (growth.get(name) ?? 0) + count * delta);
+    changes.push({ set, op, old, rhs });
+  }
+  for (let i = index - 1; growth.size && i >= 0 && ts.isVariableStatement(statements[i]); i--) {
+    const list = statements[i].declarationList;
+    if (!(list.flags & ts.NodeFlags.Let)) return;
+    let init = c.blocks[ids[i]];
+    for (const d of list.declarations) {
+      if (!d.initializer || !ts.isIdentifier(d.name) || init?.type !== "variables_set"
+        || init.fields.variable !== d.name.text || !d.name.text.startsWith("__nekoc_ts_")) return;
+      const value = integer(child(init.id, "value"));
+      if (!Number.isSafeInteger(Math.abs(value) + (growth.get(d.name.text) ?? 0))) return;
+      growth.delete(d.name.text);
+      init = child(init.id, "next");
+    }
+    if (init) return;
+  }
+  if (growth.size) return;
+  for (const { set, op, old, rhs } of changes) {
+    set.type = "change_variables";
+    set.fields.method = op.fields.type === "add" ? "increase" : "decrease";
+    delete c.connections[set.id][op.id];
+    rhs.parent_id = set.id;
+    c.connectInput(set.id, rhs.id, "value", "value");
+    for (const { id } of [op, old]) {
+      delete c.blocks[id];
+      delete c.connections[id];
+      delete c.sourceMap[id];
+    }
+  }
 }
 
 export function loopBody(c, statements, parent, epilogue = null) {
@@ -173,6 +256,7 @@ export function doWhile(c, statement, parent) {
 
 function compileSequence(c, expression, parent) {
   if (!expression) return null;
+  while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
   if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.CommaToken) {
     return chain(c, [compileSequence(c, expression.left, parent), compileSequence(c, expression.right, parent)]);
   }
@@ -194,8 +278,6 @@ export function forStatement(c, statement, parent) {
       }
     }
   }
-  // 扩大计数 for 快路径：正整数常量步长、循环变量只读、起点可证为整数且终点表达式在循环期间不变时，
-  // 非并发/非递归场景用 traverse_number，可能并发/递归场景用 repeat_n_times + 局部计数器。
   const decls = statement.initializer && ts.isVariableDeclarationList(statement.initializer) ? statement.initializer.declarations : [];
   for (const declaration of decls) {
     if (ts.isIdentifier(declaration.name) && (c.functionParams?.has(declaration.name.text)
@@ -203,73 +285,21 @@ export function forStatement(c, statement, parent) {
       c.unsupported(declaration.name, `Loop variable shadowing a function parameter is not supported: ${declaration.name.text}`);
     }
   }
-  const decl = decls.length === 1 ? decls[0] : null;
-  const blockScoped = Boolean(statement.initializer && ts.isVariableDeclarationList(statement.initializer)
-    && (statement.initializer.flags & ts.NodeFlags.BlockScoped));
-  let spec = null;
-  let integerTo = false;
-  if (c.target.numberTraversal && blockScoped && decl && ts.isIdentifier(decl.name)
-    && statement.condition && ts.isBinaryExpression(statement.condition)) {
-    const varName = decl.name.text;
-    let shadows = false;
-    const checkShadow = node => {
-      if ((ts.isVariableDeclaration(node) || ts.isParameter(node))
-        && ts.isIdentifier(node.name) && node.name.text === varName) shadows = true;
-      ts.forEachChild(node, checkShadow);
-    };
-    checkShadow(statement.statement);
-    if (!shadows && !writesVariable(statement.statement, varName)) {
-      try { spec = c.nativeForLoopSpec(statement); } catch { /* General for below handles non-range syntax. */ }
-      if (spec && (!Number.isSafeInteger(spec.step) || spec.step <= 0)) spec = null;
-      if (spec) {
-        const fromSafe = isPureBoundExpr(spec.from, varName) && isProvablyIntegerExpr(c, spec.from, statement);
-        const toSafe = isPureBoundExpr(spec.to, varName) && isBoundInvariant(c, spec.to, statement);
-        if (!fromSafe || !toSafe) {
-          spec = null;
-        } else {
-          integerTo = isProvablyIntegerExpr(c, spec.to, statement);
-        }
-      }
-    }
-  }
+  const spec = c.target.numberTraversal && decls.length === 1 && (statement.initializer.flags & ts.NodeFlags.BlockScoped)
+    ? countedLoop(c, statement) : null;
   if (spec) {
-    const { hasConcurrentScripts } = analyzeProgramConcurrency(c);
-    const useTraverse = !c.inSprite && !c.currentFunction?.event
-      && (!c.currentFunction || (Boolean(c.currentFunction.scriptLocals) && !c.currentFunction.recursive && !hasConcurrentScripts));
-    // Preserve zero-iteration behavior without relying on traverse direction (also guards NaN).
+    // KN infers direction from the endpoints. Test the original inequality
+    // before entering, so empty ranges stay empty and only the loop needs
+    // the rounded, inclusive limit.
     const check = c.addBlock({ type: "controls_if", parent_id: parent });
+    const op = spec.down ? "GT" : "LT";
     const condition = c.addBlock({ type: "logic_compare", parent_id: check,
-      fields: { OP: spec.down ? "GTE" : "LTE" }, is_output: true });
+      fields: { OP: spec.exclusiveEnd ? op : `${op}E` }, is_output: true });
     c.connectInput(condition, c.compileExpression(spec.from, condition), "A", "value");
-    c.connectInput(condition, compileCountedLimit(c, spec, integerTo, !useTraverse, condition), "B", "value");
+    c.connectInput(condition, c.compileExpression(spec.to, condition), "B", "value");
     c.connectInput(check, condition, "IF0", "value");
-    if (useTraverse) {
-      const loop = c.addBlock({
-        type: "traverse_number",
-        parent_id: check,
-        mutation: '<mutation xmlns="http://www.w3.org/1999/xhtml" items="2"></mutation>',
-      });
-      const paramId = c.addBlock({
-        type: "traverse_number_param",
-        parent_id: loop,
-        fields: { TEXT: spec.variable },
-        is_output: true,
-      });
-      c.connectInput(loop, paramId, "value", "value");
-      c.connectInput(loop, c.compileExpression(spec.from, loop), "from", "value");
-      // 终点先取整：traverse_number 对小数终点的处理没有实测过，取整后与 JS 的整数循环变量语义一致，只多求值一次。
-      c.connectInput(loop, compileCountedLimit(c, spec, integerTo, true, loop), "to", "value");
-      c.connectInput(loop, num(c, spec.step, loop), "by", "value");
-      c.loopDepth += 1;
-      c.rangeBindings.push(spec.variable);
-      try {
-        const firstChild = c.compileLoopBody(c.statementBodyStatements(statement.statement), loop);
-        if (firstChild) c.connectInput(loop, firstChild, "DO", "statement");
-      } finally {
-        c.rangeBindings.pop();
-        c.loopDepth -= 1;
-      }
-      c.connectInput(check, loop, "DO0", "statement");
+    if (spec.useTraverse) {
+      c.connectInput(check, c.compileTraverseLoop(statement, spec, check), "DO0", "statement");
       return check;
     }
     // 并发或递归环境改用 repeat_n_times + 局部计数器（__for_local_ 前缀可被提升为脚本变量/帧槽）。
@@ -281,10 +311,11 @@ export function forStatement(c, statement, parent) {
         fields: { type: spec.down ? "add" : "minus" }, is_output: true });
       c.connectInput(arith, c.compileExpression(spec.from, arith), "A", "value");
       c.connectInput(arith, num(c, spec.step, arith), "B", "value");
+      c.foldPureNumber(arith);
       return arith;
     }, check);
     const loop = c.addBlock({ type: "repeat_n_times", parent_id: check });
-    c.connectInput(loop, compileRepeatCount(c, spec, integerTo, loop), "times", "value");
+    c.connectInput(loop, compileRepeatCount(c, spec, loop), "times", "value");
     const step = c.addBlock({ type: "change_variables", parent_id: loop,
       fields: { variable: counter, method: spec.down ? "decrease" : "increase" } });
     c.connectInput(step, num(c, spec.step, step), "value", "value");
@@ -365,14 +396,14 @@ const HANDLE_ELEMENT_METHODS = new Set(["replace", "set"]);
 const HANDLE_READ_METHODS = new Set(["get", "item", "length", "indexOf", "contains", "show", "hide"]);
 const STANDALONE_LENGTH_FNS = new Set(["appendList", "insertList", "deleteListItem", "copyList", "__listDelete", "__listDeleteLast"]);
 const STANDALONE_ELEMENT_FNS = new Set(["replaceListItem"]);
+const PROJECT_LIST_READS = new Set(["listItem", "listLength", "listIndexOf", "listContains"]);
 const PURE_READ_METHODS = new Set([
   "includes", "indexOf", "lastIndexOf", "slice", "concat", "join", "at",
   "charAt", "charCodeAt", "codePointAt", "substring", "substr", "toLowerCase", "toUpperCase",
   "trim", "trimStart", "trimEnd", "startsWith", "endsWith", "repeat", "padStart", "padEnd",
   "split", "toFixed", "toString", "valueOf",
 ]);
-const PRIVATE_SAFE_METHODS = new Set([
-  ...LENGTH_MUTATING_METHODS, ...PURE_READ_METHODS,
+const ARRAY_CALLBACK_METHODS = new Set([
   "every", "some", "find", "findIndex", "map", "filter", "reduce", "forEach",
 ]);
 const PURE_GLOBAL_FNS = new Set([
@@ -406,11 +437,23 @@ function calleePath(expr) {
   return null;
 }
 
-function isListHandleExpr(node) {
-  node = unwrapExpr(node);
-  if (!node || !ts.isCallExpression(node)) return false;
-  const path = calleePath(node.expression);
-  return Boolean(path && (path === "list" || path.endsWith(".list")));
+function shadowsBuiltin(c, name) {
+  return c.inlineFunctions.has(name) || c.functionProcedures.has(name) || c.globalVariables.has(name)
+    || c.functionParams?.has(name) || c.lookupExpressionBinding(name) || c.lookupRangeBinding(name);
+}
+
+function isListHandleExpr(c, node) {
+  return ts.isCallExpression(node) && calleePath(node.expression) === "self.list"
+    && node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0]) && !shadowsBuiltin(c, "self");
+}
+
+function isProjectListLength(c, call) {
+  if (ts.isIdentifier(call.expression)) {
+    return call.expression.text === "listLength" && call.arguments.length === 1
+      && ts.isStringLiteral(call.arguments[0]) && !shadowsBuiltin(c, "listLength");
+  }
+  return ts.isPropertyAccessExpression(call.expression) && isListHandleExpr(c, call.expression.expression)
+    && call.expression.name.text === "length" && call.arguments.length === 0;
 }
 
 function isPureBuiltinCall(call) {
@@ -419,14 +462,12 @@ function isPureBuiltinCall(call) {
   return PURE_GLOBAL_FNS.has(path) || path.startsWith("Math.");
 }
 
-function allProgramAsts(c, extraNode = null) {
+function allProgramAsts(c) {
   const roots = new Set();
   if (c.sourceFile) roots.add(c.sourceFile);
   for (const file of c.objectSourceFiles ?? []) if (file) roots.add(file);
   for (const event of c.generatedEvents ?? []) if (event) roots.add(event);
   for (const fn of c.inlineFunctions?.values() ?? []) if (fn?.body) roots.add(fn.body);
-  const sf = extraNode?.getSourceFile?.();
-  if (sf) roots.add(sf);
   return [...roots];
 }
 
@@ -435,6 +476,7 @@ export function analyzeProgramConcurrency(c) {
   let eventCount = 0;
   let reentrant = false;
   let hasClones = false;
+  let hasTell = false;
   let spriteCount = 0;
   const seen = new Set();
   const visit = node => {
@@ -445,6 +487,7 @@ export function analyzeProgramConcurrency(c) {
       const leaf = path ? path.split(".").at(-1) : null;
       if (path === "sprite") spriteCount++;
       if (leaf === "clone" || leaf === "createClone") hasClones = true;
+      if (leaf === "tell" || leaf === "tellAndWait" || leaf === "syncTell") hasTell = true;
       if (leaf && REENTRANT_HATS.has(leaf)) reentrant = true;
       if (leaf && EVENT_HATS.has(leaf)) eventCount++;
     }
@@ -458,9 +501,10 @@ export function analyzeProgramConcurrency(c) {
       || ts.isTypeAliasDeclaration(statement) || ts.isImportDeclaration(statement)
       || ts.isExportDeclaration(statement) || ts.isEmptyStatement(statement)
       || (ts.isVariableStatement(statement) && statement.declarationList.declarations.every(d => !d.initializer
+        || (c.initialValues && ts.isIdentifier(d.name) && Object.hasOwn(c.initialValues, d.name.text))
         || ts.isLiteralExpression(unwrapExpr(d.initializer)) || ts.isArrayLiteralExpression(unwrapExpr(d.initializer))
         || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(unwrapExpr(d.initializer).kind)
-        || ts.isPrefixUnaryExpression(unwrapExpr(d.initializer))))) continue;
+        || (ts.isPrefixUnaryExpression(unwrapExpr(d.initializer)) && ts.isNumericLiteral(unwrapExpr(d.initializer).operand))))) continue;
     if (ts.isExpressionStatement(statement) && ts.isCallExpression(unwrapExpr(statement.expression))) {
       const path = calleePath(unwrapExpr(statement.expression).expression);
       if (path && (EVENT_HATS.has(path) || path === "sprite" || path === "screen")) continue;
@@ -470,20 +514,21 @@ export function analyzeProgramConcurrency(c) {
   }
   const result = {
     hasClones,
+    hasTell,
     hasConcurrentScripts: reentrant || hasClones || spriteCount > 0 || eventCount > 1,
   };
   c._forOfConcurrency = result;
   return result;
 }
 
-function isFreshArrayCreator(node) {
+function isFreshArrayCreator(c, node) {
   node = unwrapExpr(node);
   if (!node) return false;
   if (ts.isArrayLiteralExpression(node)) return true;
   if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "Array") return true;
   if (ts.isCallExpression(node)) {
     const path = calleePath(node.expression);
-    if (path && ["tempList", "splitText", "Array.from", "Array.of"].includes(path)) return true;
+    if (path && ["tempList", "splitText", "Array.from", "Array.of"].includes(path)) return !shadowsBuiltin(c, path.split(".")[0]);
     if (ts.isPropertyAccessExpression(node.expression)
       && ["slice", "concat", "map", "filter"].includes(node.expression.name.text)) return true;
   }
@@ -538,115 +583,88 @@ function isAssignmentTarget(node) {
   return false;
 }
 
-function isPrivateLocalArray(c, name, contextNode) {
+function isPrivateLocalArray(c, name) {
   if (!/^__nekoc_ts_\d+_/.test(name)) return false;
   if (c.functionParams?.has(name) || c.lookupExpressionBinding(name) || c.lookupRangeBinding(name)) return false;
   c._forOfPrivateCache ??= new Map();
   if (c._forOfPrivateCache.has(name)) return c._forOfPrivateCache.get(name);
-  let declNode = null;
-  let declarations = 0;
-  const refs = [];
-  let unsafe = false;
-  const seen = new Set();
-  const scan = node => {
-    if (!node || unsafe || seen.has(node)) return;
-    seen.add(node);
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
-      declarations++;
-      declNode = node;
-      if (!isFreshArrayCreator(node.initializer)) unsafe = true;
-      if (node.initializer) scan(node.initializer);
-      return;
+  const { declarations, references } = loopBindings(c);
+  const decl = declarations.get(name);
+  if (!decl || !isFreshArrayCreator(c, decl.initializer) || !isLocalOwnedOnlyHere(c, name)) return false;
+  const result = references.get(name).every(ref => {
+    let cur = ref;
+    while (cur.parent && unwrapExpr(cur.parent) === ref) cur = cur.parent;
+    const p = cur.parent;
+    if (!p) return false;
+    if (ts.isForOfStatement(p) || ts.isElementAccessExpression(p)) return p.expression === cur;
+    if (!ts.isPropertyAccessExpression(p) || p.expression !== cur) return false;
+    const prop = p.name.text;
+    if (prop === "length") return !isAssignmentTarget(p);
+    if (!ts.isCallExpression(p.parent) || p.parent.expression !== p) return false;
+    if (LENGTH_MUTATING_METHODS.has(prop) || PURE_READ_METHODS.has(prop)) return true;
+    if (ARRAY_CALLBACK_METHODS.has(prop)) {
+      // The final callback parameter can alias (or leak) the array.
+      const params = p.parent.arguments[0]?.parameters;
+      return params && params.length < (prop === "reduce" ? 4 : 3);
     }
-    if (ts.isParameter(node) && ts.isIdentifier(node.name) && node.name.text === name) {
-      unsafe = true;
-      return;
-    }
-    if (ts.isCallExpression(node)) {
-      const path = calleePath(node.expression);
-      if (path && ["setVar", "changeVar"].includes(path) && node.arguments[0]
-        && ts.isStringLiteral(node.arguments[0]) && node.arguments[0].text === name) {
-        unsafe = true;
-        return;
-      }
-    }
-    if (ts.isIdentifier(node) && node.text === name && !isNonValueIdentifier(node)) {
-      refs.push(node);
-    }
-    ts.forEachChild(node, scan);
-  };
-  for (const root of allProgramAsts(c, contextNode)) scan(root);
-  let result = false;
-  if (!unsafe && declarations === 1 && declNode) {
-    const declOwner = ownerScope(declNode);
-    result = declOwner !== null && refs.every(ref => {
-      if (ownerScope(ref) !== declOwner) return false;
-      let cur = ref;
-      while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent)
-        || ts.isTypeAssertionExpression(cur.parent) || ts.isNonNullExpression(cur.parent)
-        || ts.isSatisfiesExpression(cur.parent))) {
-        cur = cur.parent;
-      }
-      const p = cur.parent;
-      if (!p) return false;
-      if (ts.isForOfStatement(p) && p.expression === cur) return true;
-      if (ts.isElementAccessExpression(p) && p.expression === cur) return true;
-      if (ts.isPropertyAccessExpression(p) && p.expression === cur) {
-        const prop = p.name.text;
-        if (prop === "length") return !isAssignmentTarget(p);
-        if (ts.isCallExpression(p.parent) && p.parent.expression === p) {
-          if (PRIVATE_SAFE_METHODS.has(prop)) return true;
-          if (ELEMENT_MUTATING_METHODS.has(prop) && ts.isExpressionStatement(p.parent.parent)) return true;
-        }
-      }
-      return false;
-    });
-  }
+    return ELEMENT_MUTATING_METHODS.has(prop) && ts.isExpressionStatement(p.parent.parent);
+  });
   c._forOfPrivateCache.set(name, result);
   return result;
 }
 
+function visitWriteTarget(node, write) {
+  node = unwrapExpr(node);
+  if (ts.isIdentifier(node)) write(node.text);
+  else if (ts.isArrayLiteralExpression(node)) node.elements.forEach(element => visitWriteTarget(element, write));
+  else if (ts.isSpreadElement(node)) visitWriteTarget(node.expression, write);
+}
+
+function visitVariableWrites(node, write) {
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+    && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return visitWriteTarget(node.left, write);
+  if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+    && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
+    return visitWriteTarget(node.operand, write);
+  }
+  if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
+    return visitWriteTarget(node.initializer, write);
+  }
+  // DSL writes bypass TS's lexical references and even `const`. A name
+  // resolved later (e.g. an inline parameter) may denote any project variable.
+  if (!ts.isCallExpression(node)) return;
+  const target = node.expression;
+  const method = ts.isPropertyAccessExpression(target) ? target.name.text : target.text;
+  let arg;
+  if (method === "setVar" || method === "changeVar") {
+    arg = node.arguments[0];
+  } else if ((method === "set" || method === "change") && ts.isPropertyAccessExpression(target)
+    && ts.isCallExpression(target.expression) && calleePath(target.expression.expression) === "self.var") {
+    arg = target.expression.arguments[0];
+  } else return;
+  write(arg && ts.isStringLiteral(arg) ? arg.text : null);
+}
+
 function writesVariable(root, varName) {
   let written = false;
-  const checkLhs = node => {
-    node = unwrapExpr(node);
-    if (!node) return;
-    if (ts.isIdentifier(node) && node.text === varName) { written = true; return; }
-    if (ts.isArrayLiteralExpression(node)) node.elements.forEach(checkLhs);
-    if (ts.isSpreadElement(node)) checkLhs(node.expression);
-  };
+  const write = name => { if (name === null || name === varName) written = true; };
   const visit = node => {
     if (!node || written) return;
-    if (ts.isBinaryExpression(node)
-      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-      checkLhs(node.left);
-    } else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
-      checkLhs(node.operand);
-    } else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
-      checkLhs(node.initializer);
-    } else if (ts.isCallExpression(node)) {
-      const path = calleePath(node.expression);
-      if (path && ["setVar", "changeVar"].includes(path)) {
-        const arg = node.arguments[0];
-        if (!arg || !ts.isStringLiteral(arg) || arg.text === varName) written = true;
-      }
-    }
+    visitVariableWrites(node, write);
     ts.forEachChild(node, visit);
   };
   visit(root);
   return written;
 }
 
-function analyzeLoopBody(c, bodyNode, sourceKind, sourceName) {
+function analyzeLoopBody(c, bodyNode, sourceKind, sourceName, boundedIndex = null) {
   if (sourceKind === "fresh") return { lengthSafe: true, elementsSafe: true };
   let lengthSafe = true;
   let elementsSafe = true;
   const isOtherPrivate = target => {
     target = unwrapExpr(target);
     return Boolean(target && ts.isIdentifier(target) && target.text !== sourceName
-      && isPrivateLocalArray(c, target.text, bodyNode));
+      && isPrivateLocalArray(c, target.text));
   };
   const touchesSource = target => {
     target = unwrapExpr(target);
@@ -660,34 +678,30 @@ function analyzeLoopBody(c, bodyNode, sourceKind, sourceName) {
       elementsSafe = false;
       return;
     }
-    if (ts.isBinaryExpression(node)
-      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-      const lhs = unwrapExpr(node.left);
+    if ((ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+      || ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+        && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken))) {
+      const lhs = unwrapExpr(ts.isBinaryExpression(node) ? node.left : node.operand);
       if (lhs && ts.isPropertyAccessExpression(lhs) && lhs.name.text === "length" && touchesSource(lhs.expression)) {
         lengthSafe = false;
         elementsSafe = false;
       } else if (lhs && ts.isElementAccessExpression(lhs) && touchesSource(lhs.expression)) {
-        lengthSafe = false;
-        elementsSafe = false;
-      }
-    } else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
-      const lhs = unwrapExpr(node.operand);
-      if (lhs && ts.isPropertyAccessExpression(lhs) && lhs.name.text === "length" && touchesSource(lhs.expression)) {
-        lengthSafe = false;
-        elementsSafe = false;
-      } else if (lhs && ts.isElementAccessExpression(lhs) && touchesSource(lhs.expression)) {
-        lengthSafe = false;
+        const index = unwrapExpr(lhs.argumentExpression);
+        if (!boundedIndex || !index || !ts.isIdentifier(index) || index.text !== boundedIndex) lengthSafe = false;
         elementsSafe = false;
       }
     } else if (ts.isCallExpression(node)) {
-      if (isPureBuiltinCall(node)) {
+      if (sourceKind !== "private" && ts.isIdentifier(node.expression) && shadowsBuiltin(c, node.expression.text)) {
+        lengthSafe = false;
+        elementsSafe = false;
+      } else if (isPureBuiltinCall(node) || (sourceKind === "project" && (isListHandleExpr(c, node)
+        || (ts.isIdentifier(node.expression) && PROJECT_LIST_READS.has(node.expression.text))))) {
         // Pure built-in; still scan arguments below.
       } else if (ts.isPropertyAccessExpression(node.expression)) {
         const receiver = unwrapExpr(node.expression.expression);
         const method = node.expression.name.text;
-        if (isListHandleExpr(receiver)) {
+        if (isListHandleExpr(c, receiver)) {
           if (HANDLE_LENGTH_METHODS.has(method)) {
             if (sourceKind !== "private") { lengthSafe = false; elementsSafe = false; }
           } else if (HANDLE_ELEMENT_METHODS.has(method)) {
@@ -742,13 +756,6 @@ const PURE_BOUND_MATH = new Set([
 const INT_BOUND_MATH = new Set([
   "Math.floor", "Math.ceil", "Math.round", "Math.trunc", "Math.imul", "Math.clz32",
 ]);
-const PURE_BOUND_BINARY_OPS = new Set([
-  ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
-  ts.SyntaxKind.SlashToken, ts.SyntaxKind.PercentToken,
-  ts.SyntaxKind.BarToken, ts.SyntaxKind.AmpersandToken, ts.SyntaxKind.CaretToken,
-  ts.SyntaxKind.LessThanLessThanToken, ts.SyntaxKind.GreaterThanGreaterThanToken,
-  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
-]);
 const INT_BOUND_BINARY_OPS = new Set([
   ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
 ]);
@@ -780,121 +787,202 @@ function renameForBody(c, bodyNode, names) {
   return result;
 }
 
-function isPureBoundExpr(node, loopVar) {
-  node = unwrapExpr(node);
-  if (!node) return false;
-  if (ts.isNumericLiteral(node)) return Number.isFinite(Number(node.text));
-  if (ts.isIdentifier(node)) return node.text !== loopVar && node.text !== "Infinity";
-  if (ts.isPrefixUnaryExpression(node)) {
-    return (node.operator === ts.SyntaxKind.MinusToken || node.operator === ts.SyntaxKind.PlusToken
-      || node.operator === ts.SyntaxKind.TildeToken) && isPureBoundExpr(node.operand, loopVar);
-  }
-  if (ts.isBinaryExpression(node)) {
-    return PURE_BOUND_BINARY_OPS.has(node.operatorToken.kind)
-      && isPureBoundExpr(node.left, loopVar) && isPureBoundExpr(node.right, loopVar);
-  }
-  if (ts.isPropertyAccessExpression(node)) {
-    const target = unwrapExpr(node.expression);
-    return node.name.text === "length" && Boolean(target && ts.isIdentifier(target) && target.text !== loopVar);
-  }
-  if (ts.isCallExpression(node)) {
-    if (ts.isPropertyAccessExpression(node.expression)
-      && isListHandleExpr(node.expression.expression)
-      && node.expression.name.text === "length" && node.arguments.length === 0) {
-      return true;
-    }
-    const path = calleePath(node.expression);
-    if (path && PURE_BOUND_MATH.has(path) && node.arguments.length > 0) {
-      return node.arguments.every(arg => isPureBoundExpr(arg, loopVar));
-    }
-  }
-  return false;
-}
-
-function isProvablyIntegerVar(c, name, contextNode, visiting) {
-  if (visiting.has(name) || c.functionParams?.has(name)) return false;
-  c._forIntVarCache ??= new Map();
-  if (c._forIntVarCache.has(name)) return c._forIntVarCache.get(name);
-  visiting.add(name);
-  let declNode = null;
-  let declarations = 0;
-  let unsafe = false;
+// The lowered AST uses unique names for lexical bindings. Scan all scripts,
+// imported functions and generated callbacks once. A write or duplicate
+// declaration disqualifies a name even if it precedes the declaration.
+function loopBindings(c) {
+  if (c._loopBindings) return c._loopBindings;
+  const declarations = new Map(), references = new Map(), calls = new Map();
+  const invalidate = name => declarations.set(name, null);
+  const add = (map, name, node) => {
+    if (!map.has(name)) map.set(name, []);
+    map.get(name).push(node);
+  };
   const seen = new Set();
   const scan = node => {
-    if (!node || unsafe || seen.has(node)) return;
+    if (seen.has(node)) return;
     seen.add(node);
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
-      declarations++;
-      declNode = node;
-    } else if (ts.isParameter(node) && ts.isIdentifier(node.name) && node.name.text === name) {
-      unsafe = true;
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+      const name = node.name.text;
+      declarations.set(name, !declarations.has(name) && node.initializer ? node : null);
+    } else if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
+      invalidate(node.name.text);
+    } else if (ts.isIdentifier(node) && /^__nekoc_ts_\d+_/.test(node.text) && !isNonValueIdentifier(node)
+      && !(node.parent && ts.isVariableDeclaration(node.parent) && node.parent.name === node)) {
+      add(references, node.text, node);
+    } else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && c.functionProcedures.has(node.expression.text)) {
+      add(calls, node.expression.text, node);
     }
+    visitVariableWrites(node, invalidate);
     ts.forEachChild(node, scan);
   };
-  const roots = allProgramAsts(c, contextNode);
-  for (const root of roots) {
-    scan(root);
-    if (!unsafe && writesVariable(root, name)) unsafe = true;
-  }
-  const result = !unsafe && declarations === 1 && Boolean(declNode?.initializer)
-    && isProvablyIntegerExpr(c, declNode.initializer, contextNode, visiting);
-  visiting.delete(name);
-  c._forIntVarCache.set(name, result);
-  return result;
+  for (const root of allProgramAsts(c)) scan(root);
+  // A dynamic named write prevents all declaration-based proofs.
+  if (declarations.has(null)) declarations.clear();
+  c._loopBindings = { declarations, references, calls };
+  return c._loopBindings;
 }
 
-function isProvablyIntegerExpr(c, node, contextNode, visiting = new Set()) {
+// Only fold exact integer arithmetic. In particular KN's remainder for
+// negative operands need not have the same sign as JavaScript's.
+export function countedInteger(c, node, variable, values = new Map()) {
+  const type = c.expressionType(node);
+  if (type && type !== "number") return null;
   node = unwrapExpr(node);
-  if (!node) return false;
-  if (ts.isNumericLiteral(node)) return Number.isSafeInteger(Number(node.text));
-  if (ts.isPrefixUnaryExpression(node)) {
-    if (node.operator === ts.SyntaxKind.TildeToken) return true;
-    return (node.operator === ts.SyntaxKind.MinusToken || node.operator === ts.SyntaxKind.PlusToken)
-      && isProvablyIntegerExpr(c, node.operand, contextNode, visiting);
-  }
-  if (ts.isBinaryExpression(node)) {
-    if (BITWISE_BINARY_OPS.has(node.operatorToken.kind)) return true;
-    return INT_BOUND_BINARY_OPS.has(node.operatorToken.kind)
-      && isProvablyIntegerExpr(c, node.left, contextNode, visiting)
-      && isProvablyIntegerExpr(c, node.right, contextNode, visiting);
-  }
-  if (ts.isPropertyAccessExpression(node) && node.name.text === "length") return true;
-  if (ts.isCallExpression(node)) {
-    if (ts.isPropertyAccessExpression(node.expression)
-      && isListHandleExpr(node.expression.expression)
-      && node.expression.name.text === "length") return true;
-    const path = calleePath(node.expression);
-    if (path && INT_BOUND_MATH.has(path)) return true;
-    if (path && ["Math.abs", "Math.min", "Math.max"].includes(path) && node.arguments.length > 0) {
-      return node.arguments.every(arg => isProvablyIntegerExpr(c, arg, contextNode, visiting));
+  if (ts.isNumericLiteral(node)) return Number.isSafeInteger(Number(node.text)) ? Number(node.text) : null;
+  if (ts.isIdentifier(node)) {
+    const name = node.text;
+    if (name === variable || c.functionParams?.has(name) || c.lookupExpressionBinding(name)
+      || c.lookupRangeBinding(name) || !c.globalVariables.has(name)) return null;
+    const decl = loopBindings(c).declarations.get(name);
+    const statement = decl?.parent?.parent;
+    if (!statement || !ts.isVariableStatement(statement) || !(decl.parent.flags & ts.NodeFlags.Const)) return null;
+    const scope = statement.parent;
+    // Require an earlier declaration in an enclosing block. A project
+    // variable can also be changed by name or by another script.
+    if (!scope || decl.end > node.pos || !ts.findAncestor(node, ancestor => ancestor === scope)) return null;
+    if (ts.isSourceFile(scope) && (analyzeProgramConcurrency(c).hasConcurrentScripts
+      || !Object.hasOwn(c.initialValues, name))) return null;
+    if (!values.has(decl)) {
+      values.set(decl, null);
+      values.set(decl, countedInteger(c, decl.initializer, variable, values));
     }
-    return false;
+    return values.get(decl);
+  }
+  if (ts.isPrefixUnaryExpression(node) && (node.operator === ts.SyntaxKind.MinusToken
+    || node.operator === ts.SyntaxKind.PlusToken)) {
+    const value = countedInteger(c, node.operand, variable, values);
+    if (value !== null) return node.operator === ts.SyntaxKind.MinusToken ? -value : value;
+  }
+  if (ts.isBinaryExpression(node) && INT_BOUND_BINARY_OPS.has(node.operatorToken.kind)) {
+    const a = countedInteger(c, node.left, variable, values);
+    const b = countedInteger(c, node.right, variable, values);
+    if (a === null || b === null) return null;
+    const result = node.operatorToken.kind === ts.SyntaxKind.PlusToken ? a + b
+      : node.operatorToken.kind === ts.SyntaxKind.MinusToken ? a - b : a * b;
+    return Number.isSafeInteger(result) ? result : null;
+  }
+  return null;
+}
+
+// A number annotation alone cannot exclude infinity or a stalled i++ at 2^53.
+// Bound a procedure parameter from its actual arguments, without treating
+// an integral sample as a proof that the parameter is an integer start.
+function parameterBound(c, name, inspect) {
+  const fn = c.currentFunction;
+  const index = fn?.params.indexOf(name) ?? -1;
+  if (index < 0 || fn.recursive) return null;
+  const calls = loopBindings(c).calls.get(fn.name);
+  if (!calls) return null;
+  let max = 0;
+  for (const call of calls) {
+    const arg = call.arguments[index] ?? fn.defaults?.[index];
+    const bound = arg && inspect(arg);
+    if (!bound) return null;
+    max = Math.max(max, bound.max);
+  }
+  return { max, integer: false };
+}
+
+// The guard and the range both evaluate each endpoint. Admit only pure
+// expressions, tracking an upper bound on their absolute value through
+// arithmetic and aliases. Checking literals alone misses e.g. 2^52 * 2.
+function countedBound(c, node, variable, values = new Map()) {
+  if (c.expressionType(node) === "string") return null;
+  node = unwrapExpr(node);
+  const inspect = child => countedBound(c, child, variable, values);
+  const bound = (max, integer = true) => max <= Number.MAX_SAFE_INTEGER ? { max, integer } : null;
+  if (ts.isNumericLiteral(node)) {
+    const value = Number(node.text);
+    return bound(Math.abs(value), Number.isInteger(value));
   }
   if (ts.isIdentifier(node)) {
-    const bound = c.lookupExpressionBinding(node.text);
-    if (bound) {
-      if (visiting.has(node.text)) return false;
-      visiting.add(node.text);
-      try { return isProvablyIntegerExpr(c, bound, contextNode, visiting); }
-      finally { visiting.delete(node.text); }
+    const name = node.text;
+    if (name === variable || name === "Infinity") return null;
+    if (c.lookupRangeBinding(name)) return c.countedRanges.get(name)?.bound ?? null;
+    if (!values.has(name)) {
+      values.set(name, null);
+      const init = c.lookupExpressionBinding(name) ?? loopBindings(c).declarations.get(name)?.initializer;
+      values.set(name, init ? inspect(init) : c.functionParams?.has(name) ? parameterBound(c, name, inspect) : null);
     }
-    if (c.lookupRangeBinding(node.text)) return true;
-    return isProvablyIntegerVar(c, node.text, contextNode, visiting);
+    return values.get(name);
   }
-  return false;
+  if (ts.isPrefixUnaryExpression(node)) {
+    if (node.operator === ts.SyntaxKind.PlusToken || node.operator === ts.SyntaxKind.MinusToken) return inspect(node.operand);
+    if (node.operator === ts.SyntaxKind.TildeToken && inspect(node.operand)) return bound(0xffffffff);
+  }
+  if (ts.isBinaryExpression(node)) {
+    const op = node.operatorToken.kind;
+    const a = inspect(node.left), b = inspect(node.right);
+    if (!a || !b) return null;
+    if (BITWISE_BINARY_OPS.has(op)) return bound(0xffffffff);
+    if (INT_BOUND_BINARY_OPS.has(op)) {
+      return bound(op === ts.SyntaxKind.AsteriskToken ? a.max * b.max : a.max + b.max, a.integer && b.integer);
+    }
+    if (op === ts.SyntaxKind.SlashToken || op === ts.SyntaxKind.PercentToken) {
+      const divisor = countedInteger(c, node.right, variable);
+      if (divisor) return bound(op === ts.SyntaxKind.SlashToken ? a.max / Math.abs(divisor) : b.max, false);
+    }
+  }
+  if (ts.isPropertyAccessExpression(node) && node.name.text === "length") {
+    const target = unwrapExpr(node.expression);
+    if (!ts.isIdentifier(target) || target.text === variable || c.lookupExpressionBinding(target.text)) return null;
+    const array = c.isArrayExpression(target);
+    if (!array && !c.isStringExpression(target)) return null;
+    if (analyzeProgramConcurrency(c).hasConcurrentScripts && (array ? !isPrivateLocalArray(c, target.text)
+      : !c.functionParams?.has(target.text) && !isLocalOwnedOnlyHere(c, target.text))) return null;
+    return bound(0xffffffff);
+  }
+  if (ts.isCallExpression(node)) {
+    if (isProjectListLength(c, node)) return analyzeProgramConcurrency(c).hasConcurrentScripts ? null : bound(0xffffffff);
+    const path = calleePath(node.expression);
+    if (PURE_BOUND_MATH.has(path) && !shadowsBuiltin(c, "Math") && node.arguments.length) {
+      const args = node.arguments.map(inspect);
+      if (args.some(arg => !arg)) return null;
+      return bound(Math.ceil(Math.max(...args.map(arg => arg.max))), INT_BOUND_MATH.has(path) || args.every(arg => arg.integer));
+    }
+  }
+  return null;
 }
 
-function bodyHasOpaqueCall(bodyNode) {
+function countedLoop(c, statement) {
+  const spec = c.nativeForLoopSpec(statement);
+  if (!spec || writesVariable(statement.statement, spec.variable)) return null;
+  const shadows = node => ((ts.isVariableDeclaration(node) || ts.isParameter(node))
+    && ts.isIdentifier(node.name) && node.name.text === spec.variable) || ts.forEachChild(node, shadows);
+  if (shadows(statement.statement)) return null;
+  const from = countedBound(c, spec.from, spec.variable);
+  if (!from?.integer) return null;
+  const to = countedBound(c, spec.to, spec.variable);
+  // Only i < xs.length proves xs[i] cannot append. Do not propagate this
+  // proof through arithmetic, aliases, or a non-literal start.
+  const index = !spec.down && spec.exclusiveEnd && ts.isNumericLiteral(unwrapExpr(spec.from)) ? spec.variable : null;
+  if (!to || !isBoundInvariant(c, spec.to, statement, new Set(), index)) return null;
+  const useTraverse = !c.inSprite && !c.currentFunction?.event && (!c.currentFunction
+    || (c.currentFunction.scriptLocals && !c.currentFunction.recursive && !analyzeProgramConcurrency(c).hasConcurrentScripts));
+  if (!useTraverse) {
+    // repeat_n_times starts its counter one step earlier and uses a uint32
+    // trip count in the VM. Both the subtraction and the count must fit.
+    const distance = from.max + Math.ceil(to.max);
+    if (!Number.isSafeInteger(from.max + spec.step) || distance > Number.MAX_SAFE_INTEGER
+      || Math.floor((distance - Number(spec.exclusiveEnd)) / spec.step) >= 0xffffffff) return null;
+  }
+  return { ...spec, useTraverse, integerTo: to.integer, bound: { integer: true, max: Math.max(from.max, to.max) } };
+}
+
+function bodyHasOpaqueCall(c, bodyNode) {
   let opaque = false;
   const visit = node => {
     if (!node || opaque) return;
     if (ts.isCallExpression(node)) {
-      if (isPureBuiltinCall(node)) {
+      if (ts.isIdentifier(node.expression) && shadowsBuiltin(c, node.expression.text)) {
+        opaque = true;
+      } else if (isPureBuiltinCall(node)) {
         // Pure built-in; continue scanning arguments.
       } else if (ts.isPropertyAccessExpression(node.expression)) {
         const receiver = unwrapExpr(node.expression.expression);
         const method = node.expression.name.text;
-        if (isListHandleExpr(receiver)) {
+        if (isListHandleExpr(c, receiver)) {
           if (!HANDLE_READ_METHODS.has(method) && !HANDLE_LENGTH_METHODS.has(method)
             && !HANDLE_ELEMENT_METHODS.has(method)) opaque = true;
         } else if (method === "sort" && node.arguments.length > 0) {
@@ -917,38 +1005,10 @@ function bodyHasOpaqueCall(bodyNode) {
   return opaque;
 }
 
-function isLocalOwnedOnlyHere(c, name, contextNode) {
-  let declOwner = null;
-  let declarations = 0;
-  let escaped = false;
-  const seen = new Set();
-  const scan = node => {
-    if (!node || escaped || seen.has(node)) return;
-    seen.add(node);
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
-      declarations++;
-      declOwner = ownerScope(node);
-    } else if (ts.isIdentifier(node) && node.text === name && !isNonValueIdentifier(node)) {
-      if (declOwner && ownerScope(node) !== declOwner) escaped = true;
-    }
-    ts.forEachChild(node, scan);
-  };
-  const roots = allProgramAsts(c, contextNode);
-  for (const root of roots) scan(root);
-  if (escaped || declarations !== 1 || !declOwner) return false;
-  // 再检查一遍在声明前出现的引用，确保所有引用都在同一个 ownerScope。
-  seen.clear();
-  const verify = node => {
-    if (!node || escaped || seen.has(node)) return;
-    seen.add(node);
-    if (ts.isIdentifier(node) && node.text === name && !isNonValueIdentifier(node)
-      && !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)) {
-      if (ownerScope(node) !== declOwner) escaped = true;
-    }
-    ts.forEachChild(node, verify);
-  };
-  for (const root of roots) verify(root);
-  return !escaped;
+function isLocalOwnedOnlyHere(c, name) {
+  const { declarations, references } = loopBindings(c);
+  const owner = ownerScope(declarations.get(name));
+  return owner && !ts.isSourceFile(owner) && references.get(name)?.every(ref => ownerScope(ref) === owner);
 }
 
 function isInvariantScalarVar(c, name, statement, visiting = new Set()) {
@@ -962,13 +1022,13 @@ function isInvariantScalarVar(c, name, statement, visiting = new Set()) {
   }
   if (writesVariable(statement.statement, name)) return false;
   if (c.functionParams?.has(name)) return true;
-  if (/^__nekoc_ts_\d+_/.test(name)) return isLocalOwnedOnlyHere(c, name, statement);
+  if (/^__nekoc_ts_\d+_/.test(name)) return isLocalOwnedOnlyHere(c, name);
   const { hasConcurrentScripts } = analyzeProgramConcurrency(c);
   if (hasConcurrentScripts) return false;
-  return !bodyHasOpaqueCall(statement.statement);
+  return !bodyHasOpaqueCall(c, statement.statement);
 }
 
-function isBoundInvariant(c, expr, statement, visiting = new Set()) {
+function isBoundInvariant(c, expr, statement, visiting = new Set(), boundedIndex = null) {
   expr = unwrapExpr(expr);
   if (!expr) return false;
   if (ts.isNumericLiteral(expr)) return true;
@@ -982,18 +1042,24 @@ function isBoundInvariant(c, expr, statement, visiting = new Set()) {
     if (c.lookupExpressionBinding(target.text) || c.lookupRangeBinding(target.text)) return false;
     if (writesVariable(statement.statement, target.text)) return false;
     if (c.isArrayExpression(target)) {
-      const sourceKind = !c.functionParams?.has(target.text) && isPrivateLocalArray(c, target.text, statement)
+      const sourceKind = !c.functionParams?.has(target.text) && isPrivateLocalArray(c, target.text)
         ? "private" : "other";
       if (sourceKind === "other" && analyzeProgramConcurrency(c).hasConcurrentScripts) return false;
-      return analyzeLoopBody(c, statement.statement, sourceKind, target.text).lengthSafe;
+      // Never pass the index proof through aliases, arithmetic on length,
+      // or an inlined binding. Only this exact private array is in bounds.
+      return analyzeLoopBody(c, statement.statement, sourceKind, target.text,
+        sourceKind === "private" ? boundedIndex : null).lengthSafe;
     }
-    return isInvariantScalarVar(c, target.text, statement, visiting);
+    // A plain object's `length` is an arbitrary mutable property.
+    return c.isStringExpression(target) && isInvariantScalarVar(c, target.text, statement, visiting);
   }
   if (ts.isCallExpression(expr)) {
-    if (ts.isPropertyAccessExpression(expr.expression) && isListHandleExpr(expr.expression.expression)
-      && expr.expression.name.text === "length") {
+    if (isProjectListLength(c, expr)) {
       if (analyzeProgramConcurrency(c).hasConcurrentScripts) return false;
-      return analyzeLoopBody(c, statement.statement, "other", null).lengthSafe;
+      // KN replace_list_item can append past the end, even when the TS
+      // source uses a replacement API. Require read-only list access here.
+      const { lengthSafe, elementsSafe } = analyzeLoopBody(c, statement.statement, "project", null);
+      return lengthSafe && elementsSafe;
     }
     const path = calleePath(expr.expression);
     if (path && PURE_BOUND_MATH.has(path)) {
@@ -1001,38 +1067,11 @@ function isBoundInvariant(c, expr, statement, visiting = new Set()) {
     }
     return false;
   }
-  if (ts.isIdentifier(expr)) {
-    if (expr.text === "NaN") return true;
-    return isInvariantScalarVar(c, expr.text, statement, visiting);
-  }
+  if (ts.isIdentifier(expr)) return isInvariantScalarVar(c, expr.text, statement, visiting);
   return false;
 }
 
-function compileRounded(c, expression, roundType, parent) {
-  const id = c.addBlock({ type: "math_round", parent_id: parent, fields: { type: roundType }, is_output: true });
-  c.connectInput(id, c.compileExpression(expression, id), "num", "value");
-  return id;
-}
-
-function compileCountedLimit(c, spec, integerTo, needExactInt, parent) {
-  if (integerTo) return c.compileForLoopLimit(spec.to, parent, spec.exclusiveEnd, spec.down);
-  if (!spec.exclusiveEnd) {
-    if (!needExactInt) return c.compileExpression(spec.to, parent);
-    return compileRounded(c, spec.to, spec.down ? "round_up" : "round_down", parent);
-  }
-  // 非整数上/下界与严格不等号：对整数 i，i < to <=> i <= ceil(to) - 1；i > to <=> i >= floor(to) + 1。
-  const arith = c.addBlock({
-    type: "math_arithmetic",
-    parent_id: parent,
-    fields: { type: spec.down ? "add" : "minus" },
-    is_output: true,
-  });
-  c.connectInput(arith, compileRounded(c, spec.to, spec.down ? "round_down" : "round_up", arith), "A", "value");
-  c.connectInput(arith, num(c, 1, arith), "B", "value");
-  return arith;
-}
-
-function compileRepeatCount(c, spec, integerTo, parent) {
+function compileRepeatCount(c, spec, parent) {
   // 外层 controls_if 已保证 from <= limit（递增）或 from >= limit（递减）且非 NaN。
   // 迭代次数 = floor((limit - from) / step) + 1（递减为 (from - limit)）。
   const addOne = c.addBlock({ type: "math_arithmetic", parent_id: parent, fields: { type: "add" }, is_output: true });
@@ -1040,11 +1079,12 @@ function compileRepeatCount(c, spec, integerTo, parent) {
     const diff = c.addBlock({ type: "math_arithmetic", parent_id: p, fields: { type: "minus" }, is_output: true });
     if (spec.down) {
       c.connectInput(diff, c.compileExpression(spec.from, diff), "A", "value");
-      c.connectInput(diff, compileCountedLimit(c, spec, integerTo, true, diff), "B", "value");
+      c.connectInput(diff, c.compileForLoopLimit(spec, diff), "B", "value");
     } else {
-      c.connectInput(diff, compileCountedLimit(c, spec, integerTo, true, diff), "A", "value");
+      c.connectInput(diff, c.compileForLoopLimit(spec, diff), "A", "value");
       c.connectInput(diff, c.compileExpression(spec.from, diff), "B", "value");
     }
+    c.foldPureNumber(diff);
     return diff;
   };
   if (spec.step === 1) {
@@ -1054,10 +1094,13 @@ function compileRepeatCount(c, spec, integerTo, parent) {
     const div = c.addBlock({ type: "math_arithmetic", parent_id: floor, fields: { type: "divide" }, is_output: true });
     c.connectInput(div, buildDiff(div), "A", "value");
     c.connectInput(div, num(c, spec.step, div), "B", "value");
+    c.foldPureNumber(div);
     c.connectInput(floor, div, "num", "value");
+    c.foldPureNumber(floor);
     c.connectInput(addOne, floor, "A", "value");
   }
   c.connectInput(addOne, num(c, 1, addOne), "B", "value");
+  c.foldPureNumber(addOne);
   return addOne;
 }
 
@@ -1080,7 +1123,7 @@ export function forOf(c, statement, parent, listName, source) {
     ? rawSource.text : null;
   const sourceKind = listName === null && ts.isArrayLiteralExpression(rawSource)
     ? "fresh"
-    : sourceIdent && !c.functionParams?.has(sourceIdent) && isPrivateLocalArray(c, sourceIdent, statement)
+    : sourceIdent && !c.functionParams?.has(sourceIdent) && isPrivateLocalArray(c, sourceIdent)
       ? "private"
       : "other";
   const { hasConcurrentScripts } = analyzeProgramConcurrency(c);
